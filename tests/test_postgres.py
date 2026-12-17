@@ -73,4 +73,29 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(reports["sales"],60000)
                 self.assertEqual(client.get("/api/v1/reports/export",headers=mh).status_code,200)
                 self.assertEqual(client.get("/api/v1/reports",headers=fh).status_code,403)
+                # Capture an authenticated manager before a concurrent revocation.
+                # The operation must check the committed session state after the
+                # PostgreSQL advisory write lock, rather than reuse the old identity.
+                from fastapi import HTTPException
+                from threading import Event
+                identity=app.auth(mh["Authorization"])
+                started=Event()
+                def stale_adjustment():
+                    started.set()
+                    return app.adjustment(listing,{"delta":1,"reason":"CI stale actor"},identity,"ci-stale")
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with transaction(app.DB,True) as db:
+                        self.assertEqual(db.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"],"read committed")
+                        db.execute("UPDATE stores SET active=0 WHERE id=?",(store,))
+                        db.execute("DELETE FROM sessions WHERE user_id=?",(manager,))
+                        pending=pool.submit(stale_adjustment)
+                        self.assertTrue(started.wait(timeout=5))
+                    with self.assertRaises(HTTPException) as denied:
+                        pending.result(timeout=20)
+                    self.assertEqual(denied.exception.status_code,401)
+                with transaction(app.DB) as db:
+                    self.assertEqual(db.execute("SELECT on_hand FROM listings WHERE id=?",(listing,)).fetchone()["on_hand"],0)
+                    self.assertIsNone(db.execute("SELECT 1 FROM idempotency WHERE user_id=? AND key=?",(manager,"ci-stale")).fetchone())
+                self.assertEqual(client.get("/api/v1/inventory",headers=mh).status_code,401)
+
 if __name__=="__main__": unittest.main()

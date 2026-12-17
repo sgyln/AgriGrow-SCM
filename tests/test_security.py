@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import app
@@ -336,6 +337,70 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(self.patch_user(f"/admin/stores/{sid}", "admin", 1).status_code, 200)
         self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
         self.assertEqual(self.login(email).status_code, 200)
+
+    def test_inflight_revocation_blocks_mutation_and_idempotency_replay(self):
+        # Capture a valid dependency result as if a worker were paused between
+        # initial authentication and acquiring its operation transaction.
+        email = "inflight-manager@demo.test"
+        user = self.provision("manager", email, 1)
+        self.assertEqual(user.status_code, 200, user.text)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        identity = app.auth("Bearer " + login.json()["token"])
+        payload = {"delta": 1, "reason": "inflight revocation fixture"}
+        key = "inflight-existing-key"
+        before = self.stock()
+        self.assertEqual(app.adjustment(1, payload, identity, key)["on_hand"],
+                         before["on_hand"] + 1)
+        self.assertEqual(self.patch_user(f"/admin/users/{identity['id']}", "admin", 0).status_code, 200)
+        after = self.stock()
+        movements = self.get("/inventory/1/movements", "manager").json()
+        for stale_key in (key, "inflight-uncommitted-key"):
+            with self.subTest(key=stale_key):
+                with self.assertRaises(HTTPException) as error:
+                    app.adjustment(1, payload, identity, stale_key)
+                self.assertEqual(error.exception.status_code, 401)
+        with self.assertRaises(HTTPException) as error:
+            app.inventory(identity)
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertEqual(self.stock(), after)
+        self.assertEqual(self.get("/inventory/1/movements", "manager").json(), movements)
+        with app.db() as c:
+            attempts = app.rows(c, "SELECT key FROM idempotency WHERE user_id=?", (identity["id"],))
+        self.assertEqual(attempts, [{"key": key}])
+        # Restore fixture stock with a different, still-authorized account.
+        self.assertEqual(self.post("/inventory/1/adjust", "manager",
+                                   {"delta": -1, "reason": "cleanup"},
+                                   "inflight-restore").status_code, 200)
+
+    def test_captured_session_cannot_act_after_scope_change_expiry_or_signout(self):
+        email = "inflight-scope@demo.test"
+        user = self.provision("manager", email, 1)
+        self.assertEqual(user.status_code, 200, user.text)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        identity = app.auth("Bearer " + login.json()["token"])
+        baseline = self.stock()
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=2 WHERE id=?", (identity["id"],))
+        with self.assertRaises(HTTPException) as error:
+            app.adjustment(1, {"delta": 1, "reason": "stale scope"}, identity, "scope-race")
+        self.assertEqual(error.exception.status_code, 401)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=1 WHERE id=?", (identity["id"],))
+            c.execute("UPDATE sessions SET expires=? WHERE token=?",
+                      ("2000-01-01T00:00:00+00:00", identity["session"]))
+        with self.assertRaises(HTTPException) as error:
+            app.inventory(identity)
+        self.assertEqual(error.exception.status_code, 401)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        identity = app.auth("Bearer " + login.json()["token"])
+        app.signout(identity)
+        with self.assertRaises(HTTPException) as error:
+            app.adjustment(1, {"delta": 1, "reason": "stale signout"}, identity, "signout-race")
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertEqual(self.stock(), baseline)
 
     def test_invalid_password_is_not_echoed_in_validation_errors(self):
         secret_probe = "not-a-real-secret-" * 20
