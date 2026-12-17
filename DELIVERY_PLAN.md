@@ -2,7 +2,7 @@
 
 **Owner:** Project Manager workstream, with analysis, design, engineering and QA workstreams.  
 **Baseline:** AgriGrow SCM project management plan, analyst-to-UI/UX handoff and full-stack developer handoff (v1.0, 17 December 2026); see `IMPLEMENTATION_STATUS.md` for the screen and requirement trace.  
-**Current state:** development increment; not a production release. The previously demonstrated SQLite workflow tests are useful regression evidence, not validation of Supabase, deployed environments or all 39 mandatory screen references.
+**Current state:** development increment; not a production release. SQLite and disposable PostgreSQL CI regression tests provide development evidence, not validation of the live Supabase connection, deployed environments or all 39 mandatory screen references.
 
 ## Delivery decision and scope
 
@@ -39,8 +39,8 @@ Complete the Must requirements (FR-01–10), shared farmer/store/admin workflows
 | Gate | Pass condition | Evidence at this increment |
 |---|---|---|
 | G1 — data and environment | Supabase is reachable from staging/deployment through TLS; versioned migration succeeds; no fallback to SQLite; environment uses isolated test data and secrets are not committed. | Initial migration applied; 14 private tables and denied anonymous/authenticated reads verified. Restricted runtime connection and staging health still pending. |
-| G2 — Must functional scope | Every FR-01–10 and mapped mandatory screen/state is checked; core workflows pass with representative data. | Partial implementation; historical 7-case regression is not full scope. |
-| G3 — integrity/security | PostgreSQL concurrency, isolation, replay, audit/ledger reconciliation, unauthorized object/role/tenant access, input validation, credential safety and session lifecycle all pass. No critical/high security defects. | Baseline CI passed SQLite and disposable PostgreSQL transaction checks. The access-revocation follow-up passed local tests; updated PostgreSQL CI and live security review remain pending. |
+| G2 — Must functional scope | Every FR-01–10 and mapped mandatory screen/state is checked; core workflows pass with representative data. | Partial implementation; procurement details and receiving are improved, but not all mandatory workflows or screen states are complete. |
+| G3 — integrity/security | PostgreSQL concurrency, isolation, replay, audit/ledger reconciliation, unauthorized object/role/tenant access, input validation, credential safety and session lifecycle all pass. No critical/high security defects. | CI run 50166547010 passed SQLite and disposable PostgreSQL checks, including receipt validation/role scope. The current stock/order replay authorization fix passed local regression (35 passed, 1 PostgreSQL test skipped locally); its updated PostgreSQL CI and live security review remain pending. |
 | G4 — NFR/accessibility | Proposed p95 ≤2 s under representative 50-user workload; keyboard/mobile checks on specified widths; uptime measurement and observability configured. | Not verified on staging. |
 | G5 — continuity | Daily encrypted backup, tested restore with RPO ≤24 h/RTO ≤4 h, rollback rehearsal, operational runbook and support ownership. | Not verified. |
 | G6 — user acceptance | Product Owner/store/farmer representative pilot exercises and regression evidence; 100% Must tests pass; no open critical/high defects, tracked lower-severity workarounds. | Not performed; automated testing is not equivalent to UAT. |

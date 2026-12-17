@@ -311,8 +311,11 @@ def update_listing(id:int,p:dict,u=Depends(auth)):
 def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
+        # The idempotency cache is actor-scoped, not membership-scoped.
+        # Reauthorize the listing before returning any stored response.
+        l=listing(c,id,sid)
         def run():
-            l=listing(c,id,sid); delta=p.get("delta")
+            delta=p.get("delta")
             if type(delta)!=int or not delta or abs(delta)>2_147_483_647: fail(422,"Enter a nonzero whole quantity")
             reason=string(p.get("reason"),"Reason")
             if l["available"]+delta<0: fail(409,"Adjustment would consume reserved stock")
@@ -435,23 +438,31 @@ def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempote
 @app.post("/api/v1/orders/{id}/{action}")
 def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     with authorized_db(u,True) as c:
+        # Check the action permission and order ownership/store in this
+        # transaction, before idempotency lookup. Do not repeat the status
+        # preconditions on a replay: the original operation may have advanced it.
+        if action in ("confirm","prepare","handover","payment"):
+            require(u,"manager","staff")
+        elif action=="return":
+            require(u,"manager")
+        elif action=="cancel":
+            require(u,"farmer","manager","staff")
+        else: fail(404,"Unknown action")
+        o=order(c,id,u)
         def run():
-            o=order(c,id,u); sid=o["store_id"]; status=o["status"]; target=status; reason=""
+            sid=o["store_id"]; status=o["status"]; target=status; reason=""
             if action=="cancel":
                 if status not in ("Submitted","Confirmed","Ready"): fail(409,"Order already issued or closed")
                 reason=string(p.get("reason"),"Cancellation reason")
                 for l in o["lines"]: c.execute("UPDATE listings SET reserved=reserved-? WHERE id=?",(l["qty"],l["listing_id"]))
                 target="Cancelled"
             elif action=="confirm":
-                require(u,"manager","staff")
                 if status!="Submitted": fail(409,"Invalid status transition")
                 target="Confirmed"
             elif action=="prepare":
-                require(u,"manager","staff")
                 if status!="Confirmed": fail(409,"Invalid status transition")
                 target="Ready"
             elif action=="handover":
-                require(u,"manager","staff")
                 if status!="Ready": fail(409,"Order not ready")
                 for l in o["lines"]:
                     c.execute("UPDATE listings SET reserved=reserved-? WHERE id=?",(l["qty"],l["listing_id"]))
@@ -459,11 +470,9 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
                 target="Completed"; reason=str(p.get("notes",""))[:500]
                 c.execute("UPDATE orders SET completed_at=?,notes=? WHERE id=?",(now(),reason,id))
             elif action=="payment":
-                require(u,"manager","staff")
                 if p.get("payment_status") not in ("Paid","Unpaid"): fail(422,"Invalid payment status")
                 c.execute("UPDATE orders SET payment_status=? WHERE id=?",(p["payment_status"],id)); reason=p["payment_status"]
             elif action=="return":
-                require(u,"manager")
                 if status!="Completed": fail(409,"Only completed orders can be returned")
                 line_id=integer(p.get("line_id"),"Order line ID",1)
                 line=next((l for l in o["lines"] if l["id"]==line_id),None)
