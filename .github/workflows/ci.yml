@@ -1,0 +1,37 @@
+name: AgriGrow SCM quality gates
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: agrigrow_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ephemeral-ci-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agrigrow_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m py_compile app.py database.py bootstrap_admin.py
+      - run: node --check static/app.js
+      - name: Local regression suite
+        env:
+          AGRIGROW_DB_BACKEND: sqlite
+        run: python -m unittest discover -s tests -v
+      - name: Disposable PostgreSQL transaction and security tests
+        env:
+          AGRIGROW_TEST_POSTGRES_URL: postgresql://postgres:ephemeral-ci-password@127.0.0.1:5432/agrigrow_ci?sslmode=disable
+        run: python -m unittest discover -s tests -p test_postgres.py -v

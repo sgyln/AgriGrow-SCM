@@ -4,6 +4,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from fastapi.testclient import TestClient
+os.environ["AGRIGROW_DB_BACKEND"]="sqlite"
 import app
 
 class Workflows(unittest.TestCase):

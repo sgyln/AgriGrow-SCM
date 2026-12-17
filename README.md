@@ -1,13 +1,21 @@
-# AgriGrow SCM — development increment v0.1.0
+# AgriGrow SCM — development increment v0.2.0
 
 A runnable, data-backed first increment for a centralized agricultural supply chain platform. It is **not production-ready or a completed 39-screen MVP**. The source is self-contained except Python dependencies.
 
-## Run on Windows (PowerShell)
+## Primary database: Supabase PostgreSQL
 
-1. Extract the ZIP. In its `agrigrow-scm` folder, install Python 3.12 or a compatible newer version.
+Target project: https://lnpawzekulhktogypemj.supabase.co
+
+The API now defaults to Supabase PostgreSQL and fails closed without a server-side `DATABASE_URL`. Apply `supabase_schema.sql`, provision a restricted database login, configure hosting secrets and bootstrap the first admin using the instructions in [SUPABASE_SETUP.md](SUPABASE_SETUP.md). The initial live private schema migration is verified; the application’s restricted runtime connection is not yet configured. Do not expose live workflows before the production gates.
+
+## Run the explicit local development demo on Windows (PowerShell)
+
+1. Clone this repository or extract the ZIP, then install Python 3.12 or a compatible newer version.
 2. Execute:
 
 ```powershell
+$env:AGRIGROW_DB_BACKEND = "sqlite"
+$env:AGRIGROW_ENV = "development"
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8000
@@ -18,17 +26,19 @@ Open **http://127.0.0.1:8000**. Interactive API documentation is at **http://127
 Linux/macOS:
 
 ```sh
+export AGRIGROW_DB_BACKEND=sqlite
+export AGRIGROW_ENV=development
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-The first launch initializes `agrigrow.db` with synthetic development records. Set `AGRIGROW_DB` to a different local database path if desired. To reset **development data only**, stop the server and remove the SQLite database; the next launch recreates demo records. Never do this with real operational data.
+In local demo mode only, the first launch initializes `agrigrow.db` with synthetic development records. Set `AGRIGROW_DB` to a different local database path if desired. To reset **development data only**, stop the server and remove the SQLite database; the next launch recreates demo records. Never do this with real operational data.
 
 ## Demo access
 
-The login screen provides role shortcuts. All accounts use the development password `AgriDemo!2026`.
+The local login screen provides role shortcuts. Demo accounts are never seeded in Supabase and the demo login endpoint is disabled there.
 
 | Role | Email |
 | --- | --- |
@@ -38,7 +48,7 @@ The login screen provides role shortcuts. All accounts use the development passw
 | Platform admin | admin@demo.test |
 | Second-store manager | manager2@demo.test |
 
-All stores, people, products and monetary transactions in the fixtures are example data rather than actual business records. Do not expose this service to the public: the seed credentials are deliberately known.
+All local fixtures are synthetic. Do not expose the local demo service to the public.
 
 ## Walkthrough
 
@@ -52,11 +62,11 @@ All stores, people, products and monetary transactions in the fixtures are examp
 
 - **Frontend:** semantic HTML, responsive CSS and JavaScript; role-based nav, dialog forms, filters, dashboard charts and tables.
 - **Backend:** FastAPI/Pydantic JSON endpoints under `/api/v1`, server-side authentication and authorization, hashed credentials and expiring hashed bearer tokens.
-- **Database:** SQLite with foreign keys, unique constraints, check constraints and serialized write transactions. Inventory balances and immutable movement history reconcile. Quantities are integer base packs; monetary values are integer PHP centavos.
+- **Database:** Supabase PostgreSQL via a private schema and transactional server connection; SQLite only for explicit local tests. Foreign keys, uniqueness, checks and transactional write serialization. Inventory balances and immutable movement history reconcile. Quantities are integer base packs; monetary values are integer PHP centavos.
 - **BI:** synchronous transaction-derived reports, sales grouped by completion date, accepted returns retrospectively reduce original order net sales; current inventory is a snapshot. Date/category filters scope sales, orders, procurement; CSV exports sales only. No forecasts.
 - **Source files:** `app.py`, `static/index.html`, `static/style.css`, `static/app.js`, `tests/test_workflows.py`.
 
-The project plan/handoff proposes React + Tailwind, Django/DRF, PostgreSQL, scheduled BI, Docker/Nginx and production deployment. Dependencies for that stack could not be acquired in this environment; the current stack is a **development substitution**, not an approved architectural replacement. Migrate or port the validated workflows to the target stack after Technical Lead approval. Do not treat SQLite single-file deployment as the required PostgreSQL production system.
+The proposed React/Tailwind and Django/DRF frontend/API have not been ported. The application retains the existing FastAPI and JavaScript implementation while aligning the database target with PostgreSQL through Supabase. Final technical, design, security and UAT approvals remain pending.
 
 UX tokens follow the handoff (green #245A42, white surfaces, #F5F7F5 background, muted text). Figma draft node 38:930 was not inspected or measured, so the UI is an original implementation based on written screen requirements, not verified pixel fidelity. Designer review remains necessary.
 
@@ -67,6 +77,6 @@ python -m unittest discover -s tests -v
 node --check static/app.js
 ```
 
-Seven integration tests validate authentication, tenant scope, role access, reservations, concurrent last-stock orders, idempotency, partial/over-receipt handling, lifecycle/payment/return, price snapshots, ledger balance, and basic report/export scope. Tests use an isolated temporary database.
+The local workflow and QA regression tests validate authentication, tenant scope, role access, reservations, concurrent last-stock orders, idempotency, partial/over-receipt handling, lifecycle/payment/return, price snapshots, ledger balance, and basic report/export scope. Local tests use an isolated temporary database. GitHub CI additionally defines a disposable PostgreSQL transaction test; no live Supabase test is claimed.
 
-See `IMPLEMENTATION_STATUS.md` for traceability and outstanding release blockers. Browser visual QA, real-device testing, performance/security tests, backup/restore and UAT remain pending.
+See `IMPLEMENTATION_STATUS.md` and `DELIVERY_PLAN.md` for traceability and release blockers. Browser visual QA, real-device testing, performance/security tests, backup/restore and UAT remain pending.

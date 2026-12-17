@@ -1,0 +1,734 @@
+"""Security and negative-path regression tests. No external database is contacted."""
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+import app
+import database
+
+
+class BackendConfiguration(unittest.TestCase):
+    def test_default_is_supabase_and_missing_url_fails_closed(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(database.backend(), "supabase")
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"):
+                with database.transaction(Path("not-created.db")):
+                    self.fail("A production connection without configuration must not fall back to SQLite")
+
+    def test_sqlite_needs_explicit_nonproduction_setting(self):
+        with patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "sqlite"}, clear=True):
+            self.assertEqual(database.backend(), "sqlite")
+        for key, value in (("VERCEL", "1"), ("AGRIGROW_ENV", "production")):
+            with self.subTest(key=key), patch.dict(
+                os.environ, {"AGRIGROW_DB_BACKEND": "sqlite", key: value}, clear=True
+            ):
+                with self.assertRaisesRegex(RuntimeError, "disabled in production"):
+                    database.backend()
+
+    def test_unknown_backend_is_rejected(self):
+        with patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "invalid"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "must be supabase or sqlite"):
+                database.backend()
+
+
+class SecurityRegressions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.original_db = app.DB
+        cls.env = patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "sqlite", "AGRIGROW_ENV": "test"})
+        cls.env.start()
+        cls.addClassCleanup(cls.env.stop)
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.addClassCleanup(setattr, app, "DB", cls.original_db)
+        app.DB = Path(cls.temp.name) / "security.db"
+        cls.client = TestClient(app.app, raise_server_exceptions=False)
+        cls.client.__enter__()
+        cls.addClassCleanup(cls.client.__exit__, None, None, None)
+        with app.db(True) as c:
+            farmer = app.one(c, "SELECT name,hash FROM users WHERE email=?", ("farmer@demo.test",))
+            c.execute(
+                "INSERT INTO users(name,email,hash,role) VALUES(?,?,?,?)",
+                ("Second test farmer", "farmer2@demo.test", farmer["hash"], "farmer"),
+            )
+        cls.auth = {}
+        for role in ("manager", "manager2", "farmer", "farmer2", "staff", "admin"):
+            response = cls.client.post(
+                "/api/v1/auth/sign-in",
+                json={"email": role + "@demo.test", "password": "AgriDemo!2026"},
+            )
+            assert response.status_code == 200, response.text
+            cls.auth[role] = {"Authorization": "Bearer " + response.json()["token"]}
+
+    def get(self, path, role=None, **kwargs):
+        return self.client.get("/api/v1" + path, headers=self.auth.get(role, {}), **kwargs)
+
+    def post(self, path, role, body, key=None):
+        headers = dict(self.auth.get(role, {}))
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        return self.client.post("/api/v1" + path, headers=headers, json=body)
+
+    def stock(self, listing_id=1):
+        return next(x for x in self.get("/inventory", "manager").json() if x["id"] == listing_id)
+
+    def order_payload(self, listing_id=1, quantity=1):
+        return {
+            "store_id": 1,
+            "lines": [{"listing_id": listing_id, "quantity": quantity,
+                       "expected_unit_price": self.stock(listing_id)["price"]}],
+            "contact": "Security fixture",
+            "fulfillment": "Pickup",
+            "payment_method": "Cash",
+        }
+
+    def assert_client_error(self, response, context=""):
+        self.assertGreaterEqual(response.status_code, 400, context + " " + response.text)
+        self.assertLess(response.status_code, 500, context + " " + response.text)
+
+    def test_config_and_health_do_not_expose_secrets(self):
+        secret_uri = "postgresql://synthetic:user-secret@example.invalid/db"
+        with patch.dict(os.environ, {"DATABASE_URL": secret_uri}):
+            config = self.get("/config")
+            self.assertEqual(config.status_code, 200)
+            self.assertTrue(config.json()["demo"])
+            self.assertNotIn("user-secret", config.text)
+            self.assertNotIn("DATABASE_URL", config.text)
+            self.assertEqual(set(config.json()), {"demo", "database"})
+            health = self.get("/health")
+            self.assertEqual(health.status_code, 200)
+            self.assertEqual(health.json()["status"], "ok")
+            self.assertNotIn("user-secret", health.text)
+
+    def test_private_endpoints_require_login_and_never_return_credentials(self):
+        for path in ("/me", "/orders", "/listings", "/purchase-orders", "/reports",
+                     "/reports/export", "/audit", "/admin/users", "/notifications"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path).status_code, 401)
+        for path, role in (("/me", "manager"), ("/admin/users", "admin"), ("/staff", "manager")):
+            with self.subTest(path=path):
+                result = self.get(path, role)
+                self.assertEqual(result.status_code, 200)
+                self.assertNotIn('"hash"', result.text)
+                self.assertNotIn('"session"', result.text)
+                self.assertNotIn('"password"', result.text)
+                self.assertNotIn('"token"', result.text)
+
+    def test_disabled_store_blocks_new_and_existing_sessions(self):
+        with app.db(True) as c:
+            c.execute("UPDATE stores SET active=0 WHERE id=2")
+        try:
+            existing = self.get("/inventory", "manager2")
+            self.assertEqual(existing.status_code, 401)
+            login = self.client.post(
+                "/api/v1/auth/sign-in",
+                json={"email": "manager2@demo.test", "password": "AgriDemo!2026"},
+            )
+            self.assertEqual(login.status_code, 401)
+            listings = self.get("/listings", "farmer").json()
+            self.assertTrue(all(x["store_id"] != 2 for x in listings))
+        finally:
+            with app.db(True) as c:
+                c.execute("UPDATE stores SET active=1 WHERE id=2")
+
+    def test_cross_tenant_mutation_isolation(self):
+        before = self.stock()
+        response = self.post("/inventory/1/adjust", "manager2",
+                             {"delta": 10, "reason": "must not apply"}, "wrong-tenant")
+        self.assertEqual(response.status_code, 404)
+        response = self.client.patch(
+            "/api/v1/listings/1", headers=self.auth["manager2"], json={"price": 1}
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.stock()["price"], before["price"])
+        self.assertEqual(self.stock()["on_hand"], before["on_hand"])
+        order = self.post("/orders", "farmer", self.order_payload(), "tenant-order")
+        self.assertEqual(order.status_code, 200, order.text)
+        order_id = order.json()["id"]
+        self.assertEqual(
+            self.post(f"/orders/{order_id}/cancel", "farmer2",
+                      {"reason": "foreign owner"}, "foreign-owner").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.post(f"/orders/{order_id}/confirm", "manager2", {}, "foreign-store").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.post(f"/orders/{order_id}/cancel", "farmer",
+                      {"reason": "cleanup"}, "tenant-cleanup").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.post("/purchase-orders", "manager2",
+                      {"supplier_id": 1, "listing_id": 7, "qty": 1, "cost": 10, "eta": "2027-01-03"}).status_code,
+            404,
+        )
+
+    def test_malformed_purchase_ids_are_client_errors(self):
+        payload = {"supplier_id": 1, "listing_id": 1, "qty": 1, "cost": 1000, "eta": "2027-01-03"}
+        for field in ("supplier_id", "listing_id"):
+            for value in ([], {}, True, 2**100):
+                with self.subTest(field=field, value=value):
+                    response = self.post("/purchase-orders", "manager", {**payload, field: value})
+                    self.assert_client_error(response, f"{field}={value!r}")
+
+    def test_purchase_receipt_detail_validation_reconciliation_and_replay_scope(self):
+        before = self.stock()["on_hand"]
+        payload = {"supplier_id": 1, "listing_id": 1, "qty": 5, "cost": 12345, "eta": "2027-01-03"}
+        created = self.post("/purchase-orders", "manager", payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        path = f"/purchase-orders/{created.json()['id']}"
+        self.assertEqual(self.post(path+"/approve", "manager", {}).status_code, 200)
+        for role, status in ((None,401),("farmer",403),("admin",403),("manager2",404)):
+            self.assertEqual(self.get(path, role).status_code, status)
+            self.assertEqual(self.post(path+"/receipts", role, {"accepted":1}, "denied-po").status_code, status)
+        initial = self.get(path, "staff").json()
+        self.assertNotIn("cost", initial)
+        self.assertEqual(initial["receipt_history"], [])
+        self.assertEqual(initial["outstanding"], 5)
+        self.assertTrue(initial["history_reconciled"])
+        valid = {"accepted":2,"rejected":1,"lot":"Test lot","expiry":"2027-02-01","reason":"Damaged"}
+        for field, value in (( "lot", {}), ("lot", "x"*501), ("expiry", None),
+                             ("expiry","2027-02-30"), ("expiry","February 2027"),
+                             ("reason",[]), ("reason",""), ("reason","x"*501)):
+            with self.subTest(field=field, value=value):
+                r = self.post(path+"/receipts","manager",{**valid,field:value},"receipt-validation")
+                self.assertEqual(r.status_code,422,r.text)
+        for field, value in (("lot",None),("reason",{}),("reason","x"*501)):
+            r = self.post(path+"/receipts","manager",{"accepted":1,field:value},"receipt-validation")
+            self.assertEqual(r.status_code,422,r.text)
+        self.assertEqual(self.stock()["on_hand"], before)
+        self.assertEqual(self.get(path,"manager").json()["receipt_history"], [])
+        with app.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM idempotency WHERE key=?",("receipt-validation",)).fetchone())
+        # Use a distinct synthetic actor so scope changes cannot affect other tests.
+        new = self.provision("manager","receipt-scope@demo.test",1)
+        self.assertEqual(new.status_code,200,new.text)
+        uid = new.json()["id"]
+        login = self.login("receipt-scope@demo.test")
+        self.assertEqual(login.status_code,200,login.text)
+        headers = {"Authorization":"Bearer "+login.json()["token"],"Idempotency-Key":"receipt-first"}
+        def receipt():
+            return self.client.post("/api/v1"+path+"/receipts",headers=headers,json=valid)
+        first = receipt()
+        self.assertEqual(first.status_code,200,first.text)
+        self.assertEqual(receipt().json(),first.json())
+        ref = first.json()["receipt_id"]
+        self.assertEqual(first.json()["outstanding"],3)
+        self.assertEqual(first.json()["cost"],12345)
+        self.assertEqual(self.stock()["on_hand"],before+2)
+        # A fresh authentication after a role change must redact old cached costs.
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='staff' WHERE id=?",(uid,))
+        self.assertEqual(receipt().status_code,200)
+        self.assertNotIn("cost",receipt().json())
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=2 WHERE id=?",(uid,))
+        self.assertEqual(receipt().status_code,404)
+        detail = self.get(path,"staff").json()
+        self.assertNotIn("cost",detail)
+        self.assertEqual(detail["rejected_total"],1)
+        self.assertEqual(detail["received"],2)
+        self.assertEqual(len(detail["receipt_history"]),1)
+        self.assertEqual(detail["receipt_history"][0]["id"],ref)
+        self.assertEqual(detail["receipt_history"][0]["lot"],"Test lot")
+        self.assertEqual(detail["receipt_history"][0]["expiry"],"2027-02-01")
+        ledger = self.get("/inventory/1/movements","staff").json()
+        self.assertEqual([m["delta"] for m in ledger if m["source"]==f"REC-{ref}"],[2])
+        second = self.post(path+"/receipts","staff",{"accepted":3},"receipt-second")
+        self.assertEqual(second.status_code,200,second.text)
+        self.assertNotIn("cost",second.json())
+        self.assertEqual(self.post(path+"/receipts","staff",{"accepted":1},"receipt-second").status_code,409)
+        self.assertEqual(self.post(path+"/receipts","staff",{"accepted":1},"receipt-over").status_code,409)
+        final = self.get(path,"manager").json()
+        self.assertEqual((final["status"],final["received"],final["outstanding"],final["rejected_total"]),("Received",5,0,1))
+        self.assertTrue(final["history_reconciled"])
+        self.assertEqual(len(final["receipt_history"]),2)
+        self.assertEqual(self.stock()["on_hand"],before+5)
+
+    def test_malformed_order_inputs_leave_reservations_unchanged(self):
+        before = self.stock()
+        for field, value in (("quantity", True), ("quantity", 0), ("quantity", -1),
+                             ("quantity", 1.5), ("quantity", 2**100), ("listing_id", {})):
+            payload = self.order_payload()
+            payload["lines"][0][field] = value
+            with self.subTest(field=field, value=value):
+                response = self.post("/orders", "farmer", payload, "malformed-order")
+                self.assert_client_error(response)
+        self.assertEqual(self.stock()["available"], before["available"])
+
+    def test_reports_role_date_and_tenant_filter(self):
+        self.assertEqual(self.get("/reports", "farmer").status_code, 403)
+        self.assertEqual(self.get("/reports/export", "staff").status_code, 403)
+        for params in ({"start": "not-a-date"}, {"start": "2027-01-01", "end": "2026-01-01"},
+                       {"start": "20260101"}, {"start": "2026-W01-1"}):
+            with self.subTest(params=params):
+                self.assertEqual(self.get("/reports", "manager", params=params).status_code, 422)
+        manager2 = self.get("/reports", "manager2").json()
+        self.assertEqual(manager2["sales"], 0)
+        allowed_ids = {x["id"] for x in self.get("/inventory", "manager2").json()}
+        self.assertTrue(all(x["id"] in allowed_ids for x in manager2["inventory"]))
+        self.assertEqual(self.get("/reports/export", "manager2").text.strip(), "Date,Net sales PHP,Units")
+
+    def test_bound_parameters_not_sql_interpolation(self):
+        result = self.get("/listings", "farmer", params={"q": "' OR 1=1 --"})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), [])
+
+    def test_idempotency_key_is_per_actor_and_payload(self):
+        before = self.stock()
+        payload = self.order_payload()
+        a = self.post("/orders", "farmer", payload, "shared-actor-key")
+        b = self.post("/orders", "farmer2", payload, "shared-actor-key")
+        duplicate = self.post("/orders", "farmer", payload, "shared-actor-key")
+        for result in (a, b, duplicate):
+            self.assertEqual(result.status_code, 200, result.text)
+        self.assertNotEqual(a.json()["id"], b.json()["id"])
+        self.assertEqual(a.json()["id"], duplicate.json()["id"])
+        self.assertEqual(self.stock()["available"], before["available"] - 2)
+        self.assertEqual(
+            self.post("/orders", "farmer", {**payload, "contact": "changed"}, "shared-actor-key").status_code,
+            409,
+        )
+        for role, response in (("farmer", a), ("farmer2", b)):
+            self.assertEqual(
+                self.post(f"/orders/{response.json()['id']}/cancel", role,
+                          {"reason": "cleanup"}, "shared-actor-cleanup").status_code, 200
+            )
+        self.assertEqual(self.stock()["available"], before["available"])
+
+    def test_demo_login_is_local_only(self):
+        result = self.post("/auth/demo-sign-in", None, {"role": "farmer"})
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("token", result.json())
+        self.assertEqual(self.post("/auth/demo-sign-in", None, {"role": "manager2"}).status_code, 422)
+        # Verify production guard before any DB access; do not contact a remote database.
+        with patch.object(app, "backend", return_value="supabase"):
+            self.assertEqual(self.get("/config").json()["demo"], False)
+            result = self.post("/auth/demo-sign-in", None, {"role": "admin"})
+            self.assertEqual(result.status_code, 404)
+            self.assertNotIn("token", result.json())
+
+    def provision(self, role, email, store_id=None, actor="admin"):
+        payload = {"name": "Isolated QA account", "email": email, "role": role,
+                   "password": "QA-only-password-2026", "store_id": store_id}
+        return self.post("/admin/users", actor, payload)
+
+    def login(self, email, secret="QA-only-password-2026"):
+        return self.client.post("/api/v1/auth/sign-in", json={"email": email, "password": secret})
+
+    def patch_user(self, path, role, active):
+        return self.client.patch(
+            "/api/v1" + path, headers=self.auth[role], json={"active": active}
+        )
+
+    def test_throttling_persists_and_expires(self):
+        email = "rate-limit-qa@demo.test"
+        user = self.provision("farmer", email)
+        self.assertEqual(user.status_code, 200, user.text)
+        for index in range(6):
+            with self.subTest(index=index):
+                result = self.login(email, "incorrect-password")
+                self.assertEqual(result.status_code, 401, result.text)
+        result = self.login(email)
+        self.assertEqual(result.status_code, 429)
+        self.assertNotIn("token", result.json())
+        # SQLite direct read is limited to a test fixture database; ensure counts were committed.
+        with app.db() as c:
+            buckets = app.rows(c, "SELECT key,count,window_start FROM auth_attempts WHERE count>=6")
+        self.assertTrue(buckets)
+        self.assertTrue(all(len(x["key"]) == 64 and email not in x["key"] for x in buckets))
+        # Simulate elapsed window instead of sleeping or waiting 5 minutes.
+        with app.db(True) as c:
+            c.execute("UPDATE auth_attempts SET window_start=window_start-301 WHERE count>=6")
+        self.assertEqual(self.login(email).status_code, 200)
+
+    def test_provision_boundaries_and_no_secret_response(self):
+        manager_payload = {"name": "Store one QA staff", "email": "staff-sponsored@demo.test",
+                           "role": "admin", "store_id": 2, "password": "QA-only-password-2026"}
+        self.assertEqual(self.post("/staff", "staff", manager_payload).status_code, 403)
+        self.assertEqual(self.post("/admin/users", "manager", manager_payload).status_code, 403)
+        staff = self.post("/staff", "manager", manager_payload)
+        self.assertEqual(staff.status_code, 200, staff.text)
+        # Malicious extra fields must not grant admin or create outside actor store.
+        self.assertEqual(staff.json()["role"], "staff")
+        self.assertEqual(staff.json()["store_id"], 1)
+        self.assertNotIn("password", staff.text)
+        self.assertNotIn("hash", staff.text)
+        self.assertEqual(self.post("/staff", "manager", manager_payload).status_code, 409)
+        self.assertEqual(self.provision("farmer", "invalid-scope@demo.test", 1).status_code, 422)
+        self.assertEqual(self.provision("manager", "missing-store@demo.test").status_code, 422)
+
+        other = self.provision("staff", "staff-store-two@demo.test", 2)
+        self.assertEqual(other.status_code, 200, other.text)
+        other_id = other.json()["id"]
+        self.assertNotIn("password", other.text)
+        self.assertNotIn("hash", other.text)
+        self.assertNotIn(other_id, {u["id"] for u in self.get("/staff", "manager").json()})
+        self.assertEqual(self.patch_user(f"/staff/{other_id}", "manager", 0).status_code, 404)
+        self.assertEqual(self.patch_user(f"/staff/{other_id}", "staff", 0).status_code, 403)
+
+    def test_user_status_revokes_sessions_permanently(self):
+        email = "revocation-qa@demo.test"
+        user = self.provision("staff", email, 1)
+        self.assertEqual(user.status_code, 200, user.text)
+        uid = user.json()["id"]
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        issued = {"Authorization": "Bearer " + login.json()["token"]}
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 200)
+        self.assertEqual(self.patch_user(f"/staff/{uid}", "manager", 0).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 401)
+        self.assertEqual(self.patch_user(f"/staff/{uid}", "manager", 1).status_code, 200)
+        # Re-enabling must not resurrect the old token.
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 200)
+        admin = self.get("/me", "admin").json()
+        self.assertEqual(self.patch_user(f"/admin/users/{admin['id']}", "admin", 0).status_code, 409)
+
+    def test_store_status_revokes_sessions_permanently(self):
+        store_resp = self.post("/admin/stores", "admin", {"name": "QA isolated store", "location": "QA"})
+        self.assertEqual(store_resp.status_code, 200, store_resp.text)
+        sid = store_resp.json()["id"]
+        email = "store-revocation-qa@demo.test"
+        user = self.provision("manager", email, sid)
+        self.assertEqual(user.status_code, 200, user.text)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        issued = {"Authorization": "Bearer " + login.json()["token"]}
+        self.assertEqual(
+            self.patch_user(f"/admin/stores/{sid}", "manager", 0).status_code, 403
+        )
+        self.assertEqual(self.patch_user(f"/admin/stores/{sid}", "admin", 0).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 401)
+        self.assertEqual(self.patch_user(f"/admin/stores/{sid}", "admin", 1).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 200)
+
+    def test_inflight_revocation_blocks_mutation_and_idempotency_replay(self):
+        # Capture a valid dependency result as if a worker were paused between
+        # initial authentication and acquiring its operation transaction.
+        email = "inflight-manager@demo.test"
+        user = self.provision("manager", email, 1)
+        self.assertEqual(user.status_code, 200, user.text)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        identity = app.auth("Bearer " + login.json()["token"])
+        payload = {"delta": 1, "reason": "inflight revocation fixture"}
+        key = "inflight-existing-key"
+        before = self.stock()
+        self.assertEqual(app.adjustment(1, payload, identity, key)["on_hand"],
+                         before["on_hand"] + 1)
+        self.assertEqual(self.patch_user(f"/admin/users/{identity['id']}", "admin", 0).status_code, 200)
+        after = self.stock()
+        movements = self.get("/inventory/1/movements", "manager").json()
+        for stale_key in (key, "inflight-uncommitted-key"):
+            with self.subTest(key=stale_key):
+                with self.assertRaises(HTTPException) as error:
+                    app.adjustment(1, payload, identity, stale_key)
+                self.assertEqual(error.exception.status_code, 401)
+        with self.assertRaises(HTTPException) as error:
+            app.inventory(identity)
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertEqual(self.stock(), after)
+        self.assertEqual(self.get("/inventory/1/movements", "manager").json(), movements)
+        with app.db() as c:
+            attempts = app.rows(c, "SELECT key FROM idempotency WHERE user_id=?", (identity["id"],))
+        self.assertEqual(attempts, [{"key": key}])
+        # Restore fixture stock with a different, still-authorized account.
+        self.assertEqual(self.post("/inventory/1/adjust", "manager",
+                                   {"delta": -1, "reason": "cleanup"},
+                                   "inflight-restore").status_code, 200)
+
+    def test_replayed_adjustments_and_order_actions_require_current_scope_and_role(self):
+        # All data and assignment changes below are confined to the test DB.
+        email = "replay-scope-manager@demo.test"
+        account = self.provision("manager", email, 1)
+        self.assertEqual(account.status_code, 200, account.text)
+        uid = account.json()["id"]
+
+        def login_as_actor():
+            result = self.login(email)
+            self.assertEqual(result.status_code, 200, result.text)
+            return {"Authorization": "Bearer " + result.json()["token"]}
+
+        issued = login_as_actor()
+
+        def action(path, payload, key):
+            return self.client.post("/api/v1" + path, json=payload,
+                                    headers={**issued, "Idempotency-Key": key})
+
+        new = self.post("/listings", "manager", {"name":"Replay scope seed fixture", "sku":"QA-REPLAY-SCOPE",
+                        "category":"Seeds", "unit":"bag", "price":2500, "threshold":1})
+        self.assertEqual(new.status_code, 200, new.text)
+        lid = new.json()["id"]
+        adjustment = (f"/inventory/{lid}/adjust", {"delta":4,"reason":"QA stock fixture"}, "replay-adjust")
+        adjusted = action(*adjustment)
+        self.assertEqual(adjusted.status_code, 200, adjusted.text)
+        self.assertEqual(action(*adjustment).json(), adjusted.json())
+
+        made = self.post("/orders", "farmer", self.order_payload(lid, 2), "replay-scope-order")
+        self.assertEqual(made.status_code, 200, made.text)
+        order = made.json()
+        base = f"/orders/{order['id']}"
+        operations = [
+            (base+"/confirm", {}, "replay-confirm"),
+            (base+"/prepare", {}, "replay-prepare"),
+            (base+"/handover", {"notes":"Synthetic handover"}, "replay-handover"),
+            (base+"/payment", {"payment_status":"Paid"}, "replay-payment"),
+            (base+"/return", {"line_id":order["lines"][0]["id"],"qty":1,"reason":"QA return"}, "replay-return"),
+        ]
+        cancelled = self.post("/orders", "farmer", self.order_payload(lid,1), "replay-scope-cancel-order")
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        operations.append((f"/orders/{cancelled.json()['id']}/cancel", {"reason":"QA cancellation"}, "replay-cancel"))
+        snapshots = {}
+        for op in operations:
+            result = action(*op)
+            self.assertEqual(result.status_code, 200, result.text)
+            snapshots[op[2]] = result.json()
+        # Replay even after subsequent workflow transitions: status checks
+        # are for fresh writes, not successful retries.
+        for op in operations:
+            self.assertEqual(action(*op).json(), snapshots[op[2]])
+
+        def state():
+            with app.db() as c:
+                return {
+                    "stock": app.one(c,"SELECT * FROM listings WHERE id=?",(lid,)),
+                    "ledger": app.rows(c,"SELECT * FROM movements WHERE listing_id=? ORDER BY id",(lid,)),
+                    "orders": app.rows(c,"SELECT * FROM orders WHERE id IN (?,?) ORDER BY id",
+                                      (order["id"],cancelled.json()["id"])),
+                    "lines": app.rows(c,"SELECT * FROM order_lines WHERE order_id IN (?,?) ORDER BY id",
+                                     (order["id"],cancelled.json()["id"])),
+                    "audit": app.rows(c,"SELECT * FROM audit WHERE actor=? ORDER BY id",("Isolated QA account",)),
+                    "notifications": app.rows(c,"SELECT * FROM notifications ORDER BY id"),
+                    "idempotency": app.rows(c,"SELECT * FROM idempotency WHERE user_id=? ORDER BY operation,key",(uid,)),
+                }
+
+        # Downgrading to staff removes write capabilities even though it
+        # leaves read access to this store's orders and inventory.
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='staff' WHERE id=?",(uid,))
+        issued = login_as_actor()
+        baseline = state()
+        for op in (adjustment, operations[4]):
+            self.assertEqual(action(*op).status_code,403)
+            self.assertEqual(action(op[0],op[1],op[2]+"-fresh").status_code,403)
+        for op in operations[:4]+operations[5:]:
+            self.assertEqual(action(*op).json(),snapshots[op[2]])
+        self.assertEqual(state(),baseline)
+
+        # The same actor with a different store cannot read an old cached
+        # response, see whether its key matches, or post a new mutation.
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='manager',store_id=2 WHERE id=?",(uid,))
+        issued = login_as_actor()
+        baseline = state()
+        for op in [adjustment]+operations:
+            with self.subTest(path=op[0]):
+                self.assertEqual(action(*op).status_code,404)
+                self.assertEqual(action(op[0],{**op[1],"extra":"changed"},op[2]).status_code,404)
+                self.assertEqual(action(op[0],op[1],op[2]+"-fresh").status_code,404)
+        self.assertEqual(state(),baseline)
+
+        # Moving to farmer cannot replay staff-only actions, nor cancel an
+        # order owned by another farmer; platform admins have no such access.
+        for role in ("farmer","admin"):
+            with app.db(True) as c:
+                c.execute("UPDATE users SET role=?,store_id=NULL WHERE id=?",(role,uid))
+            issued=login_as_actor()
+            baseline=state()
+            for op in [adjustment]+operations[:5]:
+                self.assertEqual(action(*op).status_code,403)
+            self.assertEqual(action(*operations[5]).status_code,404 if role=="farmer" else 403)
+            self.assertEqual(state(),baseline)
+
+    def test_captured_session_cannot_act_after_scope_change_expiry_or_signout(self):
+        email = "inflight-scope@demo.test"
+        user = self.provision("manager", email, 1)
+        self.assertEqual(user.status_code, 200, user.text)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        identity = app.auth("Bearer " + login.json()["token"])
+        baseline = self.stock()
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=2 WHERE id=?", (identity["id"],))
+        with self.assertRaises(HTTPException) as error:
+            app.adjustment(1, {"delta": 1, "reason": "stale scope"}, identity, "scope-race")
+        self.assertEqual(error.exception.status_code, 401)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=1 WHERE id=?", (identity["id"],))
+            c.execute("UPDATE sessions SET expires=? WHERE token=?",
+                      ("2000-01-01T00:00:00+00:00", identity["session"]))
+        with self.assertRaises(HTTPException) as error:
+            app.inventory(identity)
+        self.assertEqual(error.exception.status_code, 401)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        identity = app.auth("Bearer " + login.json()["token"])
+        app.signout(identity)
+        with self.assertRaises(HTTPException) as error:
+            app.adjustment(1, {"delta": 1, "reason": "stale signout"}, identity, "signout-race")
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertEqual(self.stock(), baseline)
+
+    def test_password_change_authentication_validation_and_atomic_revocation(self):
+        email="password-change-qa@demo.test"
+        previous="QA-only-password-2026"
+        replacement="QA-replacement-password-2026"
+        account=self.provision("farmer",email)
+        self.assertEqual(account.status_code,200,account.text)
+        uid=account.json()["id"]
+        first=self.login(email); second=self.login(email)
+        self.assertEqual(first.status_code,200,first.text)
+        self.assertEqual(second.status_code,200,second.text)
+        headers={"Authorization":"Bearer "+first.json()["token"]}
+        second_headers={"Authorization":"Bearer "+second.json()["token"]}
+        path="/api/v1/auth/change-password"
+        payload={"current_password":previous,"new_password":replacement}
+        self.assertEqual(self.client.post(path,json=payload).status_code,401)
+        for invalid in ({"new_password":"short"}, {"new_password":" " * 12},
+                        {"new_password":previous},{"current_password":12},
+                        {"user_id":1}, {"new_password":"x"*257}):
+            result=self.client.post(path,headers=headers,json={**payload,**invalid})
+            self.assertEqual(result.status_code,422,result.text)
+            self.assertNotIn(previous,result.text)
+            self.assertNotIn(replacement,result.text)
+        with app.db() as c:
+            before=app.one(c,"SELECT hash FROM users WHERE id=?",(uid,))["hash"]
+        wrong=self.client.post(path,headers=headers,json={**payload,"current_password":"incorrect-fixture-password"})
+        self.assertEqual(wrong.status_code,403,wrong.text)
+        self.assertEqual(self.client.get("/api/v1/me",headers=headers).status_code,200)
+        # A failure after changing the hash and deleting sessions must roll back both.
+        with patch.object(app,"audit",side_effect=RuntimeError("synthetic audit failure")):
+            failed=self.client.post(path,headers=headers,json=payload)
+        self.assertEqual(failed.status_code,500)
+        self.assertEqual(self.client.get("/api/v1/me",headers=second_headers).status_code,200)
+        with app.db() as c:
+            self.assertEqual(app.one(c,"SELECT hash FROM users WHERE id=?",(uid,))["hash"],before)
+        result=self.client.post(path,headers=headers,json=payload)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json(),{"ok":True})
+        for issued in (headers,second_headers):
+            self.assertEqual(self.client.get("/api/v1/me",headers=issued).status_code,401)
+            self.assertEqual(self.client.post(path,headers=issued,json=payload).status_code,401)
+        self.assertEqual(self.login(email,previous).status_code,401)
+        fresh=self.login(email,replacement)
+        self.assertEqual(fresh.status_code,200,fresh.text)
+        self.assertEqual(self.get("/me","farmer").status_code,200)
+        with app.db() as c:
+            changed=app.one(c,"SELECT hash FROM users WHERE id=?",(uid,))["hash"]
+            self.assertNotEqual(changed,before)
+            self.assertEqual(len(changed.split("$")[0]),32)
+            self.assertNotIn(replacement,changed)
+            self.assertEqual(changed,app.password(replacement,changed.split("$")[0]))
+            events=app.rows(c,"SELECT action,reason FROM audit WHERE entity='User' AND ref=? AND action='Password changed'",(uid,))
+        self.assertEqual(events,[{"action":"Password changed","reason":""}])
+
+    def test_competing_password_changes_only_one_wins(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        email="password-race-qa@demo.test"
+        account=self.provision("farmer",email)
+        self.assertEqual(account.status_code,200,account.text)
+        headers=[{"Authorization":"Bearer "+self.login(email).json()["token"]} for _ in range(2)]
+        barrier=Barrier(2)
+        candidates=["QA-race-password-alpha","QA-race-password-bravo"]
+        def change(i):
+            barrier.wait(timeout=5)
+            return self.client.post("/api/v1/auth/change-password",headers=headers[i],
+                                    json={"current_password":"QA-only-password-2026","new_password":candidates[i]})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(change,range(2)))
+        self.assertEqual(sorted(x.status_code for x in results),[200,401])
+        winner=next(i for i,x in enumerate(results) if x.status_code==200)
+        self.assertEqual(self.login(email,candidates[winner]).status_code,200)
+        self.assertEqual(self.login(email,candidates[1-winner]).status_code,401)
+        for issued in headers:
+            self.assertEqual(self.client.get("/api/v1/me",headers=issued).status_code,401)
+
+    def test_password_change_throttles_across_sessions_and_recovers(self):
+        email="password-throttle-qa@demo.test"
+        account=self.provision("farmer",email)
+        self.assertEqual(account.status_code,200,account.text)
+        tokens=[self.login(email).json()["token"] for _ in range(2)]
+        headers=[{"Authorization":"Bearer "+token} for token in tokens]
+        path="/api/v1/auth/change-password"
+        payload={"current_password":"not-the-password","new_password":"QA-replaced-credential"}
+        for i in range(6):
+            result=self.client.post(path,headers=headers[i%2],json=payload)
+            self.assertEqual(result.status_code,403,result.text)
+        payload["current_password"]="QA-only-password-2026"
+        self.assertEqual(self.client.post(path,headers=headers[1],json=payload).status_code,429)
+        self.assertEqual(self.client.get("/api/v1/me",headers=headers[0]).status_code,200)
+        uid=account.json()["id"]
+        attempt_key=app.hashlib.sha256(f"password-change:{uid}".encode()).hexdigest()
+        with app.db(True) as c:
+            self.assertEqual(app.one(c,"SELECT count FROM auth_attempts WHERE key=?",(attempt_key,))["count"],6)
+            c.execute("UPDATE auth_attempts SET window_start=window_start-301 WHERE key=?",(attempt_key,))
+        self.assertEqual(self.client.post(path,headers=headers[0],json=payload).status_code,200)
+        with app.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM auth_attempts WHERE key=?",(attempt_key,)).fetchone())
+        self.assertEqual(self.login(email,"QA-replaced-credential").status_code,200)
+
+    def test_invalid_password_is_not_echoed_in_validation_errors(self):
+        secret_probe = "not-a-real-secret-" * 20
+        result = self.login("farmer@demo.test", secret_probe)
+        self.assertEqual(result.status_code, 422)
+        self.assertNotIn(secret_probe, result.text)
+
+    def test_oversized_path_ids_and_invalid_status_rejected(self):
+        invalid_id = 2**100
+        for path in (f"/inventory/{invalid_id}/movements",):
+            self.assert_client_error(self.get(path, "manager"))
+        for path in (f"/purchase-orders/{invalid_id}/approve", f"/orders/{invalid_id}/confirm"):
+            self.assert_client_error(self.post(path, "manager", {}, "huge-id"))
+        original = self.stock()
+        for inval in (True, 1.0, {}, []):
+            response = self.client.patch(
+                "/api/v1/listings/1", headers=self.auth["manager"], json={"active": inval}
+            )
+            self.assert_client_error(response)
+        self.assertEqual(self.stock()["active"], original["active"])
+
+    def test_return_requires_strict_line_id_without_mutating_stock(self):
+        order_resp = self.post("/orders", "farmer", self.order_payload(), "return-id-check")
+        self.assertEqual(order_resp.status_code, 200, order_resp.text)
+        order = order_resp.json()
+        for action in ("confirm", "prepare", "handover"):
+            result = self.post(f"/orders/{order['id']}/{action}", "staff", {}, "return-id-lifecycle")
+            self.assertEqual(result.status_code, 200, result.text)
+        before = self.stock()
+        line_id = order["lines"][0]["id"]
+        response = self.post(
+            f"/orders/{order['id']}/return", "manager",
+            {"line_id": float(line_id), "qty": 1, "reason": "invalid ID type"}, "return-id-invalid",
+        )
+        self.assert_client_error(response)
+        self.assertEqual(self.stock()["on_hand"], before["on_hand"])
+        response = self.post(
+            f"/orders/{order['id']}/return", "manager",
+            {"line_id": line_id, "qty": 1, "reason": "valid ID cleanup"}, "return-id-valid",
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_sensitive_responses_no_store_and_browser_policy(self):
+        result = self.get("/me", "admin")
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("no-store", result.headers.get("cache-control", ""))
+        self.assertEqual(result.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(result.headers.get("x-frame-options"), "DENY")
+        self.assertIn("script-src 'self'", result.headers.get("content-security-policy", ""))
+        result = self.client.get("/")
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("AgriDemo!2026", result.text)
+        script = self.client.get("/static/app.js")
+        self.assertEqual(script.status_code, 200)
+        self.assertNotIn("AgriDemo!2026", script.text)
