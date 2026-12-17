@@ -120,13 +120,29 @@ def health():
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
 @app.get("/")
 def home(): return FileResponse(ROOT/"static/index.html")
+def session_user(c,token):
+    r=c.execute("SELECT u.id,u.name,u.email,u.role,u.store_id,u.active FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.active=1 AND (u.role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=u.store_id AND st.active=1))",(token,now())).fetchone()
+    if not r: fail(401,"Session expired")
+    u=dict(r); u["session"]=token; return u
+
 def auth(authorization:str|None=Header(None)):
     if not authorization or not authorization.startswith("Bearer "): fail(401,"Sign in required")
     token=hashlib.sha256(authorization[7:].encode()).hexdigest()
     with db() as c:
-        r=c.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.active=1 AND (u.role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=u.store_id AND st.active=1))",(token,now())).fetchone()
-        if not r: fail(401,"Session expired")
-        u=dict(r); u.pop("hash"); u["session"]=token; return u
+        return session_user(c,token)
+
+@contextmanager
+def authorized_db(u,write=False):
+    # Authentication performs an initial check, but a concurrent revocation can
+    # commit before the operation gets its transaction. Recheck inside that
+    # transaction, after the write lock is acquired, before reading or mutating
+    # private data (including idempotency replays).
+    with db(write) as c:
+        current=session_user(c,u["session"])
+        if any(current[key]!=u[key] for key in ("id","role","store_id")):
+            fail(401,"Session permissions changed. Sign in again.")
+        u.update(current)
+        yield c
 def require(u,*roles):
     if u["role"] not in roles: fail(403,"Access denied")
 def store(u): 
@@ -214,30 +230,31 @@ def demo_signin(p:dict,request:Request):
 
 @app.post("/api/v1/auth/sign-out")
 def signout(u=Depends(auth)):
-    with db(True) as c: c.execute("DELETE FROM sessions WHERE token=?",(u["session"],))
+    with authorized_db(u,True) as c: c.execute("DELETE FROM sessions WHERE token=?",(u["session"],))
     return {"ok":True}
 @app.get("/api/v1/me")
 def me(u=Depends(auth)):
-    u.pop("session")
-    if u["store_id"]:
-        with db() as c: u["store_name"]=one(c,"SELECT name FROM stores WHERE id=?",(u["store_id"],))["name"]
-    return u
+    with authorized_db(u) as c:
+        result={k:v for k,v in u.items() if k!="session"}
+        if u["store_id"]:
+            result["store_name"]=one(c,"SELECT name FROM stores WHERE id=?",(u["store_id"],))["name"]
+        return result
 @app.get("/api/v1/listings")
 def browse(q:str="",category:str="",u=Depends(auth)):
-    with db() as c:
+    with authorized_db(u) as c:
         return rows(c,"SELECT l.id,l.store_id,l.sku,l.name,l.category,l.unit,l.price,l.on_hand-l.reserved AS available,s.name AS store_name FROM listings l JOIN stores s ON s.id=l.store_id WHERE l.active=1 AND s.active=1 AND (LOWER(l.name) LIKE LOWER(?) OR LOWER(l.sku) LIKE LOWER(?)) AND (?='' OR l.category=?) ORDER BY l.name",("%"+q+"%","%"+q+"%",category,category))
 @app.get("/api/v1/inventory")
 def inventory(u=Depends(auth)):
     sid=store(u)
-    with db() as c: return rows(c,"SELECT *,on_hand-reserved AS available FROM listings WHERE store_id=? ORDER BY name",(sid,))
+    with authorized_db(u) as c: return rows(c,"SELECT *,on_hand-reserved AS available FROM listings WHERE store_id=? ORDER BY name",(sid,))
 @app.get("/api/v1/inventory/{id}/movements")
 def ledger(id:int,u=Depends(auth)):
-    with db() as c:
+    with authorized_db(u) as c:
         listing(c,id,store(u)); return rows(c,"SELECT * FROM movements WHERE listing_id=? ORDER BY id DESC",(id,))
 @app.post("/api/v1/listings")
 def create_listing(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         try:
             id=insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,threshold) VALUES(?,?,?,?,?,?,?)",(sid,string(p.get("sku"),"SKU"),string(p.get("name"),"Name"),string(p.get("category"),"Category"),string(p.get("unit"),"Unit"),integer(p.get("price"),"Price"),integer(p.get("threshold"),"Threshold")))
         except (sqlite3.IntegrityError, DatabaseIntegrityError): fail(409,"SKU already exists")
@@ -245,7 +262,7 @@ def create_listing(p:dict,u=Depends(auth)):
 @app.patch("/api/v1/listings/{id}")
 def update_listing(id:int,p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         l=listing(c,id,sid)
         price=integer(p.get("price",l["price"]),"Price"); threshold=integer(p.get("threshold",l["threshold"]),"Threshold")
         active=p.get("active",l["active"])
@@ -255,7 +272,7 @@ def update_listing(id:int,p:dict,u=Depends(auth)):
 @app.post("/api/v1/inventory/{id}/adjust")
 def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         def run():
             l=listing(c,id,sid); delta=p.get("delta")
             if type(delta)!=int or not delta or abs(delta)>2_147_483_647: fail(422,"Enter a nonzero whole quantity")
@@ -267,17 +284,17 @@ def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Ide
 @app.get("/api/v1/suppliers")
 def suppliers(u=Depends(auth)):
     require(u,"manager")
-    with db() as c: return rows(c,"SELECT * FROM suppliers WHERE store_id=?",(store(u),))
+    with authorized_db(u) as c: return rows(c,"SELECT * FROM suppliers WHERE store_id=?",(store(u),))
 @app.post("/api/v1/suppliers")
 def supplier_create(p:dict,u=Depends(auth)):
     require(u,"manager")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         id=insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(store(u),string(p.get("name"),"Name"),str(p.get("contact",""))[:500],integer(p.get("lead_days"),"Lead days")))
         audit(c,u,store(u),"Supplier",id,"Created"); return {"id":id}
 @app.get("/api/v1/purchase-orders")
 def pos(u=Depends(auth)):
     sid=store(u)
-    with db() as c:
+    with authorized_db(u) as c:
         result=rows(c,"SELECT p.*,l.name AS product,l.sku,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.store_id=? ORDER BY p.id DESC",(sid,))
         if u["role"]=="staff":
             for r in result:r.pop("cost")
@@ -285,7 +302,7 @@ def pos(u=Depends(auth)):
 @app.post("/api/v1/purchase-orders")
 def create_po(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         supplier=one(c,"SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(integer(p.get("supplier_id"),"Supplier",1),sid))
         l=listing(c,integer(p.get("listing_id"),"Listing",1),sid)
         eta=string(p.get("eta"),"Expected date")
@@ -296,7 +313,7 @@ def create_po(p:dict,u=Depends(auth)):
 @app.post("/api/v1/purchase-orders/{id}/approve")
 def approve(id:int,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         p=po(c,id,sid)
         if p["status"]!="Draft": fail(409,"Only drafts can be approved")
         c.execute("UPDATE pos SET status='Approved' WHERE id=?",(id,)); audit(c,u,sid,"PO",id,"Approved")
@@ -304,7 +321,7 @@ def approve(id:int,u=Depends(auth)):
 @app.post("/api/v1/purchase-orders/{id}/receipts")
 def receive(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     sid=store(u)
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         def run():
             o=po(c,id,sid)
             if o["status"] not in ("Approved","Partial"): fail(409,"PO is not open for receipt")
@@ -321,14 +338,14 @@ def receive(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempo
         return once(c,u,f"receipt:{id}",key,p,run)
 @app.get("/api/v1/orders")
 def orders(u=Depends(auth)):
-    with db() as c:
+    with authorized_db(u) as c:
         if u["role"]=="farmer": ids=rows(c,"SELECT id FROM orders WHERE farmer_id=? ORDER BY id DESC",(u["id"],))
         else: ids=rows(c,"SELECT id FROM orders WHERE store_id=? ORDER BY id DESC",(store(u),))
         return [order(c,x["id"],u) for x in ids]
 @app.post("/api/v1/orders")
 def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"farmer")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         def run():
             sid=integer(p.get("store_id"),"Store",1)
             one(c,"SELECT id FROM stores WHERE id=? AND active=1",(sid,))
@@ -356,7 +373,7 @@ def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempote
         return once(c,u,"submit_order",key,p,run)
 @app.post("/api/v1/orders/{id}/{action}")
 def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         def run():
             o=order(c,id,u); sid=o["store_id"]; status=o["status"]; target=status; reason=""
             if action=="cancel":
@@ -401,27 +418,27 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
         return once(c,u,f"order:{id}:{action}",key,p,run)
 @app.get("/api/v1/notifications")
 def notifications(u=Depends(auth)):
-    with db() as c: return rows(c,"SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC",(u["id"],))
+    with authorized_db(u) as c: return rows(c,"SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC",(u["id"],))
 @app.post("/api/v1/notifications/read")
 def mark_read(u=Depends(auth)):
-    with db(True) as c: c.execute("UPDATE notifications SET read=1 WHERE user_id=?",(u["id"],))
+    with authorized_db(u,True) as c: c.execute("UPDATE notifications SET read=1 WHERE user_id=?",(u["id"],))
     return {"ok":True}
 @app.get("/api/v1/audit")
 def audits(u=Depends(auth)):
     require(u,"manager","admin")
-    with db() as c: return rows(c,"SELECT * FROM audit WHERE store_id=? ORDER BY id DESC LIMIT 300",(store(u),)) if u["role"]=="manager" else rows(c,"SELECT * FROM audit ORDER BY id DESC LIMIT 300")
+    with authorized_db(u) as c: return rows(c,"SELECT * FROM audit WHERE store_id=? ORDER BY id DESC LIMIT 300",(store(u),)) if u["role"]=="manager" else rows(c,"SELECT * FROM audit ORDER BY id DESC LIMIT 300")
 @app.get("/api/v1/admin/stores")
 def admin_stores(u=Depends(auth)):
     require(u,"admin")
-    with db() as c: return rows(c,"SELECT * FROM stores")
+    with authorized_db(u) as c: return rows(c,"SELECT * FROM stores")
 @app.get("/api/v1/admin/users")
 def admin_users(u=Depends(auth)):
     require(u,"admin")
-    with db() as c: return rows(c,"SELECT id,name,email,role,store_id,active FROM users")
+    with authorized_db(u) as c: return rows(c,"SELECT id,name,email,role,store_id,active FROM users")
 @app.get("/api/v1/staff")
 def staff(u=Depends(auth)):
     require(u,"manager")
-    with db() as c: return rows(c,"SELECT id,name,email,role,active FROM users WHERE store_id=?",(store(u),))
+    with authorized_db(u) as c: return rows(c,"SELECT id,name,email,role,active FROM users WHERE store_id=?",(store(u),))
 def provision_user(c,actor,p,role,sid):
     name=string(p.get("name"),"Name")
     email=valid_email(p.get("email"))
@@ -442,13 +459,13 @@ def provision_user(c,actor,p,role,sid):
 @app.post("/api/v1/admin/users")
 def admin_create_user(p:dict,u=Depends(auth)):
     require(u,"admin")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         return provision_user(c,u,p,p.get("role"),p.get("store_id"))
 
 @app.post("/api/v1/staff")
 def create_staff(p:dict,u=Depends(auth)):
     require(u,"manager")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         return provision_user(c,u,p,"staff",store(u))
 
 def user_status(c,actor,target,p):
@@ -463,14 +480,14 @@ def user_status(c,actor,target,p):
 @app.patch("/api/v1/admin/users/{id}")
 def admin_account_status(id:int,p:dict,u=Depends(auth)):
     require(u,"admin")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         target=one(c,"SELECT id,store_id,role FROM users WHERE id=?",(integer(id,"User ID",1),))
         return user_status(c,u,target,p)
 
 @app.patch("/api/v1/staff/{id}")
 def staff_account_status(id:int,p:dict,u=Depends(auth)):
     require(u,"manager")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         target=one(c,"SELECT id,store_id,role FROM users WHERE id=? AND store_id=? AND role='staff'",(integer(id,"User ID",1),store(u)))
         return user_status(c,u,target,p)
 
@@ -479,7 +496,7 @@ def store_status(id:int,p:dict,u=Depends(auth)):
     require(u,"admin")
     active=p.get("active")
     if type(active)!=int or active not in (0,1): fail(422,"Invalid store status")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         one(c,"SELECT id FROM stores WHERE id=?",(integer(id,"Store ID",1),))
         c.execute("UPDATE stores SET active=? WHERE id=?",(active,id))
         if not active: c.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE store_id=?)",(id,))
@@ -489,7 +506,7 @@ def store_status(id:int,p:dict,u=Depends(auth)):
 @app.post("/api/v1/admin/stores")
 def add_store(p:dict,u=Depends(auth)):
     require(u,"admin")
-    with db(True) as c:
+    with authorized_db(u,True) as c:
         id=insert_id(c, "INSERT INTO stores(name,location) VALUES(?,?)",(string(p.get("name"),"Name"),string(p.get("location"),"Location")))
         audit(c,u,id,"Store",id,"Created"); return {"id":id}
 def report(c,u,start,end,category):
@@ -510,10 +527,10 @@ def report(c,u,start,end,category):
     return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category}
 @app.get("/api/v1/reports")
 def reports(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends(auth)):
-    with db() as c: return report(c,u,start,end,category)
+    with authorized_db(u) as c: return report(c,u,start,end,category)
 @app.get("/api/v1/reports/export")
 def export(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends(auth)):
-    with db() as c: r=report(c,u,start,end,category)
+    with authorized_db(u) as c: r=report(c,u,start,end,category)
     stream=io.StringIO(); writer=csv.writer(stream); writer.writerow(["Date","Net sales PHP","Units"])
     for x in r["trend"]:writer.writerow([x["date"],f'{x["sales"]/100:.2f}',x["units"]])
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-sales.csv"})

@@ -44,8 +44,8 @@ def transaction(local_path: Path, write=False):
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
         try:
-            if write:
-                c.execute("BEGIN IMMEDIATE")
+            # Make authorization and private reads share a consistent snapshot.
+            c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield c
             c.commit()
         except sqlite3.IntegrityError as exc:
@@ -80,7 +80,11 @@ def transaction(local_path: Path, write=False):
         raise DatabaseUnavailableError("Database connection unavailable") from exc
     try:
         with conn.transaction():
-            if not write:
+            if write:
+                # Acquire the advisory lock, then check authorization in a fresh
+                # statement snapshot even if the database default is changed.
+                conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE")
+            else:
                 conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             conn.execute("SET LOCAL search_path TO agrigrow, pg_catalog")
             conn.execute("SET LOCAL statement_timeout TO '15s'")

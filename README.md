@@ -6,7 +6,7 @@ A runnable, data-backed first increment for a centralized agricultural supply ch
 
 Target project: https://lnpawzekulhktogypemj.supabase.co
 
-The API now defaults to Supabase PostgreSQL and fails closed without a server-side `DATABASE_URL`. Apply `supabase_schema.sql`, provision a restricted database login, configure hosting secrets and bootstrap the first admin using the instructions in [SUPABASE_SETUP.md](SUPABASE_SETUP.md). The real project migration and connection are not yet verified; do not expose live workflows before the production gates.
+The API now defaults to Supabase PostgreSQL and fails closed without a server-side `DATABASE_URL`. Apply `supabase_schema.sql`, provision a restricted database login, configure hosting secrets and bootstrap the first admin using the instructions in [SUPABASE_SETUP.md](SUPABASE_SETUP.md). The initial live private schema migration is verified; the application’s restricted runtime connection is not yet configured. Do not expose live workflows before the production gates.
 
 ## Run the explicit local development demo on Windows (PowerShell)
 
