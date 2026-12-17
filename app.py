@@ -156,13 +156,16 @@ def integer(x,name,minv=0):
 def string(x,name):
     if not isinstance(x,str) or not x.strip() or len(x)>500: fail(422,f"{name} is required (maximum 500 characters)")
     return x.strip()
+def optional_text(x,name):
+    if not isinstance(x,str) or len(x)>500: fail(422,f"{name} must be text (maximum 500 characters)")
+    return x.strip()
 def listing(c,id,sid): return one(c,"SELECT *,on_hand-reserved AS available FROM listings WHERE id=? AND store_id=?",(integer(id,"Listing ID",1),sid))
 def order(c,id,u):
     id=integer(id,"Order ID",1)
     if u["role"]=="farmer": o=one(c,"SELECT * FROM orders WHERE id=? AND farmer_id=?",(id,u["id"]))
     else: o=one(c,"SELECT * FROM orders WHERE id=? AND store_id=?",(id,store(u)))
     o["lines"]=rows(c,"SELECT * FROM order_lines WHERE order_id=?",(id,)); return o
-def po(c,id,sid): return one(c,"SELECT p.*,l.name AS product,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=? AND p.store_id=?",(integer(id,"PO ID",1),sid))
+def po(c,id,sid): return one(c,"SELECT p.*,l.name AS product,l.sku,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=? AND p.store_id=?",(integer(id,"PO ID",1),sid))
 def once(c,u,op,key,payload,fn):
     if not key or len(key)>150: fail(422,"Idempotency-Key required")
     fingerprint=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
@@ -334,6 +337,18 @@ def pos(u=Depends(auth)):
         if u["role"]=="staff":
             for r in result:r.pop("cost")
         return result
+@app.get("/api/v1/purchase-orders/{id}")
+def po_detail(id:int,u=Depends(auth)):
+    sid=store(u)
+    with authorized_db(u) as c:
+        result=po(c,id,sid)
+        history=rows(c,"SELECT id,accepted,rejected,lot,expiry,reason,created FROM receipts WHERE po_id=? ORDER BY id DESC",(id,))
+        result["outstanding"]=result["qty"]-result["received"]
+        result["rejected_total"]=sum(r["rejected"] for r in history)
+        result["history_reconciled"]=sum(r["accepted"] for r in history)==result["received"]
+        result["receipt_history"]=history
+        if u["role"]=="staff": result.pop("cost",None)
+        return result
 @app.post("/api/v1/purchase-orders")
 def create_po(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
@@ -357,20 +372,31 @@ def approve(id:int,u=Depends(auth)):
 def receive(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     sid=store(u)
     with authorized_db(u,True) as c:
+        # Scope even cached idempotency responses to the actor's current store.
+        o=po(c,id,sid)
         def run():
-            o=po(c,id,sid)
             if o["status"] not in ("Approved","Partial"): fail(409,"PO is not open for receipt")
             accepted=integer(p.get("accepted"),"Accepted"); rejected=integer(p.get("rejected",0),"Rejected")
             if accepted+rejected==0 or accepted+rejected>o["qty"]-o["received"]: fail(409,"Receipt exceeds outstanding quantity or is empty")
-            reason=string(p.get("reason"),"Rejection reason") if rejected else str(p.get("reason",""))
-            rid=insert_id(c, "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) VALUES(?,?,?,?,?,?,?)",(id,accepted,rejected,str(p.get("lot","")),str(p.get("expiry","")),reason,now()))
+            reason=string(p.get("reason"),"Rejection reason") if rejected else optional_text(p.get("reason",""),"Receipt notes")
+            lot=optional_text(p.get("lot",""),"Lot reference")
+            expiry=optional_text(p.get("expiry",""),"Expiry date")
+            if expiry:
+                try: parse_date(expiry)
+                except ValueError: fail(422,"Invalid expiry date")
+            rid=insert_id(c, "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) VALUES(?,?,?,?,?,?,?)",(id,accepted,rejected,lot,expiry,reason,now()))
             if accepted: move(c,u,listing(c,o["listing_id"],sid),accepted,"Receipt",f"REC-{rid}",reason)
             received=o["received"]+accepted
             c.execute("UPDATE pos SET received=?,status=? WHERE id=?",(received,"Received" if received==o["qty"] else "Partial",id))
             audit(c,u,sid,"PO",id,"Receipt posted",reason); result=po(c,id,sid)
-            if u["role"]=="staff": result.pop("cost")
+            result["receipt_id"]=rid
+            result["outstanding"]=result["qty"]-result["received"]
+            if u["role"]=="staff": result.pop("cost",None)
             return result
-        return once(c,u,f"receipt:{id}",key,p,run)
+        result=once(c,u,f"receipt:{id}",key,p,run)
+        # Replays may have been recorded while the actor had a different role.
+        if u["role"]=="staff": result.pop("cost",None)
+        return result
 @app.get("/api/v1/orders")
 def orders(u=Depends(auth)):
     with authorized_db(u) as c:
