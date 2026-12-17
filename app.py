@@ -36,48 +36,141 @@ def move(c,u,l,delta,kind,source,reason=""):
     c.execute("UPDATE listings SET on_hand=on_hand+? WHERE id=?",(delta,l["id"]))
     c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(l["id"],delta,kind,source,u["name"],reason,now()))
 def notify(c,uid,msg): c.execute("INSERT INTO notifications(user_id,message,created) VALUES(?,?,?)",(uid,msg,now()))
+SQLITE_SCHEMA="""
+CREATE TABLE IF NOT EXISTS stores(id INTEGER PRIMARY KEY,name TEXT NOT NULL,location TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,contact TEXT NOT NULL DEFAULT '',hours TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,hash TEXT NOT NULL,role TEXT NOT NULL,store_id INTEGER REFERENCES stores(id),active INTEGER DEFAULT 1,phone TEXT NOT NULL DEFAULT '',address TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),expires TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS listings(id INTEGER PRIMARY KEY,store_id INTEGER NOT NULL REFERENCES stores(id),sku TEXT NOT NULL,name TEXT NOT NULL,category TEXT NOT NULL,unit TEXT NOT NULL,price INTEGER CHECK(price>=0),on_hand INTEGER DEFAULT 0 CHECK(on_hand>=0),reserved INTEGER DEFAULT 0 CHECK(reserved>=0 AND reserved<=on_hand),threshold INTEGER DEFAULT 10 CHECK(threshold>=0),active INTEGER DEFAULT 1,description TEXT NOT NULL DEFAULT '',supplier_id INTEGER,UNIQUE(store_id,sku));
+CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY,store_id INTEGER REFERENCES stores(id),name TEXT NOT NULL,contact TEXT,lead_days INTEGER CHECK(lead_days>=0),active INTEGER DEFAULT 1,email TEXT NOT NULL DEFAULT '',phone TEXT NOT NULL DEFAULT '',address TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS pos(id INTEGER PRIMARY KEY,store_id INTEGER REFERENCES stores(id),supplier_id INTEGER REFERENCES suppliers(id),listing_id INTEGER REFERENCES listings(id),qty INTEGER CHECK(qty>0),cost INTEGER CHECK(cost>=0),received INTEGER DEFAULT 0 CHECK(received>=0 AND received<=qty),status TEXT DEFAULT 'Draft',eta TEXT,created TEXT,notes TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS po_lines(id INTEGER PRIMARY KEY,po_id INTEGER NOT NULL REFERENCES pos(id),listing_id INTEGER NOT NULL REFERENCES listings(id),qty INTEGER NOT NULL CHECK(qty>0),cost INTEGER NOT NULL CHECK(cost>=0),received INTEGER NOT NULL DEFAULT 0 CHECK(received>=0 AND received<=qty),UNIQUE(po_id,listing_id));
+CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY,po_id INTEGER REFERENCES pos(id),accepted INTEGER CHECK(accepted>=0),rejected INTEGER CHECK(rejected>=0),lot TEXT,expiry TEXT,reason TEXT,created TEXT,line_id INTEGER REFERENCES po_lines(id));
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,store_id INTEGER REFERENCES stores(id),farmer_id INTEGER REFERENCES users(id),status TEXT,fulfillment TEXT,payment_method TEXT,payment_status TEXT DEFAULT 'Unpaid',contact TEXT,address TEXT,total INTEGER,created TEXT,updated TEXT,completed_at TEXT,notes TEXT DEFAULT '',courier TEXT NOT NULL DEFAULT '',vehicle TEXT NOT NULL DEFAULT '',delivery_eta TEXT NOT NULL DEFAULT '',dispatched_at TEXT);
+CREATE TABLE IF NOT EXISTS order_lines(id INTEGER PRIMARY KEY,order_id INTEGER REFERENCES orders(id),listing_id INTEGER REFERENCES listings(id),name TEXT,sku TEXT,unit TEXT,qty INTEGER CHECK(qty>0),price INTEGER,returned INTEGER DEFAULT 0 CHECK(returned>=0 AND returned<=qty));
+CREATE TABLE IF NOT EXISTS order_events(id INTEGER PRIMARY KEY,order_id INTEGER NOT NULL REFERENCES orders(id),status TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',actor TEXT NOT NULL,created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,listing_id INTEGER REFERENCES listings(id),delta INTEGER,kind TEXT,source TEXT,actor TEXT,reason TEXT,created TEXT);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,store_id INTEGER,actor TEXT,entity TEXT,ref INTEGER,action TEXT,reason TEXT,created TEXT);
+CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),message TEXT,created TEXT,read INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS idempotency(user_id INTEGER,operation TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(user_id,operation,key));
+CREATE TABLE IF NOT EXISTS auth_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL CHECK(count>=0),window_start INTEGER NOT NULL);
+"""
+# Columns added after the first schema. Older local databases are upgraded in place.
+SQLITE_COLUMNS={"stores":[("contact","TEXT NOT NULL DEFAULT ''"),("hours","TEXT NOT NULL DEFAULT ''")],
+ "users":[("phone","TEXT NOT NULL DEFAULT ''"),("address","TEXT NOT NULL DEFAULT ''")],
+ "listings":[("description","TEXT NOT NULL DEFAULT ''"),("supplier_id","INTEGER")],
+ "suppliers":[("email","TEXT NOT NULL DEFAULT ''"),("phone","TEXT NOT NULL DEFAULT ''"),("address","TEXT NOT NULL DEFAULT ''")],
+ "pos":[("notes","TEXT NOT NULL DEFAULT ''")],
+ "receipts":[("line_id","INTEGER REFERENCES po_lines(id)")],
+ "orders":[("courier","TEXT NOT NULL DEFAULT ''"),("vehicle","TEXT NOT NULL DEFAULT ''"),("delivery_eta","TEXT NOT NULL DEFAULT ''"),("dispatched_at","TEXT")]}
+
+def backfill_po_lines(c):
+    # Purchase orders created before multi-line purchasing become one line each.
+    c.execute("INSERT INTO po_lines(po_id,listing_id,qty,cost,received) SELECT p.id,p.listing_id,p.qty,p.cost,p.received FROM pos p WHERE NOT EXISTS(SELECT 1 FROM po_lines pl WHERE pl.po_id=p.id)")
+    c.execute("UPDATE receipts SET line_id=(SELECT MIN(pl.id) FROM po_lines pl WHERE pl.po_id=receipts.po_id) WHERE line_id IS NULL")
+
+def demo_enabled():
+    return backend()=="sqlite" or os.environ.get("AGRIGROW_DEMO","").lower() in ("1","true","yes")
+
+DEMO_PASSWORD="AgriDemo!2026"
+def seed(c):
+    """Synthetic sample data so every screen has something to show."""
+    stamp=lambda days,hours=0:(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=days,hours=hours)).isoformat()
+    s1=insert_id(c,"INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",("AgriGrow Bacolod","Lacson St., Bacolod City","0917 555 0101","Mon–Sat 7:00–18:00"))
+    s2=insert_id(c,"INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",("Harvest Point","Rizal St., Silay City","0917 555 0202","Mon–Sun 6:00–17:00"))
+    users={}
+    for key,name,email,role,sid,phone,address in [("manager","Maria Santos","manager@demo.test","manager",s1,"0917 100 0001",""),("farmer","Juan Reyes","farmer@demo.test","farmer",None,"0918 200 0002","Purok 3, Brgy. Alijis, Bacolod City"),("staff","Alex Cruz","staff@demo.test","staff",s1,"0917 100 0003",""),("admin","System Admin","admin@demo.test","admin",None,"",""),("manager2","Lina Flores","manager2@demo.test","manager",s2,"0917 300 0004",""),("farmer2","Rosa Villanueva","rosa@demo.test","farmer",None,"0919 400 0005","Brgy. Guimbala-on, Silay City")]:
+        users[key]=insert_id(c,"INSERT INTO users(name,email,hash,role,store_id,phone,address) VALUES(?,?,?,?,?,?,?)",(name,email,password(DEMO_PASSWORD),role,sid,phone,address))
+    suppliers=[insert_id(c,"INSERT INTO suppliers(store_id,name,contact,lead_days,email,phone,address) VALUES(?,?,?,?,?,?,?)",x) for x in [
+        (s1,"GreenFields Agricultural Supply","Ramon Dela Cruz",5,"orders@greenfields.example","034 433 1100","Mandalagan, Bacolod City"),
+        (s1,"Negros Seed Cooperative","Elena Gomez",7,"coop@negrosseed.example","034 709 2211","Talisay City"),
+        (s2,"Visayas Farm Inputs","Carlo Tan",4,"hello@vfi.example","034 495 3300","Silay City"),
+        (s1,"AgriTools Visayas","Paolo Lim",10,"sales@agritools.example","032 255 8800","Mandaue City, Cebu")]]
+    products=[(s1,"SD-001","Hybrid corn seeds","Seeds","bag",75000,120,20,"High-yield yellow hybrid corn, 18 kg bag. Suited for wet and dry season planting.",0),
+        (s1,"FT-002","Complete fertilizer 14-14-14","Fertilizers","50 kg bag",185000,45,15,"Balanced NPK fertilizer for basal application on rice, corn and vegetables.",0),
+        (s1,"SD-003","Certified rice seeds","Seeds","20 kg bag",145000,8,15,"PSB-certified inbred rice seeds with 85% minimum germination.",1),
+        (s1,"TL-004","Garden hand sprayer","Tools","piece",42500,35,10,"16-liter knapsack sprayer with adjustable brass nozzle.",3),
+        (s1,"FT-005","Organic compost","Fertilizers","25 kg bag",35000,6,10,"Vermicompost-based soil conditioner for organic farms.",0),
+        (s1,"IR-006","Drip irrigation kit","Equipment","set",125000,22,5,"Drip line kit covering 500 sq m with filter and connectors.",3),
+        (s2,"SG-001","Vegetable seed mix","Seeds","pack",9500,100,10,"Assorted pechay, okra, eggplant and tomato seeds.",2),
+        (s2,"FT-007","Organic fertilizer","Fertilizers","bag",55000,30,10,"Chicken-manure based organic fertilizer, 40 kg.",2),
+        (s1,"FT-008","Urea 46-0-0","Fertilizers","50 kg bag",160000,60,20,"Nitrogen top-dress fertilizer for leafy growth.",0),
+        (s1,"CP-009","Herbicide 1 L","Crop protection","bottle",68000,0,8,"Pre-emergence herbicide for rice and corn. Follow label directions.",0),
+        (s2,"TL-010","Bolo knife","Tools","piece",38000,14,5,"Hand-forged carbon steel bolo with wooden handle.",2)]
+    lids=[]
+    for sid,sku,name,cat,unit,price,qty,thr,desc,sup in products:
+        lid=insert_id(c,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold,description,supplier_id) VALUES(?,?,?,?,?,?,?,?,?,?)",(sid,sku,name,cat,unit,price,qty,thr,desc,suppliers[sup]))
+        lids.append(lid)
+        if qty: c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(lid,qty,"Opening","Opening balance","System","Sample data",stamp(30)))
+    # Purchase orders: one open with two lines, one received earlier, one draft.
+    def make_po(sid,sup,lines,status,eta,days,received=False):
+        qty=sum(q for _,q,_ in lines)
+        pid=insert_id(c,"INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) VALUES(?,?,?,?,?,?,?,?,?)",(sid,sup,lines[0][0],qty,lines[0][2],qty if received else 0,status,eta,stamp(days)))
+        for lid,q,cost in lines:
+            line=insert_id(c,"INSERT INTO po_lines(po_id,listing_id,qty,cost,received) VALUES(?,?,?,?,?)",(pid,lid,q,cost,q if received else 0))
+            if received:
+                rid=insert_id(c,"INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created,line_id) VALUES(?,?,?,?,?,?,?,?)",(pid,q,0,"LOT-"+str(pid*100+line),"","",stamp(days-3),line))
+                move(c,{"name":"Alex Cruz"},{"id":lid},q,"Receipt",f"REC-{rid}")
+        return pid
+    today=datetime.date.today()
+    make_po(s1,suppliers[1],[(lids[2],50,110000),(lids[0],40,58000)],"Approved",str(today+datetime.timedelta(days=4)),2)
+    make_po(s1,suppliers[0],[(lids[1],20,150000),(lids[8],30,130000)],"Received",str(today-datetime.timedelta(days=6)),12,True)
+    make_po(s1,suppliers[0],[(lids[4],40,25000)],"Draft",str(today+datetime.timedelta(days=7)),0)
+    make_po(s2,suppliers[2],[(lids[7],25,40000)],"Approved",str(today+datetime.timedelta(days=3)),1)
+    # Completed sales spread over the last two weeks for charts.
+    history=[(1,users["farmer"],[(0,2),(3,1)],"Pickup"),(2,users["farmer2"],[(1,1)],"Delivery"),(3,users["farmer"],[(8,2)],"Pickup"),(4,users["farmer2"],[(0,3),(5,1)],"Delivery"),(8,users["farmer"],[(1,2),(8,1)],"Pickup"),(8,users["farmer2"],[(3,2)],"Pickup"),(9,users["farmer"],[(0,1)],"Delivery"),(11,users["farmer"],[(5,1),(1,1)],"Pickup"),(13,users["farmer2"],[(8,3)],"Pickup")]
+    farmer_info={users["farmer"]:("0918 200 0002","Purok 3, Brgy. Alijis, Bacolod City"),users["farmer2"]:("0919 400 0005","Brgy. Guimbala-on, Silay City")}
+    def make_order(fid,items,fulfillment,status,days,sid=s1,paid=False):
+        contact,address=farmer_info[fid]
+        if fulfillment=="Pickup": address=""
+        total=sum(products[i][5]*q for i,q in items)
+        done=stamp(days) if status=="Completed" else None
+        oid=insert_id(c,"INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,payment_status,contact,address,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(sid,fid,status,fulfillment,"Cash" if days%2 else "Bank transfer","Paid" if paid else "Unpaid",contact,address,total,stamp(days,4),stamp(days),done))
+        for i,q in items:
+            p=products[i]
+            c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",(oid,lids[i],p[2],p[1],p[4],q,p[5]))
+            if status=="Completed": move(c,{"name":"Alex Cruz"},{"id":lids[i]},-q,"Issue",f"ORD-{oid}","Handover")
+            elif status!="Cancelled": c.execute("UPDATE listings SET reserved=reserved+? WHERE id=?",(q,lids[i]))
+        flow=["Submitted","Confirmed","Ready"]+(["Dispatched"] if fulfillment=="Delivery" else [])+["Completed"]
+        steps=flow[:flow.index(status)+1] if status in flow else ["Submitted",status]
+        for n,st in enumerate(steps):
+            c.execute("INSERT INTO order_events(order_id,status,note,actor,created) VALUES(?,?,?,?,?)",(oid,st,"","System",stamp(days,max(0,4-n))))
+        return oid
+    for days,fid,items,ful in history: make_order(fid,items,ful,"Completed",days,paid=True)
+    make_order(users["farmer"],[(1,1)],"Pickup","Submitted",0)
+    make_order(users["farmer2"],[(0,2),(8,1)],"Delivery","Confirmed",0)
+    o=make_order(users["farmer"],[(5,1)],"Delivery","Ready",1)
+    o2=make_order(users["farmer2"],[(3,1)],"Delivery","Dispatched",1)
+    c.execute("UPDATE orders SET courier=?,vehicle=?,delivery_eta=?,dispatched_at=? WHERE id=?",("Store truck · Ben Ramos","ABC 1234",str(today),stamp(0,2),o2))
+    make_order(users["farmer"],[(6,4)],"Pickup","Confirmed",0,sid=s2)
+    notify(c,users["farmer"],"Welcome to AgriGrow. Browse supplies from stores near you.")
+    notify(c,users["manager"],"3 products are at or below their low-stock threshold.")
+
 def init():
     if backend() == "supabase":
+        if os.environ.get("AGRIGROW_AUTO_MIGRATE","").lower() in ("1","true","yes"):
+            apply_schema()
         with db() as c:
             c.execute("SELECT id FROM stores LIMIT 1")
+        if os.environ.get("AGRIGROW_SEED_DEMO","").lower() in ("1","true","yes"):
+            with db(True) as c:
+                if not c.execute("SELECT id FROM users LIMIT 1").fetchone(): seed(c)
         return
     DB.parent.mkdir(parents=True,exist_ok=True)
     with db(True) as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS stores(id INTEGER PRIMARY KEY,name TEXT NOT NULL,location TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,hash TEXT NOT NULL,role TEXT NOT NULL,store_id INTEGER REFERENCES stores(id),active INTEGER DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),expires TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS listings(id INTEGER PRIMARY KEY,store_id INTEGER NOT NULL REFERENCES stores(id),sku TEXT NOT NULL,name TEXT NOT NULL,category TEXT NOT NULL,unit TEXT NOT NULL,price INTEGER CHECK(price>=0),on_hand INTEGER DEFAULT 0 CHECK(on_hand>=0),reserved INTEGER DEFAULT 0 CHECK(reserved>=0 AND reserved<=on_hand),threshold INTEGER DEFAULT 10 CHECK(threshold>=0),active INTEGER DEFAULT 1,UNIQUE(store_id,sku));
-        CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY,store_id INTEGER REFERENCES stores(id),name TEXT NOT NULL,contact TEXT,lead_days INTEGER CHECK(lead_days>=0),active INTEGER DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS pos(id INTEGER PRIMARY KEY,store_id INTEGER REFERENCES stores(id),supplier_id INTEGER REFERENCES suppliers(id),listing_id INTEGER REFERENCES listings(id),qty INTEGER CHECK(qty>0),cost INTEGER CHECK(cost>=0),received INTEGER DEFAULT 0 CHECK(received>=0 AND received<=qty),status TEXT DEFAULT 'Draft',eta TEXT,created TEXT);
-        CREATE TABLE IF NOT EXISTS receipts(id INTEGER PRIMARY KEY,po_id INTEGER REFERENCES pos(id),accepted INTEGER CHECK(accepted>=0),rejected INTEGER CHECK(rejected>=0),lot TEXT,expiry TEXT,reason TEXT,created TEXT);
-        CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,store_id INTEGER REFERENCES stores(id),farmer_id INTEGER REFERENCES users(id),status TEXT,fulfillment TEXT,payment_method TEXT,payment_status TEXT DEFAULT 'Unpaid',contact TEXT,address TEXT,total INTEGER,created TEXT,updated TEXT,completed_at TEXT,notes TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS order_lines(id INTEGER PRIMARY KEY,order_id INTEGER REFERENCES orders(id),listing_id INTEGER REFERENCES listings(id),name TEXT,sku TEXT,unit TEXT,qty INTEGER CHECK(qty>0),price INTEGER,returned INTEGER DEFAULT 0 CHECK(returned>=0 AND returned<=qty));
-        CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,listing_id INTEGER REFERENCES listings(id),delta INTEGER,kind TEXT,source TEXT,actor TEXT,reason TEXT,created TEXT);
-        CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,store_id INTEGER,actor TEXT,entity TEXT,ref INTEGER,action TEXT,reason TEXT,created TEXT);
-        CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),message TEXT,created TEXT,read INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS idempotency(user_id INTEGER,operation TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(user_id,operation,key));
-        CREATE TABLE IF NOT EXISTS auth_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL CHECK(count>=0),window_start INTEGER NOT NULL);
-        """)
+        c.executescript(SQLITE_SCHEMA)
+        for table,cols in SQLITE_COLUMNS.items():
+            have={r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+            for name,decl in cols:
+                if name not in have: c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        backfill_po_lines(c)
         if c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: return
-        c.executemany("INSERT INTO stores(id,name,location) VALUES(?,?,?)",[(1,"AgriGrow Bacolod","Bacolod City"),(2,"Harvest Point","Silay City")])
-        for name,email,role,sid in [("Maria Santos","manager@demo.test","manager",1),("Juan Reyes","farmer@demo.test","farmer",None),("Alex Cruz","staff@demo.test","staff",1),("System Admin","admin@demo.test","admin",None),("Lina Flores","manager2@demo.test","manager",2)]:
-            c.execute("INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",(name,email,password("AgriDemo!2026"),role,sid))
-        products=[(1,"SD-001","Hybrid corn seeds","Seeds","bag",75000,120,20),(1,"FT-002","Complete fertilizer 14-14-14","Fertilizers","50 kg bag",185000,45,15),(1,"SD-003","Certified rice seeds","Seeds","20 kg bag",145000,8,15),(1,"TL-004","Garden hand sprayer","Tools","piece",42500,35,10),(1,"FT-005","Organic compost","Fertilizers","25 kg bag",35000,6,10),(1,"IR-006","Drip irrigation kit","Equipment","set",125000,22,5),(2,"SG-001","Vegetable seed mix","Seeds","pack",9500,100,10),(2,"FT-007","Organic fertilizer","Fertilizers","bag",55000,30,10)]
-        for p in products:
-            cur=c.execute("INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold) VALUES(?,?,?,?,?,?,?,?)",p)
-            c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(cur.lastrowid,p[-2],"Opening","Seed fixture","System","Development data",now()))
-        c.executemany("INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",[(1,"GreenFields Agricultural Supply","Supplier contact pending",5),(1,"Negros Seed Cooperative","Supplier contact pending",7),(2,"Visayas Farm Inputs","Supplier contact pending",4)])
-        c.execute("INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,status,eta,created) VALUES(1,1,3,50,110000,'Approved',?,?)",(str(datetime.date.today()+datetime.timedelta(days=5)),now()))
-        for i in range(3):
-            d=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=i*2+1)).isoformat()
-            o=c.execute("INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,payment_status,total,created,updated,completed_at) VALUES(1,2,'Completed','Pickup','Cash','Paid',?,?,?,?)",(75000*(i+1),d,d,d)).lastrowid
-            c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,1,'Hybrid corn seeds','SD-001','bag',?,75000)",(o,i+1))
-            move(c,{"name":"System"}, {"id":1},-(i+1),"Issue",f"ORD-{o}","Seed fixture")
-        o=c.execute("INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,total,created,updated) VALUES(1,2,'Submitted','Pickup','Cash',185000,?,?)",(now(),now())).lastrowid
-        c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,2,'Complete fertilizer 14-14-14','FT-002','50 kg bag',1,185000)",(o,))
-        c.execute("UPDATE listings SET reserved=1 WHERE id=2")
-        notify(c,2,"Your demo order has been submitted.")
+        seed(c)
+
+def apply_schema():
+    """Create or upgrade the agrigrow schema with the owner connection in DATABASE_URL."""
+    import psycopg
+    with psycopg.connect(os.environ["DATABASE_URL"],autocommit=True,prepare_threshold=None) as conn:
+        conn.execute((ROOT/"supabase_schema.sql").read_text(),prepare=False)
 @asynccontextmanager
 async def lifespan(app):
     init(); yield
@@ -109,7 +202,7 @@ async def db_integrity(request, exc):
     return JSONResponse(status_code=409,content={"detail":"Operation conflicts with database constraints."})
 @app.get("/api/v1/config")
 def public_config():
-    return {"demo":backend()=="sqlite","database":"Supabase PostgreSQL" if backend()=="supabase" else "Local SQLite"}
+    return {"demo":demo_enabled(),"database":"Supabase PostgreSQL" if backend()=="supabase" else "Local SQLite"}
 @app.get("/api/v1/health")
 def health():
     with db() as c:
@@ -164,8 +257,26 @@ def order(c,id,u):
     id=integer(id,"Order ID",1)
     if u["role"]=="farmer": o=one(c,"SELECT * FROM orders WHERE id=? AND farmer_id=?",(id,u["id"]))
     else: o=one(c,"SELECT * FROM orders WHERE id=? AND store_id=?",(id,store(u)))
-    o["lines"]=rows(c,"SELECT * FROM order_lines WHERE order_id=?",(id,)); return o
-def po(c,id,sid): return one(c,"SELECT p.*,l.name AS product,l.sku,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=? AND p.store_id=?",(integer(id,"PO ID",1),sid))
+    o["lines"]=rows(c,"SELECT * FROM order_lines WHERE order_id=?",(id,))
+    o["events"]=rows(c,"SELECT status,note,actor,created FROM order_events WHERE order_id=? ORDER BY id",(id,))
+    o["store_name"]=c.execute("SELECT name FROM stores WHERE id=?",(o["store_id"],)).fetchone()["name"]
+    farmer=c.execute("SELECT name FROM users WHERE id=?",(o["farmer_id"],)).fetchone()
+    o["farmer_name"]=farmer["name"] if farmer else ""
+    return o
+def event(c,u,order_id,status,note=""):
+    c.execute("INSERT INTO order_events(order_id,status,note,actor,created) VALUES(?,?,?,?,?)",(order_id,status,str(note or "")[:500],u["name"],now()))
+def notify_store(c,sid,msg):
+    for r in rows(c,"SELECT id FROM users WHERE store_id=? AND active=1 AND role IN ('manager','staff')",(sid,)): notify(c,r["id"],msg)
+def po(c,id,sid):
+    p=one(c,"SELECT p.*,l.name AS product,l.sku,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=? AND p.store_id=?",(integer(id,"PO ID",1),sid))
+    p["lines"]=rows(c,"SELECT pl.id,pl.listing_id,pl.qty,pl.cost,pl.received,pl.qty-pl.received AS outstanding,l.name AS product,l.sku,l.unit FROM po_lines pl JOIN listings l ON l.id=pl.listing_id WHERE pl.po_id=? ORDER BY pl.id",(p["id"],))
+    p["total_cost"]=sum(x["qty"]*x["cost"] for x in p["lines"])
+    if len(p["lines"])>1: p["product"]=f'{p["lines"][0]["product"]} +{len(p["lines"])-1} more'
+    return p
+def redact_cost(p):
+    p.pop("cost",None); p.pop("total_cost",None)
+    for line in p.get("lines",[]): line.pop("cost",None)
+    return p
 def once(c,u,op,key,payload,fn):
     if not key or len(key)>150: fail(422,"Idempotency-Key required")
     fingerprint=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
@@ -226,10 +337,10 @@ def signin(data:Credentials,request:Request):
 
 @app.post("/api/v1/auth/demo-sign-in")
 def demo_signin(p:dict,request:Request):
-    if backend()!="sqlite": fail(404,"Not found")
+    if not demo_enabled(): fail(404,"Not found")
     role=p.get("role")
     if role not in ("manager","farmer","staff","admin"): fail(422,"Invalid demo role")
-    return sign_in(Credentials(email=role+"@demo.test",password="AgriDemo!2026"),request)
+    return sign_in(Credentials(email=role+"@demo.test",password=DEMO_PASSWORD),request)
 
 class PasswordChange(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -274,13 +385,25 @@ def signout(u=Depends(auth)):
 def me(u=Depends(auth)):
     with authorized_db(u) as c:
         result={k:v for k,v in u.items() if k!="session"}
+        extra=one(c,"SELECT phone,address FROM users WHERE id=?",(u["id"],)); result.update(extra)
+        result["unread"]=c.execute("SELECT COUNT(*) AS n FROM notifications WHERE user_id=? AND read=0",(u["id"],)).fetchone()["n"]
         if u["store_id"]:
             result["store_name"]=one(c,"SELECT name FROM stores WHERE id=?",(u["store_id"],))["name"]
         return result
 @app.get("/api/v1/listings")
-def browse(q:str="",category:str="",u=Depends(auth)):
+def browse(q:str="",category:str="",store_id:int=0,u=Depends(auth)):
     with authorized_db(u) as c:
-        return rows(c,"SELECT l.id,l.store_id,l.sku,l.name,l.category,l.unit,l.price,l.on_hand-l.reserved AS available,s.name AS store_name FROM listings l JOIN stores s ON s.id=l.store_id WHERE l.active=1 AND s.active=1 AND (LOWER(l.name) LIKE LOWER(?) OR LOWER(l.sku) LIKE LOWER(?)) AND (?='' OR l.category=?) ORDER BY l.name",("%"+q+"%","%"+q+"%",category,category))
+        return rows(c,"SELECT l.id,l.store_id,l.sku,l.name,l.category,l.unit,l.price,l.description,l.on_hand-l.reserved AS available,s.name AS store_name,s.location AS store_location FROM listings l JOIN stores s ON s.id=l.store_id WHERE l.active=1 AND s.active=1 AND (LOWER(l.name) LIKE LOWER(?) OR LOWER(l.sku) LIKE LOWER(?)) AND (?='' OR l.category=?) AND (?=0 OR l.store_id=?) ORDER BY l.name",("%"+q+"%","%"+q+"%",category,category,store_id,store_id))
+@app.get("/api/v1/listings/{id}")
+def listing_detail(id:int,u=Depends(auth)):
+    with authorized_db(u) as c:
+        r=one(c,"SELECT l.id,l.store_id,l.sku,l.name,l.category,l.unit,l.price,l.description,l.on_hand-l.reserved AS available,s.name AS store_name,s.location AS store_location,s.contact AS store_contact,s.hours AS store_hours FROM listings l JOIN stores s ON s.id=l.store_id WHERE l.id=? AND l.active=1 AND s.active=1",(id,))
+        r["related"]=rows(c,"SELECT id,name,price,unit,category,on_hand-reserved AS available FROM listings WHERE store_id=? AND category=? AND id<>? AND active=1 ORDER BY name LIMIT 4",(r["store_id"],r["category"],id))
+        return r
+@app.get("/api/v1/stores")
+def store_directory(u=Depends(auth)):
+    with authorized_db(u) as c:
+        return rows(c,"SELECT s.id,s.name,s.location,s.contact,s.hours,(SELECT COUNT(*) FROM listings l WHERE l.store_id=s.id AND l.active=1) AS products FROM stores s WHERE s.active=1 ORDER BY s.name")
 @app.get("/api/v1/inventory")
 def inventory(u=Depends(auth)):
     sid=store(u)
@@ -294,7 +417,11 @@ def create_listing(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
         try:
-            id=insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,threshold) VALUES(?,?,?,?,?,?,?)",(sid,string(p.get("sku"),"SKU"),string(p.get("name"),"Name"),string(p.get("category"),"Category"),string(p.get("unit"),"Unit"),integer(p.get("price"),"Price"),integer(p.get("threshold"),"Threshold")))
+            supplier_id=p.get("supplier_id") or None
+            if supplier_id is not None: supplier_id=one(c,"SELECT id FROM suppliers WHERE id=? AND store_id=?",(integer(supplier_id,"Supplier",1),sid))["id"]
+            id=insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,threshold,description,supplier_id) VALUES(?,?,?,?,?,?,?,?,?)",(sid,string(p.get("sku"),"SKU"),string(p.get("name"),"Name"),string(p.get("category"),"Category"),string(p.get("unit"),"Unit"),integer(p.get("price"),"Price"),integer(p.get("threshold"),"Threshold"),optional_text(p.get("description",""),"Description"),supplier_id))
+            opening=p.get("opening_stock",0)
+            if opening: move(c,u,{"id":id},integer(opening,"Opening stock",1),"Opening","New listing","Opening balance")
         except (sqlite3.IntegrityError, DatabaseIntegrityError): fail(409,"SKU already exists")
         audit(c,u,sid,"Listing",id,"Created"); return listing(c,id,sid)
 @app.patch("/api/v1/listings/{id}")
@@ -305,7 +432,14 @@ def update_listing(id:int,p:dict,u=Depends(auth)):
         price=integer(p.get("price",l["price"]),"Price"); threshold=integer(p.get("threshold",l["threshold"]),"Threshold")
         active=p.get("active",l["active"])
         if type(active)!=int or active not in (0,1): fail(422,"Invalid active status")
-        c.execute("UPDATE listings SET price=?,threshold=?,active=? WHERE id=?",(price,threshold,active,id))
+        name=string(p.get("name",l["name"]),"Name"); sku=string(p.get("sku",l["sku"]),"SKU")
+        category=string(p.get("category",l["category"]),"Category"); unit=string(p.get("unit",l["unit"]),"Unit")
+        description=optional_text(p.get("description",l.get("description") or ""),"Description")
+        supplier_id=p.get("supplier_id",l.get("supplier_id"))
+        if supplier_id in ("",0): supplier_id=None
+        if supplier_id is not None: supplier_id=one(c,"SELECT id FROM suppliers WHERE id=? AND store_id=?",(integer(supplier_id,"Supplier",1),sid))["id"]
+        try: c.execute("UPDATE listings SET price=?,threshold=?,active=?,name=?,sku=?,category=?,unit=?,description=?,supplier_id=? WHERE id=?",(price,threshold,active,name,sku,category,unit,description,supplier_id,id))
+        except (sqlite3.IntegrityError, DatabaseIntegrityError): fail(409,"SKU already exists")
         audit(c,u,sid,"Listing",id,"Updated"); return listing(c,id,sid)
 @app.post("/api/v1/inventory/{id}/adjust")
 def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
@@ -325,43 +459,75 @@ def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Ide
 @app.get("/api/v1/suppliers")
 def suppliers(u=Depends(auth)):
     require(u,"manager")
-    with authorized_db(u) as c: return rows(c,"SELECT * FROM suppliers WHERE store_id=?",(store(u),))
+    with authorized_db(u) as c: return rows(c,"SELECT s.*,(SELECT COUNT(*) FROM pos p WHERE p.supplier_id=s.id AND p.status IN ('Approved','Partial')) AS open_pos,(SELECT COUNT(*) FROM listings l WHERE l.supplier_id=s.id) AS products FROM suppliers s WHERE s.store_id=? ORDER BY s.name",(store(u),))
 @app.post("/api/v1/suppliers")
 def supplier_create(p:dict,u=Depends(auth)):
     require(u,"manager")
     with authorized_db(u,True) as c:
-        id=insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(store(u),string(p.get("name"),"Name"),str(p.get("contact",""))[:500],integer(p.get("lead_days"),"Lead days")))
+        id=insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days,email,phone,address) VALUES(?,?,?,?,?,?,?)",(store(u),string(p.get("name"),"Name"),str(p.get("contact",""))[:500],integer(p.get("lead_days"),"Lead days"),optional_text(p.get("email",""),"Email"),optional_text(p.get("phone",""),"Phone"),optional_text(p.get("address",""),"Address")))
         audit(c,u,store(u),"Supplier",id,"Created"); return {"id":id}
+@app.get("/api/v1/suppliers/{id}")
+def supplier_detail(id:int,u=Depends(auth)):
+    require(u,"manager"); sid=store(u)
+    with authorized_db(u) as c:
+        s=one(c,"SELECT * FROM suppliers WHERE id=? AND store_id=?",(id,sid))
+        s["products"]=rows(c,"SELECT id,name,sku,unit,on_hand-reserved AS available,threshold FROM listings WHERE supplier_id=? AND store_id=? ORDER BY name",(id,sid))
+        s["purchase_orders"]=[po(c,x["id"],sid) for x in rows(c,"SELECT id FROM pos WHERE supplier_id=? AND store_id=? ORDER BY id DESC LIMIT 20",(id,sid))]
+        done=[p for p in s["purchase_orders"] if p["status"]=="Received"]
+        s["stats"]={"orders":len(s["purchase_orders"]),"received":len(done),"spend":sum(p["total_cost"] for p in s["purchase_orders"] if p["status"]!="Draft"),
+            "rejected":c.execute("SELECT COALESCE(SUM(r.rejected),0) AS n FROM receipts r JOIN pos p ON p.id=r.po_id WHERE p.supplier_id=? AND p.store_id=?",(id,sid)).fetchone()["n"]}
+        return s
+@app.patch("/api/v1/suppliers/{id}")
+def supplier_update(id:int,p:dict,u=Depends(auth)):
+    require(u,"manager"); sid=store(u)
+    with authorized_db(u,True) as c:
+        s=one(c,"SELECT * FROM suppliers WHERE id=? AND store_id=?",(id,sid))
+        active=p.get("active",s["active"])
+        if type(active)!=int or active not in (0,1): fail(422,"Invalid active status")
+        c.execute("UPDATE suppliers SET name=?,contact=?,lead_days=?,email=?,phone=?,address=?,active=? WHERE id=?",(string(p.get("name",s["name"]),"Name"),optional_text(p.get("contact",s["contact"] or ""),"Contact"),integer(p.get("lead_days",s["lead_days"]),"Lead days"),optional_text(p.get("email",s["email"]),"Email"),optional_text(p.get("phone",s["phone"]),"Phone"),optional_text(p.get("address",s["address"]),"Address"),active,id))
+        audit(c,u,sid,"Supplier",id,"Updated"); return one(c,"SELECT * FROM suppliers WHERE id=?",(id,))
 @app.get("/api/v1/purchase-orders")
 def pos(u=Depends(auth)):
     sid=store(u)
     with authorized_db(u) as c:
-        result=rows(c,"SELECT p.*,l.name AS product,l.sku,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.store_id=? ORDER BY p.id DESC",(sid,))
+        ids=rows(c,"SELECT id FROM pos WHERE store_id=? ORDER BY id DESC",(sid,))
+        result=[po(c,x["id"],sid) for x in ids]
         if u["role"]=="staff":
-            for r in result:r.pop("cost")
+            for r in result: redact_cost(r)
         return result
 @app.get("/api/v1/purchase-orders/{id}")
 def po_detail(id:int,u=Depends(auth)):
     sid=store(u)
     with authorized_db(u) as c:
         result=po(c,id,sid)
-        history=rows(c,"SELECT id,accepted,rejected,lot,expiry,reason,created FROM receipts WHERE po_id=? ORDER BY id DESC",(id,))
+        history=rows(c,"SELECT r.id,r.line_id,r.accepted,r.rejected,r.lot,r.expiry,r.reason,r.created,l.name AS product FROM receipts r LEFT JOIN po_lines pl ON pl.id=r.line_id LEFT JOIN listings l ON l.id=pl.listing_id WHERE r.po_id=? ORDER BY r.id DESC",(id,))
         result["outstanding"]=result["qty"]-result["received"]
         result["rejected_total"]=sum(r["rejected"] for r in history)
         result["history_reconciled"]=sum(r["accepted"] for r in history)==result["received"]
         result["receipt_history"]=history
-        if u["role"]=="staff": result.pop("cost",None)
+        if u["role"]=="staff": redact_cost(result)
         return result
 @app.post("/api/v1/purchase-orders")
 def create_po(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
         supplier=one(c,"SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(integer(p.get("supplier_id"),"Supplier",1),sid))
-        l=listing(c,integer(p.get("listing_id"),"Listing",1),sid)
+        raw=p.get("lines")
+        if raw is None: raw=[{"listing_id":p.get("listing_id"),"qty":p.get("qty"),"cost":p.get("cost")}]
+        if not isinstance(raw,list) or not 1<=len(raw)<=50: fail(422,"A purchase order needs 1 to 50 lines")
+        lines=[]; seen=set()
+        for item in raw:
+            if not isinstance(item,dict): fail(422,"Invalid purchase order line")
+            l=listing(c,integer(item.get("listing_id"),"Listing",1),sid)
+            if l["id"] in seen: fail(422,"Each product can appear once per purchase order")
+            seen.add(l["id"]); lines.append((l,integer(item.get("qty"),"Quantity",1),integer(item.get("cost"),"Cost")))
         eta=string(p.get("eta"),"Expected date")
         try: parse_date(eta)
         except ValueError: fail(422,"Invalid expected date")
-        id=insert_id(c, "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,eta,created) VALUES(?,?,?,?,?,?,?)",(sid,supplier["id"],l["id"],integer(p.get("qty"),"Quantity",1),integer(p.get("cost"),"Cost"),eta,now()))
+        notes=optional_text(p.get("notes",""),"Notes")
+        id=insert_id(c, "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,eta,created,notes) VALUES(?,?,?,?,?,?,?,?)",(sid,supplier["id"],lines[0][0]["id"],sum(q for _,q,_ in lines),lines[0][2],eta,now(),notes))
+        for l,qty,cost in lines:
+            c.execute("INSERT INTO po_lines(po_id,listing_id,qty,cost) VALUES(?,?,?,?)",(id,l["id"],qty,cost))
         audit(c,u,sid,"PO",id,"Drafted"); return po(c,id,sid)
 @app.post("/api/v1/purchase-orders/{id}/approve")
 def approve(id:int,u=Depends(auth)):
@@ -370,7 +536,16 @@ def approve(id:int,u=Depends(auth)):
         p=po(c,id,sid)
         if p["status"]!="Draft": fail(409,"Only drafts can be approved")
         c.execute("UPDATE pos SET status='Approved' WHERE id=?",(id,)); audit(c,u,sid,"PO",id,"Approved")
+        notify_store(c,sid,f"PO-{id:04d} approved. Expected {p['eta']}.")
         return po(c,id,sid)
+@app.post("/api/v1/purchase-orders/{id}/cancel")
+def cancel_po(id:int,u=Depends(auth)):
+    require(u,"manager"); sid=store(u)
+    with authorized_db(u,True) as c:
+        p=po(c,id,sid)
+        if p["status"]!="Draft": fail(409,"Only draft purchase orders can be deleted")
+        c.execute("DELETE FROM po_lines WHERE po_id=?",(id,)); c.execute("DELETE FROM pos WHERE id=?",(id,))
+        audit(c,u,sid,"PO",id,"Draft deleted"); return {"ok":True}
 @app.post("/api/v1/purchase-orders/{id}/receipts")
 def receive(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     sid=store(u)
@@ -379,26 +554,47 @@ def receive(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempo
         o=po(c,id,sid)
         def run():
             if o["status"] not in ("Approved","Partial"): fail(409,"PO is not open for receipt")
-            accepted=integer(p.get("accepted"),"Accepted"); rejected=integer(p.get("rejected",0),"Rejected")
-            if accepted+rejected==0 or accepted+rejected>o["qty"]-o["received"]: fail(409,"Receipt exceeds outstanding quantity or is empty")
-            reason=string(p.get("reason"),"Rejection reason") if rejected else optional_text(p.get("reason",""),"Receipt notes")
+            entries=p.get("lines")
+            if entries is None:
+                line_id=p.get("line_id")
+                if line_id is None:
+                    if len(o["lines"])!=1: fail(422,"Choose the purchase order line being received")
+                    line_id=o["lines"][0]["id"]
+                entries=[{**p,"line_id":line_id}]
+            if not isinstance(entries,list) or not entries: fail(422,"Receipt lines required")
             lot=optional_text(p.get("lot",""),"Lot reference")
             expiry=optional_text(p.get("expiry",""),"Expiry date")
             if expiry:
                 try: parse_date(expiry)
                 except ValueError: fail(422,"Invalid expiry date")
-            rid=insert_id(c, "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) VALUES(?,?,?,?,?,?,?)",(id,accepted,rejected,lot,expiry,reason,now()))
-            if accepted: move(c,u,listing(c,o["listing_id"],sid),accepted,"Receipt",f"REC-{rid}",reason)
-            received=o["received"]+accepted
+            posted=[]; total_accepted=0
+            for entry in entries:
+                if not isinstance(entry,dict): fail(422,"Invalid receipt line")
+                line=next((x for x in o["lines"] if x["id"]==entry.get("line_id")),None)
+                if not line: fail(404,"Purchase order line not found")
+                accepted=integer(entry.get("accepted",0),"Accepted"); rejected=integer(entry.get("rejected",0),"Rejected")
+                if accepted+rejected==0:
+                    if len(entries)==1: fail(409,"Receipt exceeds outstanding quantity or is empty")
+                    continue
+                if accepted+rejected>line["outstanding"]: fail(409,"Receipt exceeds outstanding quantity or is empty")
+                reason=entry.get("reason",p.get("reason",""))
+                reason=string(reason,"Rejection reason") if rejected else optional_text(reason,"Receipt notes")
+                rid=insert_id(c, "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created,line_id) VALUES(?,?,?,?,?,?,?,?)",(id,accepted,rejected,lot,expiry,reason,now(),line["id"]))
+                if accepted:
+                    move(c,u,listing(c,line["listing_id"],sid),accepted,"Receipt",f"REC-{rid}",reason)
+                    c.execute("UPDATE po_lines SET received=received+? WHERE id=?",(accepted,line["id"]))
+                posted.append(rid); total_accepted+=accepted
+            if not posted: fail(409,"Receipt exceeds outstanding quantity or is empty")
+            received=o["received"]+total_accepted
             c.execute("UPDATE pos SET received=?,status=? WHERE id=?",(received,"Received" if received==o["qty"] else "Partial",id))
-            audit(c,u,sid,"PO",id,"Receipt posted",reason); result=po(c,id,sid)
-            result["receipt_id"]=rid
+            audit(c,u,sid,"PO",id,"Receipt posted",str(p.get("reason",""))[:500]); result=po(c,id,sid)
+            result["receipt_id"]=posted[0]; result["receipt_ids"]=posted
             result["outstanding"]=result["qty"]-result["received"]
-            if u["role"]=="staff": result.pop("cost",None)
+            if u["role"]=="staff": redact_cost(result)
             return result
         result=once(c,u,f"receipt:{id}",key,p,run)
         # Replays may have been recorded while the actor had a different role.
-        if u["role"]=="staff": result.pop("cost",None)
+        if u["role"]=="staff": redact_cost(result)
         return result
 @app.get("/api/v1/orders")
 def orders(u=Depends(auth)):
@@ -433,6 +629,8 @@ def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempote
                 c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",(id,l["id"],l["name"],l["sku"],l["unit"],qty,l["price"]))
                 c.execute("UPDATE listings SET reserved=reserved+? WHERE id=?",(qty,l["id"]))
             audit(c,u,sid,"Order",id,"Submitted"); notify(c,u["id"],f"Order ORD-{id:04d} submitted.")
+            event(c,u,id,"Submitted",p.get("notes",""))
+            notify_store(c,sid,f"New order ORD-{id:04d} from {u['name']} ({fulfillment.lower()}).")
             return order(c,id,u)
         return once(c,u,"submit_order",key,p,run)
 @app.post("/api/v1/orders/{id}/{action}")
@@ -441,7 +639,7 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
         # Check the action permission and order ownership/store in this
         # transaction, before idempotency lookup. Do not repeat the status
         # preconditions on a replay: the original operation may have advanced it.
-        if action in ("confirm","prepare","handover","payment"):
+        if action in ("confirm","prepare","dispatch","handover","payment"):
             require(u,"manager","staff")
         elif action=="return":
             require(u,"manager")
@@ -452,7 +650,7 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
         def run():
             sid=o["store_id"]; status=o["status"]; target=status; reason=""
             if action=="cancel":
-                if status not in ("Submitted","Confirmed","Ready"): fail(409,"Order already issued or closed")
+                if status not in ("Submitted","Confirmed","Ready","Dispatched"): fail(409,"Order already issued or closed")
                 reason=string(p.get("reason"),"Cancellation reason")
                 for l in o["lines"]: c.execute("UPDATE listings SET reserved=reserved-? WHERE id=?",(l["qty"],l["listing_id"]))
                 target="Cancelled"
@@ -462,8 +660,17 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
             elif action=="prepare":
                 if status!="Confirmed": fail(409,"Invalid status transition")
                 target="Ready"
+            elif action=="dispatch":
+                if status!="Ready" or o["fulfillment"]!="Delivery": fail(409,"Only ready delivery orders can be dispatched")
+                courier=string(p.get("courier"),"Driver / courier"); vehicle=optional_text(p.get("vehicle",""),"Vehicle")
+                eta=optional_text(p.get("delivery_eta",""),"Delivery date")
+                if eta:
+                    try: parse_date(eta)
+                    except ValueError: fail(422,"Invalid delivery date")
+                c.execute("UPDATE orders SET courier=?,vehicle=?,delivery_eta=?,dispatched_at=? WHERE id=?",(courier,vehicle,eta,now(),id))
+                target="Dispatched"; reason=courier+(" · "+vehicle if vehicle else "")
             elif action=="handover":
-                if status!="Ready": fail(409,"Order not ready")
+                if status not in ("Ready","Dispatched"): fail(409,"Order not ready")
                 for l in o["lines"]:
                     c.execute("UPDATE listings SET reserved=reserved-? WHERE id=?",(l["qty"],l["listing_id"]))
                     move(c,u,listing(c,l["listing_id"],sid),-l["qty"],"Issue",f"ORD-{id}",str(p.get("notes","")))
@@ -483,7 +690,11 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
                 move(c,u,listing(c,line["listing_id"],sid),qty,"Return",f"ORD-{id}",reason)
             else: fail(404,"Unknown action")
             c.execute("UPDATE orders SET status=?,updated=? WHERE id=?",(target,now(),id))
-            audit(c,u,sid,"Order",id,action,reason); notify(c,o["farmer_id"],f"Order ORD-{id:04d}: {action} ({target}).")
+            audit(c,u,sid,"Order",id,action,reason)
+            labels={"confirm":"was confirmed","prepare":"is ready","dispatch":"is out for delivery","handover":"was completed","payment":"payment updated","return":"return recorded","cancel":"was cancelled"}
+            notify(c,o["farmer_id"],f"Order ORD-{id:04d} {labels[action]} ({target}).")
+            if action=="cancel" and u["role"]=="farmer": notify_store(c,sid,f"ORD-{id:04d} was cancelled by the farmer.")
+            event(c,u,id,target if target!=status else action.capitalize(),reason)
             return order(c,id,u)
         return once(c,u,f"order:{id}:{action}",key,p,run)
 @app.get("/api/v1/notifications")
@@ -564,11 +775,11 @@ def staff_account_status(id:int,p:dict,u=Depends(auth)):
 @app.patch("/api/v1/admin/stores/{id}")
 def store_status(id:int,p:dict,u=Depends(auth)):
     require(u,"admin")
-    active=p.get("active")
-    if type(active)!=int or active not in (0,1): fail(422,"Invalid store status")
     with authorized_db(u,True) as c:
-        one(c,"SELECT id FROM stores WHERE id=?",(integer(id,"Store ID",1),))
-        c.execute("UPDATE stores SET active=? WHERE id=?",(active,id))
+        cur=one(c,"SELECT * FROM stores WHERE id=?",(integer(id,"Store ID",1),))
+        active=p.get("active",cur["active"])
+        if type(active)!=int or active not in (0,1): fail(422,"Invalid store status")
+        c.execute("UPDATE stores SET active=?,name=?,location=?,contact=?,hours=? WHERE id=?",(active,string(p.get("name",cur["name"]),"Name"),string(p.get("location",cur["location"]),"Location"),optional_text(p.get("contact",cur["contact"]),"Contact"),optional_text(p.get("hours",cur["hours"]),"Hours"),id))
         if not active: c.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE store_id=?)",(id,))
         audit(c,u,id,"Store",id,"Enabled" if active else "Disabled")
         return {"id":id,"active":active}
@@ -577,8 +788,74 @@ def store_status(id:int,p:dict,u=Depends(auth)):
 def add_store(p:dict,u=Depends(auth)):
     require(u,"admin")
     with authorized_db(u,True) as c:
-        id=insert_id(c, "INSERT INTO stores(name,location) VALUES(?,?)",(string(p.get("name"),"Name"),string(p.get("location"),"Location")))
+        id=insert_id(c, "INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",(string(p.get("name"),"Name"),string(p.get("location"),"Location"),optional_text(p.get("contact",""),"Contact"),optional_text(p.get("hours",""),"Hours")))
         audit(c,u,id,"Store",id,"Created"); return {"id":id}
+@app.patch("/api/v1/me")
+def update_profile(p:dict,u=Depends(auth)):
+    with authorized_db(u,True) as c:
+        cur=one(c,"SELECT name,phone,address FROM users WHERE id=?",(u["id"],))
+        c.execute("UPDATE users SET name=?,phone=?,address=? WHERE id=?",(string(p.get("name",cur["name"]),"Name"),optional_text(p.get("phone",cur["phone"]),"Phone"),optional_text(p.get("address",cur["address"]),"Address"),u["id"]))
+        audit(c,u,u["store_id"],"User",u["id"],"Profile updated")
+        return {"ok":True}
+@app.get("/api/v1/store")
+def store_profile(u=Depends(auth)):
+    sid=store(u)
+    with authorized_db(u) as c: return one(c,"SELECT * FROM stores WHERE id=?",(sid,))
+@app.patch("/api/v1/store")
+def store_update(p:dict,u=Depends(auth)):
+    require(u,"manager"); sid=store(u)
+    with authorized_db(u,True) as c:
+        s=one(c,"SELECT * FROM stores WHERE id=?",(sid,))
+        c.execute("UPDATE stores SET name=?,location=?,contact=?,hours=? WHERE id=?",(string(p.get("name",s["name"]),"Name"),string(p.get("location",s["location"]),"Location"),optional_text(p.get("contact",s["contact"]),"Contact"),optional_text(p.get("hours",s["hours"]),"Hours"),sid))
+        audit(c,u,sid,"Store",sid,"Profile updated"); return one(c,"SELECT * FROM stores WHERE id=?",(sid,))
+@app.get("/api/v1/deliveries")
+def deliveries(u=Depends(auth)):
+    sid=store(u)
+    with authorized_db(u) as c:
+        ids=rows(c,"SELECT id FROM orders WHERE store_id=? AND fulfillment='Delivery' AND status<>'Cancelled' ORDER BY CASE status WHEN 'Dispatched' THEN 0 WHEN 'Ready' THEN 1 WHEN 'Confirmed' THEN 2 WHEN 'Submitted' THEN 3 ELSE 4 END, id DESC LIMIT 100",(sid,))
+        return [order(c,x["id"],u) for x in ids]
+
+def daily_series(c,where,args,days=14):
+    start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=days-1)).date()
+    data=rows(c,f"SELECT substr(o.completed_at,1,10) AS date,SUM((ol.qty-ol.returned)*ol.price) AS sales,COUNT(DISTINCT o.id) AS orders FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND {where} AND substr(o.completed_at,1,10)>=? GROUP BY substr(o.completed_at,1,10)",args+(str(start),))
+    by={r["date"]:r for r in data}
+    out=[]
+    for i in range(days):
+        d=str(start+datetime.timedelta(days=i)); r=by.get(d,{})
+        out.append({"date":d,"sales":int(r.get("sales") or 0),"orders":int(r.get("orders") or 0)})
+    return out
+
+@app.get("/api/v1/dashboard")
+def dashboard(u=Depends(auth)):
+    with authorized_db(u) as c:
+        if u["role"]=="farmer":
+            mine=rows(c,"SELECT status,COUNT(*) AS n,SUM(total) AS t FROM orders WHERE farmer_id=? GROUP BY status",(u["id"],))
+            count=lambda *st:sum(r["n"] for r in mine if r["status"] in st)
+            recent=[order(c,x["id"],u) for x in rows(c,"SELECT id FROM orders WHERE farmer_id=? ORDER BY id DESC LIMIT 5",(u["id"],))]
+            return {"role":"farmer","active":count("Submitted","Confirmed","Ready","Dispatched"),"in_transit":count("Dispatched"),"completed":count("Completed"),
+                "spent":int(sum(r["t"] or 0 for r in mine if r["status"]=="Completed")),"recent":recent,
+                "stores":c.execute("SELECT COUNT(*) AS n FROM stores WHERE active=1").fetchone()["n"],
+                "featured":rows(c,"SELECT l.id,l.name,l.category,l.unit,l.price,l.on_hand-l.reserved AS available,s.name AS store_name FROM listings l JOIN stores s ON s.id=l.store_id WHERE l.active=1 AND s.active=1 AND l.on_hand-l.reserved>0 ORDER BY l.id DESC LIMIT 4")}
+        if u["role"]=="admin":
+            return {"role":"admin","stores":rows(c,"SELECT s.id,s.name,s.location,s.active,(SELECT COUNT(*) FROM listings l WHERE l.store_id=s.id) AS products,(SELECT COUNT(*) FROM orders o WHERE o.store_id=s.id) AS orders,(SELECT COALESCE(SUM(o.total),0) FROM orders o WHERE o.store_id=s.id AND o.status='Completed') AS sales FROM stores s ORDER BY s.name"),
+                "users":rows(c,"SELECT role,COUNT(*) AS n FROM users WHERE active=1 GROUP BY role"),
+                "orders":rows(c,"SELECT status,COUNT(*) AS n FROM orders GROUP BY status"),
+                "trend":daily_series(c,"1=1",()),"recent_audit":rows(c,"SELECT * FROM audit ORDER BY id DESC LIMIT 8")}
+        sid=store(u)
+        ostat=rows(c,"SELECT status,COUNT(*) AS n FROM orders WHERE store_id=? GROUP BY status",(sid,))
+        n=lambda st:sum(r["n"] for r in ostat if r["status"]==st)
+        low=rows(c,"SELECT id,name,sku,unit,on_hand-reserved AS available,threshold,supplier_id FROM listings WHERE store_id=? AND active=1 AND on_hand-reserved<=threshold ORDER BY on_hand-reserved LIMIT 8",(sid,))
+        top=rows(c,"SELECT ol.name,SUM(ol.qty-ol.returned) AS units,SUM((ol.qty-ol.returned)*ol.price) AS sales FROM order_lines ol JOIN orders o ON o.id=ol.order_id WHERE o.store_id=? AND o.status='Completed' GROUP BY ol.name ORDER BY sales DESC LIMIT 5",(sid,))
+        for t in top: t["units"]=int(t["units"]); t["sales"]=int(t["sales"])
+        trend=daily_series(c,"o.store_id=?",(sid,))
+        pos_open=rows(c,"SELECT p.id,p.status,p.eta,s.name AS supplier,p.qty,p.received FROM pos p JOIN suppliers s ON s.id=p.supplier_id WHERE p.store_id=? AND p.status IN ('Draft','Approved','Partial') ORDER BY p.eta LIMIT 6",(sid,))
+        recent=[order(c,x["id"],u) for x in rows(c,"SELECT id FROM orders WHERE store_id=? ORDER BY id DESC LIMIT 6",(sid,))]
+        value=c.execute("SELECT COALESCE(SUM(on_hand*price),0) AS v,COUNT(*) AS n FROM listings WHERE store_id=? AND active=1",(sid,)).fetchone()
+        result={"role":u["role"],"orders":{r["status"]:r["n"] for r in ostat},"new_orders":n("Submitted"),"to_prepare":n("Confirmed"),"ready":n("Ready"),"in_transit":n("Dispatched"),
+            "low_stock":low,"open_pos":pos_open,"recent":recent,"trend":trend,"top":top,"listings":value["n"],
+            "sales_14d":sum(x["sales"] for x in trend),"stock_value":int(value["v"])}
+        if u["role"]=="staff": result.pop("stock_value"); result.pop("sales_14d")
+        return result
 def report(c,u,start,end,category):
     require(u,"manager","admin")
     try:
@@ -586,15 +863,19 @@ def report(c,u,start,end,category):
     except ValueError: fail(422,"Invalid report date")
     sid=u["store_id"] if u["role"]=="manager" else None
     w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
-    inv=rows(c,f"SELECT l.id,l.name,l.category,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
+    inv=rows(c,f"SELECT l.id,l.name,l.sku,l.category,l.price,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
     sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
     os=rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE (CAST(? AS BIGINT) IS NULL OR store_id=?) AND substr(created,1,10)>=? AND substr(created,1,10)<=? AND (?='' OR EXISTS(SELECT 1 FROM order_lines ol JOIN listings l ON l.id=ol.listing_id WHERE ol.order_id=orders.id AND l.category=?)) GROUP BY status",(sid,sid,start,end,category,category))
-    procurement=rows(c,f"SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received FROM pos p JOIN listings l ON l.id=p.listing_id WHERE {w} AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=? GROUP BY p.status",args+(start,end))
+    procurement=rows(c,f"SELECT p.status,COUNT(DISTINCT p.id) AS count,SUM(pl.qty) AS ordered,SUM(pl.received) AS received,SUM(pl.qty*pl.cost) AS value FROM pos p JOIN po_lines pl ON pl.po_id=p.id JOIN listings l ON l.id=pl.listing_id WHERE {w} AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=? GROUP BY p.status",args+(start,end))
+    by_category=rows(c,f"""SELECT l.category,SUM((ol.qty-ol.returned)*ol.price) AS sales,SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY l.category ORDER BY sales DESC""",args+(start,end))
+    top=rows(c,f"""SELECT ol.name,l.category,SUM((ol.qty-ol.returned)*ol.price) AS sales,SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY ol.name,l.category ORDER BY sales DESC LIMIT 10""",args+(start,end))
+    for record in by_category+top: record["sales"]=int(record["sales"] or 0); record["units"]=int(record["units"] or 0)
+    categories=[r["category"] for r in rows(c,"SELECT DISTINCT l.category FROM listings l WHERE (CAST(? AS BIGINT) IS NULL OR l.store_id=?) ORDER BY l.category",(sid,sid))]
     for record in sales:
         record["sales"]=int(record["sales"]); record["units"]=int(record["units"])
     for record in procurement:
-        record["ordered"]=int(record["ordered"]); record["received"]=int(record["received"])
-    return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category}
+        record["ordered"]=int(record["ordered"]); record["received"]=int(record["received"]); record["value"]=int(record["value"] or 0)
+    return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category,"by_category":by_category,"top_products":top,"categories":categories,"stock_value":sum(r["on_hand"]*r["price"] for r in inv)}
 @app.get("/api/v1/reports")
 def reports(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends(auth)):
     with authorized_db(u) as c: return report(c,u,start,end,category)
