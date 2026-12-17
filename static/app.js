@@ -6,9 +6,10 @@ const escapeHtml=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;"
 const e=escapeHtml, money=x=>new Intl.NumberFormat("en-PH",{style:"currency",currency:"PHP",maximumFractionDigits:2}).format(Number(x||0)/100), date=x=>x?new Date(x).toLocaleDateString("en-PH",{month:"short",day:"numeric",year:"numeric",timeZone:"Asia/Manila"}):"—";
 const fmt=x=>new Intl.NumberFormat("en-PH").format(x??0);
 const key=()=>globalThis.crypto?.randomUUID?.()||Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
+function clearSession(){token=null;sessionStorage.removeItem("agri_token");user=null;cart=[];state={};++renderId;}
 async function api(path,method="GET",body,idem){
- const res=await fetch("/api/v1"+path,{method,headers:{"Content-Type":"application/json",...(token?{Authorization:"Bearer "+token}:{}),...(idem?{"Idempotency-Key":idem}:{})},body:body===undefined?undefined:JSON.stringify(body)});
- if(!res.ok){const j=await res.json().catch(()=>({}));if(res.status===401&&user){sessionStorage.removeItem("agri_token");token=null;user=null;cart=[];state={};if(dialog.open)dialog.close();login();}throw new Error(typeof j.detail==="string"?j.detail:"Please check the request and try again.");}
+ const requestToken=token;const res=await fetch("/api/v1"+path,{method,headers:{"Content-Type":"application/json",...(requestToken?{Authorization:"Bearer "+requestToken}:{}),...(idem?{"Idempotency-Key":idem}:{})},body:body===undefined?undefined:JSON.stringify(body)});
+ if(!res.ok){const j=await res.json().catch(()=>({}));if(res.status===401&&user&&token===requestToken){clearSession();if(dialog.open)dialog.close();login();}throw new Error(typeof j.detail==="string"?j.detail:"Please check the request and try again.");}
  return res.json();
 }
 function toast(msg){const t=document.querySelector("#toast");t.className="toast";t.textContent=msg;clearTimeout(toast.timer);toast.timer=setTimeout(()=>{t.className="";t.textContent=""},4000);}
@@ -21,12 +22,14 @@ const table=(heads,items)=>items.length?`<div class="tablebox" tabindex="0" role
 const field=(label,name,type="text",value="",extra="")=>`<label class="field">${e(label)}<input name="${e(name)}" type="${type}" value="${e(value)}" ${extra}></label>`;
 const select=(label,name,options,value="")=>`<label class="field">${e(label)}<select name="${e(name)}">${options.map(x=>{const [v,l]=Array.isArray(x)?x:[x,x];return `<option value="${e(v)}" ${String(v)===String(value)?"selected":""}>${e(l)}</option>`}).join("")}</select></label>`;
 const amount=v=>Math.round(Number(v)*100);
-function formModal(name,fields,submit,label="Save"){
+function formModal(name,fields,submit,label="Save",successMessage="Saved successfully"){
  dialog.setAttribute("aria-labelledby","dialog-title");
  mb.innerHTML=`<form id="dialogform"><h2 id="dialog-title">${e(name)}</h2><div class="fields">${fields}</div><div class="error" id="ferror" role="alert"></div><div class="dialogfooter">${btn("Cancel","modalclose","secondary")}<button type="submit">${e(label)}</button></div></form>`;
- const f=mb.querySelector("form");f.querySelector('[data-act="modalclose"]').type="button";const idem=key();f.addEventListener("submit",async ev=>{ev.preventDefault();const b=f.querySelector('[type="submit"]');b.disabled=true;try{await submit(Object.fromEntries(new FormData(f)),idem);dialog.close();toast("Saved successfully");await render();}catch(err){if(f.isConnected){f.querySelector("#ferror").textContent=err.message;b.disabled=false;}}});
+ const f=mb.querySelector("form"), cancel=f.querySelector('[data-act="modalclose"]');cancel.type="button";const idem=key();f.addEventListener("submit",async ev=>{ev.preventDefault();const b=f.querySelector('[type="submit"]');b.disabled=true;cancel.disabled=true;try{await submit(Object.fromEntries(new FormData(f)),idem);f.reset();dialog.close();toast(successMessage);await render();}catch(err){if(f.isConnected){f.querySelector("#ferror").textContent=err.message;b.disabled=false;cancel.disabled=false;}}});
+ if(f.querySelector('input[type="password"]'))dialog.addEventListener("close",()=>{f.querySelectorAll('input[type="password"]').forEach(input=>input.value="");},{once:true});
  dialog.showModal();
 }
+dialog.addEventListener("cancel",ev=>{if(mb.querySelector('button[type="submit"]:disabled'))ev.preventDefault();});
 function infoModal(name,html){dialog.setAttribute("aria-labelledby","dialog-title");mb.innerHTML=`<h2 id="dialog-title">${e(name)}</h2>${html}<div class="dialogfooter">${btn("Close","modalclose","secondary")}</div>`;dialog.showModal()}
 function login(){
  app.innerHTML=`<div class="login"><section class="login-art"><div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div><div><h1>Agricultural supply chain management</h1><p>Manage purchases, inventory and farmer orders in one workspace.</p></div></section><main class="loginform"><div class="loginbox"><div><h2>Sign in</h2><p class="muted">Use your AgriGrow account to continue.</p></div>${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required autocomplete=username")}${field("Password","password","password","","required autocomplete=current-password")}<div class="error" id="loginerror" role="alert"></div><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}</div></main></div>`;
@@ -86,7 +89,7 @@ async function screen(){
   return title(isAdmin?"Users and roles":"Store staff","Manage account membership and access.",btn(isAdmin?"Add user":"Add staff","newuser"))+`<div class="card">${table(["Name","Email","Role",...(isAdmin?["Store"]:[]),"Status","Action"],state.accounts.map(x=>[e(x.name),e(x.email),e(x.role),...(isAdmin?[e(storeLabel(x.store_id))]:[]),pill(x.active?"Active":"Inactive"),String(x.id)===String(user.id)?"Current account":btn(x.active?"Deactivate":"Activate","userstatus:"+x.id,x.active?"danger":"secondary",(x.active?"Deactivate ":"Activate ")+x.name)]))}</div>`
  }
  if(page==="Notifications"){const l=await api("/notifications");return title("Notifications","Order and system updates.",btn("Mark all read","read","secondary"))+`<div class="card">${l.map(x=>`<div class="lineitem"><div><strong>${e(x.message)}</strong><p>${date(x.created)}</p></div>${pill(x.read?"Read":"Unread")}</div>`).join("")||'<div class="empty">No notifications.</div>'}</div>`}
- if(page==="Account")return title("Account","Your current session and role.")+`<section class="card"><div class="lineitem"><strong>Name</strong>${e(user.name)}</div><div class="lineitem"><strong>Email</strong>${e(user.email)}</div><div class="lineitem"><strong>Role</strong>${e(roleName())}</div><div class="lineitem"><strong>Database</strong>${e(config.database)}${config.demo===true?" (local demo)":""}</div>${btn("Sign out","logout","secondary")}</section>`;
+ if(page==="Account")return title("Account","Your current session and role.")+`<section class="card"><div class="lineitem"><strong>Name</strong>${e(user.name)}</div><div class="lineitem"><strong>Email</strong>${e(user.email)}</div><div class="lineitem"><strong>Role</strong>${e(roleName())}</div><div class="lineitem"><strong>Database</strong>${e(config.database)}${config.demo===true?" (local demo)":""}</div><div class="actions">${btn("Change password","change-password")}${btn("Sign out","logout","secondary")}</div></section>`;
 }
 function inventoryTable(inv){return table(["Product","Category","Price","On hand","Reserved","Available","Status","Action"],inv.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">${e(x.sku)} · ${e(x.unit)}</div>`,e(x.category),money(x.price),fmt(x.on_hand),fmt(x.reserved),fmt(x.available),pill(!x.active?"Inactive":x.available===0?"Out of stock":x.available<=x.threshold?"Low stock":"In stock"),`<div class="actions">${btn("Ledger","ledger:"+x.id,"secondary")}${manager()?btn(page==="Catalog"?"Edit":"Adjust", (page==="Catalog"?"edit:":"adjust:")+x.id):""}</div>`]))}
 function ordersTable(ords){return table(["Order","Date","Fulfillment","Total","Payment","Status","Action"],ords.map(o=>[orderRef(o.id),date(o.created),e(o.fulfillment),money(o.total),pill(o.payment_status),pill(o.status),btn("View","order:"+o.id,"secondary")]))}
@@ -97,7 +100,19 @@ async function action(a){let [op,val,other]=a.split(":"),id=Number(val);
  if(op==="menu"){setDrawer(!document.querySelector("#sidebar").classList.contains("open"));return}
  if(op==="menuclose"){setDrawer(false);return}
  if(op==="reload"){await render();return}
- if(op==="logout"){await api("/auth/sign-out","POST");token=null;sessionStorage.removeItem("agri_token");user=null;cart=[];state={};login();return}
+ if(op==="logout"){await api("/auth/sign-out","POST");clearSession();login();return}
+ if(op==="change-password"){
+  formModal("Change password",'<p class="muted">Changing your password signs you out on every device. Choose a unique password with at least 12 characters.</p>'+
+    field("Current password","current_password","password","","required maxlength=256 autocomplete=current-password")+
+    field("New password","new_password","password","","required minlength=12 maxlength=256 autocomplete=new-password")+
+    field("Confirm new password","confirm_password","password","","required minlength=12 maxlength=256 autocomplete=new-password"),
+    async v=>{
+     if(v.new_password!==v.confirm_password)throw Error("New passwords do not match.");
+     const requestToken=token;
+     await api("/auth/change-password","POST",{current_password:v.current_password,new_password:v.new_password});
+     if(token===requestToken)clearSession();
+    },"Change password","Password changed. Sign in with your new password.");return
+ }
  if(op==="modalclose"){dialog.close();return}
  if(op==="newlisting"){formModal("Add product listing",field("Product name","name","text","","required")+field("SKU","sku","text","","required")+select("Category","category",["Seeds","Fertilizers","Tools","Equipment"])+field("Selling price (PHP)","price","number","","min=0 step=.01 required")+field("Unit / pack","unit","text","","required")+field("Low-stock threshold","threshold","number","10","min=0 required"),v=>api("/listings","POST",{...v,price:amount(v.price),threshold:Number(v.threshold)}));return}
  if(op==="edit"){let l=state.inventory.find(x=>x.id===id);formModal("Edit "+l.name,field("Selling price (PHP)","price","number",l.price/100,"min=0 step=.01 required")+field("Low stock threshold","threshold","number",l.threshold,"min=0 required")+select("Listing status","active",[[1,"Active"],[0,"Inactive"]],l.active),v=>api("/listings/"+id,"PATCH",{price:amount(v.price),threshold:Number(v.threshold),active:Number(v.active)}));return}
