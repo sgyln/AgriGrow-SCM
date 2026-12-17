@@ -1,12 +1,14 @@
 """AgriGrow SCM development MVP. Run uvicorn app:app --reload."""
-import os, sqlite3, secrets, hashlib, hmac, json, datetime, csv, io
+import os, sqlite3, secrets, hashlib, hmac, json, datetime, csv, io, time, re
 from pathlib import Path
 from contextlib import contextmanager, asynccontextmanager
 from typing import Any
 from fastapi import FastAPI, HTTPException, Depends, Header, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, Field
+from database import backend, transaction, DatabaseIntegrityError, DatabaseUnavailableError
 
 ROOT=Path(__file__).parent
 DB=Path(os.getenv("AGRIGROW_DB",str(ROOT/"agrigrow.db")))
@@ -17,13 +19,12 @@ def password(p,s=None):
     return s+"$"+hashlib.pbkdf2_hmac("sha256",p.encode(),bytes.fromhex(s),600000).hex()
 @contextmanager
 def db(write=False):
-    c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row; c.execute("PRAGMA foreign_keys=ON")
-    try:
-        if write: c.execute("BEGIN IMMEDIATE")
+    with transaction(DB, write) as c:
         yield c
-        c.commit()
-    except: c.rollback(); raise
-    finally: c.close()
+
+def insert_id(c, q, args=()):
+    return c.execute(q+" RETURNING id",args).fetchone()["id"]
+
 def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 def one(c,q,args=()): 
     r=c.execute(q,args).fetchone()
@@ -36,6 +37,10 @@ def move(c,u,l,delta,kind,source,reason=""):
     c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(l["id"],delta,kind,source,u["name"],reason,now()))
 def notify(c,uid,msg): c.execute("INSERT INTO notifications(user_id,message,created) VALUES(?,?,?)",(uid,msg,now()))
 def init():
+    if backend() == "supabase":
+        with db() as c:
+            c.execute("SELECT id FROM stores LIMIT 1")
+        return
     DB.parent.mkdir(parents=True,exist_ok=True)
     with db(True) as c:
         c.executescript("""
@@ -52,6 +57,7 @@ def init():
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,store_id INTEGER,actor TEXT,entity TEXT,ref INTEGER,action TEXT,reason TEXT,created TEXT);
         CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),message TEXT,created TEXT,read INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS idempotency(user_id INTEGER,operation TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(user_id,operation,key));
+        CREATE TABLE IF NOT EXISTS auth_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL CHECK(count>=0),window_start INTEGER NOT NULL);
         """)
         if c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: return
         c.executemany("INSERT INTO stores(id,name,location) VALUES(?,?,?)",[(1,"AgriGrow Bacolod","Bacolod City"),(2,"Harvest Point","Silay City")])
@@ -75,7 +81,42 @@ def init():
 @asynccontextmanager
 async def lifespan(app):
     init(); yield
-app=FastAPI(title="AgriGrow SCM",version="0.1.0",lifespan=lifespan)
+app=FastAPI(title="AgriGrow SCM",version="0.2.0",lifespan=lifespan)
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    # Never reflect passwords, session tokens, or raw user-supplied inputs.
+    return JSONResponse(status_code=422,content={"detail":"Invalid request fields."})
+
+@app.middleware("http")
+async def secure_headers(request, call_next):
+    response=await call_next(request)
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["X-Frame-Options"]="DENY"
+    if request.url.path not in ("/docs","/redoc","/openapi.json"):
+        response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; connect-src 'self'"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"]="no-store"
+    if os.environ.get("VERCEL") or os.environ.get("AGRIGROW_ENV")=="production":
+        response.headers["Strict-Transport-Security"]="max-age=31536000"
+    return response
+
+@app.exception_handler(DatabaseUnavailableError)
+async def db_unavailable(request, exc):
+    return JSONResponse(status_code=503,content={"detail":"Database temporarily unavailable. Please retry."})
+@app.exception_handler(DatabaseIntegrityError)
+async def db_integrity(request, exc):
+    return JSONResponse(status_code=409,content={"detail":"Operation conflicts with database constraints."})
+@app.get("/api/v1/config")
+def public_config():
+    return {"demo":backend()=="sqlite","database":"Supabase PostgreSQL" if backend()=="supabase" else "Local SQLite"}
+@app.get("/api/v1/health")
+def health():
+    with db() as c:
+        c.execute("SELECT 1 AS ok").fetchone()
+        c.execute("SELECT id FROM stores LIMIT 1")
+    return {"status":"ok","database":backend()}
+
 app.mount("/static",StaticFiles(directory=ROOT/"static"),name="static")
 @app.get("/")
 def home(): return FileResponse(ROOT/"static/index.html")
@@ -83,25 +124,29 @@ def auth(authorization:str|None=Header(None)):
     if not authorization or not authorization.startswith("Bearer "): fail(401,"Sign in required")
     token=hashlib.sha256(authorization[7:].encode()).hexdigest()
     with db() as c:
-        r=c.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.active=1",(token,now())).fetchone()
+        r=c.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.active=1 AND (u.role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=u.store_id AND st.active=1))",(token,now())).fetchone()
         if not r: fail(401,"Session expired")
         u=dict(r); u.pop("hash"); u["session"]=token; return u
 def require(u,*roles):
     if u["role"] not in roles: fail(403,"Access denied")
 def store(u): 
     require(u,"manager","staff"); return u["store_id"]
+def parse_date(value):
+    if not isinstance(value,str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",value): raise ValueError("Date format")
+    return datetime.date.fromisoformat(value)
 def integer(x,name,minv=0):
-    if type(x)!=int or x<minv: fail(422,f"{name} must be a whole number of at least {minv}")
+    if type(x)!=int or x<minv or x>2_147_483_647: fail(422,f"{name} must be a whole number of at least {minv}")
     return x
 def string(x,name):
     if not isinstance(x,str) or not x.strip() or len(x)>500: fail(422,f"{name} is required (maximum 500 characters)")
     return x.strip()
-def listing(c,id,sid): return one(c,"SELECT *,on_hand-reserved AS available FROM listings WHERE id=? AND store_id=?",(id,sid))
+def listing(c,id,sid): return one(c,"SELECT *,on_hand-reserved AS available FROM listings WHERE id=? AND store_id=?",(integer(id,"Listing ID",1),sid))
 def order(c,id,u):
+    id=integer(id,"Order ID",1)
     if u["role"]=="farmer": o=one(c,"SELECT * FROM orders WHERE id=? AND farmer_id=?",(id,u["id"]))
     else: o=one(c,"SELECT * FROM orders WHERE id=? AND store_id=?",(id,store(u)))
     o["lines"]=rows(c,"SELECT * FROM order_lines WHERE order_id=?",(id,)); return o
-def po(c,id,sid): return one(c,"SELECT p.*,l.name AS product,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=? AND p.store_id=?",(id,sid))
+def po(c,id,sid): return one(c,"SELECT p.*,l.name AS product,s.name AS supplier FROM pos p JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=? AND p.store_id=?",(integer(id,"PO ID",1),sid))
 def once(c,u,op,key,payload,fn):
     if not key or len(key)>150: fail(422,"Idempotency-Key required")
     fingerprint=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
@@ -113,16 +158,60 @@ def once(c,u,op,key,payload,fn):
     c.execute("INSERT INTO idempotency VALUES(?,?,?,?,?)",(u["id"],op,key,fingerprint,json.dumps(result)))
     return result
 class Credentials(BaseModel):
-    email:str
-    password:str
-@app.post("/api/v1/auth/sign-in")
-def signin(data:Credentials):
+    email: str = Field(min_length=3,max_length=254)
+    password: str = Field(min_length=1,max_length=256)
+
+def valid_email(email):
+    email=string(email,"Email").lower()
+    if len(email)>254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        fail(422,"Enter a valid email address")
+    return email
+
+def new_password(value):
+    if not isinstance(value,str) or not 12<=len(value)<=256:
+        fail(422,"Password must contain 12 to 256 characters")
+    return value
+
+def sign_in(data,request):
+    email=data.email.strip().lower()
+    address=request.client.host if request.client else "unknown"
+    # Use the server-observed peer rather than trusting a caller-provided forwarding header.
+    attempt_key=hashlib.sha256(f"{email}:{address}".encode()).hexdigest()
+    current=int(time.time())
+    invalid=False
     with db(True) as c:
-        u=c.execute("SELECT * FROM users WHERE email=? AND active=1",(data.email.lower(),)).fetchone()
-        if not u or not hmac.compare_digest(u["hash"],password(data.password,u["hash"].split("$")[0])): fail(401,"Invalid credentials")
-        token=secrets.token_urlsafe(32)
-        c.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),u["id"],(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=8)).isoformat()))
-        return {"token":token}
+        c.execute("DELETE FROM auth_attempts WHERE window_start<?",(current-600,))
+        row=c.execute("SELECT count,window_start FROM auth_attempts WHERE key=?",(attempt_key,)).fetchone()
+        if row and row["window_start"]>current-300 and row["count"]>=6:
+            fail(429,"Too many sign-in attempts. Please try again later.")
+        u=c.execute("SELECT * FROM users WHERE email=? AND active=1 AND (role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=users.store_id AND st.active=1))",(email,)).fetchone()
+        # Equal-cost password derivation for unknown or disabled users.
+        salt=u["hash"].split("$")[0] if u else "00000000000000000000000000000000"
+        candidate=password(data.password,salt)
+        if not u or not hmac.compare_digest(u["hash"],candidate):
+            invalid=True
+            count=row["count"]+1 if row and row["window_start"]>current-300 else 1
+            start=row["window_start"] if count>1 else current
+            c.execute("INSERT INTO auth_attempts(key,count,window_start) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,window_start=excluded.window_start",(attempt_key,count,start))
+        else:
+            c.execute("DELETE FROM auth_attempts WHERE key=?",(attempt_key,))
+            c.execute("DELETE FROM sessions WHERE expires<=?",(now(),))
+            token=secrets.token_urlsafe(32)
+            c.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),u["id"],(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=8)).isoformat()))
+    if invalid: fail(401,"Invalid credentials")
+    return {"token":token}
+
+@app.post("/api/v1/auth/sign-in")
+def signin(data:Credentials,request:Request):
+    return sign_in(data,request)
+
+@app.post("/api/v1/auth/demo-sign-in")
+def demo_signin(p:dict,request:Request):
+    if backend()!="sqlite": fail(404,"Not found")
+    role=p.get("role")
+    if role not in ("manager","farmer","staff","admin"): fail(422,"Invalid demo role")
+    return sign_in(Credentials(email=role+"@demo.test",password="AgriDemo!2026"),request)
+
 @app.post("/api/v1/auth/sign-out")
 def signout(u=Depends(auth)):
     with db(True) as c: c.execute("DELETE FROM sessions WHERE token=?",(u["session"],))
@@ -136,7 +225,7 @@ def me(u=Depends(auth)):
 @app.get("/api/v1/listings")
 def browse(q:str="",category:str="",u=Depends(auth)):
     with db() as c:
-        return rows(c,"SELECT l.id,l.store_id,l.sku,l.name,l.category,l.unit,l.price,l.on_hand-l.reserved AS available,s.name AS store_name FROM listings l JOIN stores s ON s.id=l.store_id WHERE l.active=1 AND s.active=1 AND (l.name LIKE ? OR l.sku LIKE ?) AND (?='' OR l.category=?) ORDER BY l.name",("%"+q+"%","%"+q+"%",category,category))
+        return rows(c,"SELECT l.id,l.store_id,l.sku,l.name,l.category,l.unit,l.price,l.on_hand-l.reserved AS available,s.name AS store_name FROM listings l JOIN stores s ON s.id=l.store_id WHERE l.active=1 AND s.active=1 AND (LOWER(l.name) LIKE LOWER(?) OR LOWER(l.sku) LIKE LOWER(?)) AND (?='' OR l.category=?) ORDER BY l.name",("%"+q+"%","%"+q+"%",category,category))
 @app.get("/api/v1/inventory")
 def inventory(u=Depends(auth)):
     sid=store(u)
@@ -150,8 +239,8 @@ def create_listing(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
     with db(True) as c:
         try:
-            id=c.execute("INSERT INTO listings(store_id,sku,name,category,unit,price,threshold) VALUES(?,?,?,?,?,?,?)",(sid,string(p.get("sku"),"SKU"),string(p.get("name"),"Name"),string(p.get("category"),"Category"),string(p.get("unit"),"Unit"),integer(p.get("price"),"Price"),integer(p.get("threshold"),"Threshold"))).lastrowid
-        except sqlite3.IntegrityError: fail(409,"SKU already exists")
+            id=insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,threshold) VALUES(?,?,?,?,?,?,?)",(sid,string(p.get("sku"),"SKU"),string(p.get("name"),"Name"),string(p.get("category"),"Category"),string(p.get("unit"),"Unit"),integer(p.get("price"),"Price"),integer(p.get("threshold"),"Threshold")))
+        except (sqlite3.IntegrityError, DatabaseIntegrityError): fail(409,"SKU already exists")
         audit(c,u,sid,"Listing",id,"Created"); return listing(c,id,sid)
 @app.patch("/api/v1/listings/{id}")
 def update_listing(id:int,p:dict,u=Depends(auth)):
@@ -160,7 +249,7 @@ def update_listing(id:int,p:dict,u=Depends(auth)):
         l=listing(c,id,sid)
         price=integer(p.get("price",l["price"]),"Price"); threshold=integer(p.get("threshold",l["threshold"]),"Threshold")
         active=p.get("active",l["active"])
-        if active not in (0,1): fail(422,"Invalid active status")
+        if type(active)!=int or active not in (0,1): fail(422,"Invalid active status")
         c.execute("UPDATE listings SET price=?,threshold=?,active=? WHERE id=?",(price,threshold,active,id))
         audit(c,u,sid,"Listing",id,"Updated"); return listing(c,id,sid)
 @app.post("/api/v1/inventory/{id}/adjust")
@@ -169,7 +258,7 @@ def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Ide
     with db(True) as c:
         def run():
             l=listing(c,id,sid); delta=p.get("delta")
-            if type(delta)!=int or not delta: fail(422,"Enter a nonzero whole quantity")
+            if type(delta)!=int or not delta or abs(delta)>2_147_483_647: fail(422,"Enter a nonzero whole quantity")
             reason=string(p.get("reason"),"Reason")
             if l["available"]+delta<0: fail(409,"Adjustment would consume reserved stock")
             move(c,u,l,delta,"Adjustment","Manual",reason); audit(c,u,sid,"Inventory",id,"Adjusted",reason)
@@ -183,7 +272,7 @@ def suppliers(u=Depends(auth)):
 def supplier_create(p:dict,u=Depends(auth)):
     require(u,"manager")
     with db(True) as c:
-        id=c.execute("INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(store(u),string(p.get("name"),"Name"),str(p.get("contact",""))[:500],integer(p.get("lead_days"),"Lead days"))).lastrowid
+        id=insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(store(u),string(p.get("name"),"Name"),str(p.get("contact",""))[:500],integer(p.get("lead_days"),"Lead days")))
         audit(c,u,store(u),"Supplier",id,"Created"); return {"id":id}
 @app.get("/api/v1/purchase-orders")
 def pos(u=Depends(auth)):
@@ -197,12 +286,12 @@ def pos(u=Depends(auth)):
 def create_po(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
     with db(True) as c:
-        supplier=one(c,"SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(p.get("supplier_id"),sid))
-        l=listing(c,p.get("listing_id"),sid)
+        supplier=one(c,"SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(integer(p.get("supplier_id"),"Supplier",1),sid))
+        l=listing(c,integer(p.get("listing_id"),"Listing",1),sid)
         eta=string(p.get("eta"),"Expected date")
-        try: datetime.date.fromisoformat(eta)
+        try: parse_date(eta)
         except ValueError: fail(422,"Invalid expected date")
-        id=c.execute("INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,eta,created) VALUES(?,?,?,?,?,?,?)",(sid,supplier["id"],l["id"],integer(p.get("qty"),"Quantity",1),integer(p.get("cost"),"Cost"),eta,now())).lastrowid
+        id=insert_id(c, "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,eta,created) VALUES(?,?,?,?,?,?,?)",(sid,supplier["id"],l["id"],integer(p.get("qty"),"Quantity",1),integer(p.get("cost"),"Cost"),eta,now()))
         audit(c,u,sid,"PO",id,"Drafted"); return po(c,id,sid)
 @app.post("/api/v1/purchase-orders/{id}/approve")
 def approve(id:int,u=Depends(auth)):
@@ -222,7 +311,7 @@ def receive(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempo
             accepted=integer(p.get("accepted"),"Accepted"); rejected=integer(p.get("rejected",0),"Rejected")
             if accepted+rejected==0 or accepted+rejected>o["qty"]-o["received"]: fail(409,"Receipt exceeds outstanding quantity or is empty")
             reason=string(p.get("reason"),"Rejection reason") if rejected else str(p.get("reason",""))
-            rid=c.execute("INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) VALUES(?,?,?,?,?,?,?)",(id,accepted,rejected,str(p.get("lot","")),str(p.get("expiry","")),reason,now())).lastrowid
+            rid=insert_id(c, "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) VALUES(?,?,?,?,?,?,?)",(id,accepted,rejected,str(p.get("lot","")),str(p.get("expiry","")),reason,now()))
             if accepted: move(c,u,listing(c,o["listing_id"],sid),accepted,"Receipt",f"REC-{rid}",reason)
             received=o["received"]+accepted
             c.execute("UPDATE pos SET received=?,status=? WHERE id=?",(received,"Received" if received==o["qty"] else "Partial",id))
@@ -254,10 +343,11 @@ def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempote
                 if not l["active"] or l["available"]<qty: fail(409,"Insufficient available stock")
                 if l["price"]!=item.get("expected_unit_price"): fail(409,"Price changed; review cart")
                 ls.append((l,qty)); total+=l["price"]*qty
+                if total>9_007_199_254_740_991: fail(422,"Order total exceeds supported range")
             fulfillment=p.get("fulfillment"); payment=p.get("payment_method")
             if fulfillment not in ("Pickup","Delivery") or payment not in ("Cash","Bank transfer"): fail(422,"Choose fulfillment and offline payment")
             contact=string(p.get("contact"),"Contact"); address=string(p.get("address"),"Address") if fulfillment=="Delivery" else ""
-            id=c.execute("INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,address,total,created,updated) VALUES(?,?,'Submitted',?,?,?,?,?,?,?)",(sid,u["id"],fulfillment,payment,contact,address,total,now(),now())).lastrowid
+            id=insert_id(c, "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,address,total,created,updated) VALUES(?,?,'Submitted',?,?,?,?,?,?,?)",(sid,u["id"],fulfillment,payment,contact,address,total,now(),now()))
             for l,qty in ls:
                 c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",(id,l["id"],l["name"],l["sku"],l["unit"],qty,l["price"]))
                 c.execute("UPDATE listings SET reserved=reserved+? WHERE id=?",(qty,l["id"]))
@@ -297,7 +387,8 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
             elif action=="return":
                 require(u,"manager")
                 if status!="Completed": fail(409,"Only completed orders can be returned")
-                line=next((l for l in o["lines"] if l["id"]==p.get("line_id")),None)
+                line_id=integer(p.get("line_id"),"Order line ID",1)
+                line=next((l for l in o["lines"] if l["id"]==line_id),None)
                 if not line: fail(404,"Line not found")
                 qty=integer(p.get("qty"),"Accepted quantity",1); reason=string(p.get("reason"),"Return reason")
                 if qty>line["qty"]-line["returned"]: fail(409,"Quantity exceeds remaining eligible returns")
@@ -331,23 +422,91 @@ def admin_users(u=Depends(auth)):
 def staff(u=Depends(auth)):
     require(u,"manager")
     with db() as c: return rows(c,"SELECT id,name,email,role,active FROM users WHERE store_id=?",(store(u),))
+def provision_user(c,actor,p,role,sid):
+    name=string(p.get("name"),"Name")
+    email=valid_email(p.get("email"))
+    credential=new_password(p.get("password"))
+    if role not in ("manager","staff","farmer","admin"): fail(422,"Invalid role")
+    if role in ("manager","staff"):
+        sid=integer(sid,"Store",1)
+        one(c,"SELECT id FROM stores WHERE id=? AND active=1",(sid,))
+    elif sid is not None:
+        fail(422,"Farmers and platform admins must not have a store assignment")
+    try:
+        uid=insert_id(c,"INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",(name,email,password(credential),role,sid))
+    except (DatabaseIntegrityError,sqlite3.IntegrityError):
+        fail(409,"Email already in use")
+    audit(c,actor,sid,"User",uid,"Provisioned",role)
+    return {"id":uid,"name":name,"email":email,"role":role,"store_id":sid,"active":1}
+
+@app.post("/api/v1/admin/users")
+def admin_create_user(p:dict,u=Depends(auth)):
+    require(u,"admin")
+    with db(True) as c:
+        return provision_user(c,u,p,p.get("role"),p.get("store_id"))
+
+@app.post("/api/v1/staff")
+def create_staff(p:dict,u=Depends(auth)):
+    require(u,"manager")
+    with db(True) as c:
+        return provision_user(c,u,p,"staff",store(u))
+
+def user_status(c,actor,target,p):
+    active=p.get("active")
+    if type(active)!=int or active not in (0,1): fail(422,"Invalid account status")
+    if target["id"]==actor["id"] and not active: fail(409,"You cannot disable your own account")
+    c.execute("UPDATE users SET active=? WHERE id=?",(active,target["id"]))
+    if not active: c.execute("DELETE FROM sessions WHERE user_id=?",(target["id"],))
+    audit(c,actor,target["store_id"],"User",target["id"],"Enabled" if active else "Disabled")
+    return {"id":target["id"],"active":active}
+
+@app.patch("/api/v1/admin/users/{id}")
+def admin_account_status(id:int,p:dict,u=Depends(auth)):
+    require(u,"admin")
+    with db(True) as c:
+        target=one(c,"SELECT id,store_id,role FROM users WHERE id=?",(integer(id,"User ID",1),))
+        return user_status(c,u,target,p)
+
+@app.patch("/api/v1/staff/{id}")
+def staff_account_status(id:int,p:dict,u=Depends(auth)):
+    require(u,"manager")
+    with db(True) as c:
+        target=one(c,"SELECT id,store_id,role FROM users WHERE id=? AND store_id=? AND role='staff'",(integer(id,"User ID",1),store(u)))
+        return user_status(c,u,target,p)
+
+@app.patch("/api/v1/admin/stores/{id}")
+def store_status(id:int,p:dict,u=Depends(auth)):
+    require(u,"admin")
+    active=p.get("active")
+    if type(active)!=int or active not in (0,1): fail(422,"Invalid store status")
+    with db(True) as c:
+        one(c,"SELECT id FROM stores WHERE id=?",(integer(id,"Store ID",1),))
+        c.execute("UPDATE stores SET active=? WHERE id=?",(active,id))
+        if not active: c.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE store_id=?)",(id,))
+        audit(c,u,id,"Store",id,"Enabled" if active else "Disabled")
+        return {"id":id,"active":active}
+
 @app.post("/api/v1/admin/stores")
 def add_store(p:dict,u=Depends(auth)):
     require(u,"admin")
     with db(True) as c:
-        id=c.execute("INSERT INTO stores(name,location) VALUES(?,?)",(string(p.get("name"),"Name"),string(p.get("location"),"Location"))).lastrowid
+        id=insert_id(c, "INSERT INTO stores(name,location) VALUES(?,?)",(string(p.get("name"),"Name"),string(p.get("location"),"Location")))
         audit(c,u,id,"Store",id,"Created"); return {"id":id}
 def report(c,u,start,end,category):
     require(u,"manager","admin")
     try:
-        if datetime.date.fromisoformat(start)>datetime.date.fromisoformat(end): fail(422,"Invalid report date range")
+        if parse_date(start)>parse_date(end): fail(422,"Invalid report date range")
     except ValueError: fail(422,"Invalid report date")
     sid=u["store_id"] if u["role"]=="manager" else None
-    w="(? IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
+    w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
     inv=rows(c,f"SELECT l.id,l.name,l.category,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
     sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
-    os=rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE (? IS NULL OR store_id=?) AND substr(created,1,10)>=? AND substr(created,1,10)<=? AND (?='' OR EXISTS(SELECT 1 FROM order_lines ol JOIN listings l ON l.id=ol.listing_id WHERE ol.order_id=orders.id AND l.category=?)) GROUP BY status",(sid,sid,start,end,category,category))
+    os=rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE (CAST(? AS BIGINT) IS NULL OR store_id=?) AND substr(created,1,10)>=? AND substr(created,1,10)<=? AND (?='' OR EXISTS(SELECT 1 FROM order_lines ol JOIN listings l ON l.id=ol.listing_id WHERE ol.order_id=orders.id AND l.category=?)) GROUP BY status",(sid,sid,start,end,category,category))
     procurement=rows(c,f"SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received FROM pos p JOIN listings l ON l.id=p.listing_id WHERE {w} AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=? GROUP BY p.status",args+(start,end))
+    for record in sales:
+        record["sales"]=int(record["sales"]); record["units"]=int(record["units"])
+    for record in procurement:
+        record["ordered"]=int(record["ordered"]); record["received"]=int(record["received"])
     return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category}
 @app.get("/api/v1/reports")
 def reports(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends(auth)):

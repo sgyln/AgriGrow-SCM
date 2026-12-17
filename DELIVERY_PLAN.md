@@ -1,0 +1,58 @@
+# AgriGrow SCM — delivery plan and release gates
+
+**Owner:** Project Manager workstream, with analysis, design, engineering and QA workstreams.  
+**Baseline:** AgriGrow SCM project management plan, analyst-to-UI/UX handoff and full-stack developer handoff (v1.0, 17 December 2026); see `IMPLEMENTATION_STATUS.md` for the screen and requirement trace.  
+**Current state:** development increment; not a production release. The previously demonstrated SQLite workflow tests are useful regression evidence, not validation of Supabase, deployed environments or all 39 mandatory screen references.
+
+## Delivery decision and scope
+
+The user has selected Supabase as the authoritative operational database. Preserve the current responsive web and FastAPI contracts while migrating to PostgreSQL; do not silently use SQLite for deployed data. The existing application stack substitutes for some proposed handoff technologies; preserve business behavior and document architecture deviations rather than claiming technology parity.
+
+Complete the Must requirements (FR-01–10), shared farmer/store/admin workflows, and NFR-01–06 before release. FR-11–13 (forecasting, reorder recommendations and supplier scorecard) remain conditional on reliable real-world data and validation. No speculative automated supplier ordering, integrated card payments, GPS routing, native app, or unsupported claims of forecasting accuracy.
+
+## Prioritized delivery checklist
+
+| Priority | Work package / owner | Acceptance evidence required |
+|---|---|---|
+| P0 — platform | Engineering: create versioned PostgreSQL schema and migrations; configure server-side Supabase connection and environment separation; isolate development fixtures. | Migration on empty **test/staging** database; rollback/reapply or recover test; service starts with Supabase; deployed health check identifies backend; no demo records/credentials in production. |
+| P0 — integrity | Analyst + Engineering: enforce tenant boundaries, active-store checks, role rules, price snapshots, nonnegative quantities, atomic entry/ledger updates and idempotent mutations under concurrent requests. | API authorization and PostgreSQL race tests; last-stock request cannot oversell; receipt/issue/return posted once; failed transaction leaves no partial update; per-listing stock reconciles. |
+| P0 — access | Engineering + QA: production authentication, rate limiting, session expiry/revocation, reset/password workflow, authorized account provisioning and active role changes; keep DB credential server-side. | Negative tests for expired sessions, weak/invalid credentials, unauthorized scope, disabled store/account, role escalation and direct object IDs; no PII/secrets in logs or source. |
+| P1 — catalog & stock | Analyst + UI/UX + Engineering: listing detail/edit/store filter, SKU/pack/unit policy, stock adjustments with reason/review, low-stock/expiry/lot detail and cycle counts. | AT-02–03 and screen F01–F02/S02–S08 linked to functional states; accepted changes preserve audit/stock balances; expiry and returns follow configured policy. |
+| P1 — purchasing | Analyst + Engineering: supplier maintenance, multi-line PO, approval, accepted/rejected/partial receipts, outstanding quantities, detail and backorder/closure. | AT-04: 60+40 of 100 closes once; over-receipt blocked; rejected stock not added; lot metadata/accepted quantities and ledger evidence reconcile. |
+| P1 — selling & fulfillment | UI/UX + Engineering: farmer cart and separate checkout/confirmation/order detail, resilient retry with stable idempotency key, authorized confirmation/preparation/handover, cancellation/return inspection. | AT-05–08: line price snapshot immutable, farmer sees own order, active store enforced, offline payment independent of fulfillment, permitted state transitions only, return bounded by original accepted units. |
+| P1 — management | Engineering + UI/UX: store profile/settings, staff role assignments, administrative store enable/disable, notifications, read-only audit filters and minimum necessary admin data. | AT-01/09: manager scope and staff grants tested; disabled memberships cannot act; audit identifies actor/time/entity/action/reason and prior/new values; no deletion or private cross-store exports. |
+| P1 — analytics | Analyst + Engineering: KPI dictionary and date/store/category filters, approved source views, sales/order/inventory/procurement drill-downs and same-scope CSV, refresh timestamps. | AT-10: dashboard and CSV totals reconcile to transaction fixtures; denominator and units are labeled; no-data is separate from zero; no private-source leakage. |
+| P1 — responsive UX | UI/UX + QA: screen-ID-to-route matrix for all 39 mandatory references; phone-first farmer flow, desktop store/admin queues, loading/error/empty/success states, keyboard accessibility and user-visible recovery. | Tested on 360/390, 768 and 1440 px widths; keyboard traversal/focus; readable charts/tables; accessible names and status feedback; recorded screenshots against available written design spec. |
+| P2 — release hardening | QA + Engineering + PM: CI checks, staging configuration, monitoring, load tests, backup/restore and rollback rehearsal, runbook and user guides. | AT-14–16 against actual staging; test report, no critical/high open defects, recovery proof and documented deployment/rollback. |
+| Conditional | Analyst + BI: validate demand history, stockout flags, reorder inputs and supplier lead times. | At least the proposed 12 usable weeks per SKU/store, time-ordered validation beats naïve baseline and WAPE ≤20% before forecast is enabled; insufficient-data UI otherwise; recommendations never auto-create a PO. |
+
+## Iterative review loop
+
+1. Use a small, reviewable change with explicit requirement and acceptance IDs.
+2. Run lint/syntax, Python tests, PostgreSQL integration tests (when available), and relevant browser regression. Every mutation must be tested for replay and rejected cases.
+3. Record failures in the issue log (requirement, severity, reproduction, expected/actual, owner, fix and rerun evidence). **Fix → rerun → review** until the acceptance check passes; avoid disabling checks to achieve green status.
+4. Update `IMPLEMENTATION_STATUS.md` with actual—not inferred—status and retain commands/test outcomes.
+5. Commit source, migrations and test evidence without live credentials, seeded personal data, or generated database dumps. Publish only changes supported by observed evidence.
+
+## Release gates (all must pass)
+
+| Gate | Pass condition | Evidence at this increment |
+|---|---|---|
+| G1 — data and environment | Supabase is reachable from staging/deployment through TLS; versioned migration succeeds; no fallback to SQLite; environment uses isolated test data and secrets are not committed. | Not verified; a project URL alone is not database authorization. |
+| G2 — Must functional scope | Every FR-01–10 and mapped mandatory screen/state is checked; core workflows pass with representative data. | Partial implementation; historical 7-case regression is not full scope. |
+| G3 — integrity/security | PostgreSQL concurrency, isolation, replay, audit/ledger reconciliation, unauthorized object/role/tenant access, input validation, credential safety and session lifecycle all pass. No critical/high security defects. | SQLite checks historically passed; PostgreSQL, production auth and security review remain open. |
+| G4 — NFR/accessibility | Proposed p95 ≤2 s under representative 50-user workload; keyboard/mobile checks on specified widths; uptime measurement and observability configured. | Not verified on staging. |
+| G5 — continuity | Daily encrypted backup, tested restore with RPO ≤24 h/RTO ≤4 h, rollback rehearsal, operational runbook and support ownership. | Not verified. |
+| G6 — user acceptance | Product Owner/store/farmer representative pilot exercises and regression evidence; 100% Must tests pass; no open critical/high defects, tracked lower-severity workarounds. | Not performed; automated testing is not equivalent to UAT. |
+
+**Blocking dependencies:** (1) access to the Supabase project/database and the staging service environment; do not commit or expose connection credentials, (2) actual migration execution and PostgreSQL-specific workflow validation, (3) approved policy decisions for pack/base units, expiry, adjustments, delivery, rejected quantities and returns, (4) realistic data and verified KPI definitions, (5) visual and production operational validation. If a dependency is missing, continue independently on unaffected tasks with conservative defaults, but mark affected gates blocked; do not claim completion or production readiness.
+
+## Definition of done for each issue
+
+- Requirement/screen/acceptance trace recorded and relevant business rules implemented.
+- Server-side authorization, transactional consistency and validation verified; UI communicates errors without losing recoverable input.
+- Positive, negative, duplicate/retry and concurrent cases tested as applicable.
+- Source and schema migrations documented and committed; no secrets.
+- QA evidence recorded and regressions rerun; unresolved limits explicitly listed.
+
+**Release status:** continue incremental engineering and review. A production go-live is not established until every gate passes.

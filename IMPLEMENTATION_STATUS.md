@@ -35,3 +35,10 @@
 3. Complete mandatory account, catalog/lot, procurement, delivery, reporting, and exception screens with full error and loading states.
 4. Validate receipt/order/payment events and data mart reconciliation against approved fixtures; add metric definitions, refresh and export coverage.
 5. Audit access, add rate-safe auth, security headers, backup/recovery, responsive accessibility and performance checks, and obtain UAT sign-off before release.
+
+## v0.2.0 Supabase migration increment
+
+- Supabase PostgreSQL is now the default database backend; local SQLite requires an explicit setting and is disabled in production mode. Private schema migration, dedicated runtime role instructions, secure first-admin bootstrap and server-side configuration instructions are included.
+- Backend preserves transaction-safe order reservations via a PostgreSQL advisory transaction lock, integer money, idempotency and scoped store access; PostgreSQL concurrency has an automated CI test but is not yet verified here.
+- Added account provisioning and user/store activation controls, password-attempt throttling, rejection of malformed IDs/dates, credential-safe validation responses, security headers and production-safe UI with demo data and login disabled. Actual Figma review, all original 39 screen references, testing on connected Supabase, security/performance review and production readiness remain pending.
+- See SUPABASE_SETUP.md and DELIVERY_PLAN.md. This update is not evidence of a successfully applied Supabase migration or a deployed production service.
