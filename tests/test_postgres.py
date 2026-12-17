@@ -97,5 +97,18 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT on_hand FROM listings WHERE id=?",(listing,)).fetchone()["on_hand"],0)
                     self.assertIsNone(db.execute("SELECT 1 FROM idempotency WHERE user_id=? AND key=?",(manager,"ci-stale")).fetchone())
                 self.assertEqual(client.get("/api/v1/inventory",headers=mh).status_code,401)
+                # Password rotation uses the existing least-privilege grants:
+                # verify current credentials, update only the actor, revoke sessions.
+                fh2=auth("ci-farmer@test.invalid","CI-farmer-test-password")
+                path="/api/v1/auth/change-password"
+                result=client.post(path,headers=fh,json={"current_password":"wrong-ci-password","new_password":"CI-rotated-test-password"})
+                self.assertEqual(result.status_code,403,result.text)
+                result=client.post(path,headers=fh,json={"current_password":"CI-farmer-test-password","new_password":"CI-rotated-test-password"})
+                self.assertEqual(result.status_code,200,result.text)
+                for issued in (fh,fh2):
+                    self.assertEqual(client.get("/api/v1/me",headers=issued).status_code,401)
+                self.assertEqual(client.post("/api/v1/auth/sign-in",json={"email":"ci-farmer@test.invalid","password":"CI-farmer-test-password"}).status_code,401)
+                self.assertEqual(client.get("/api/v1/me",headers=auth("ci-farmer@test.invalid","CI-rotated-test-password")).status_code,200)
+
 
 if __name__=="__main__": unittest.main()

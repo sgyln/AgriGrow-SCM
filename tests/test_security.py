@@ -402,6 +402,105 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 401)
         self.assertEqual(self.stock(), baseline)
 
+    def test_password_change_authentication_validation_and_atomic_revocation(self):
+        email="password-change-qa@demo.test"
+        previous="QA-only-password-2026"
+        replacement="QA-replacement-password-2026"
+        account=self.provision("farmer",email)
+        self.assertEqual(account.status_code,200,account.text)
+        uid=account.json()["id"]
+        first=self.login(email); second=self.login(email)
+        self.assertEqual(first.status_code,200,first.text)
+        self.assertEqual(second.status_code,200,second.text)
+        headers={"Authorization":"Bearer "+first.json()["token"]}
+        second_headers={"Authorization":"Bearer "+second.json()["token"]}
+        path="/api/v1/auth/change-password"
+        payload={"current_password":previous,"new_password":replacement}
+        self.assertEqual(self.client.post(path,json=payload).status_code,401)
+        for invalid in ({"new_password":"short"}, {"new_password":" " * 12},
+                        {"new_password":previous},{"current_password":12},
+                        {"user_id":1}, {"new_password":"x"*257}):
+            result=self.client.post(path,headers=headers,json={**payload,**invalid})
+            self.assertEqual(result.status_code,422,result.text)
+            self.assertNotIn(previous,result.text)
+            self.assertNotIn(replacement,result.text)
+        with app.db() as c:
+            before=app.one(c,"SELECT hash FROM users WHERE id=?",(uid,))["hash"]
+        wrong=self.client.post(path,headers=headers,json={**payload,"current_password":"incorrect-fixture-password"})
+        self.assertEqual(wrong.status_code,403,wrong.text)
+        self.assertEqual(self.client.get("/api/v1/me",headers=headers).status_code,200)
+        # A failure after changing the hash and deleting sessions must roll back both.
+        with patch.object(app,"audit",side_effect=RuntimeError("synthetic audit failure")):
+            failed=self.client.post(path,headers=headers,json=payload)
+        self.assertEqual(failed.status_code,500)
+        self.assertEqual(self.client.get("/api/v1/me",headers=second_headers).status_code,200)
+        with app.db() as c:
+            self.assertEqual(app.one(c,"SELECT hash FROM users WHERE id=?",(uid,))["hash"],before)
+        result=self.client.post(path,headers=headers,json=payload)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json(),{"ok":True})
+        for issued in (headers,second_headers):
+            self.assertEqual(self.client.get("/api/v1/me",headers=issued).status_code,401)
+            self.assertEqual(self.client.post(path,headers=issued,json=payload).status_code,401)
+        self.assertEqual(self.login(email,previous).status_code,401)
+        fresh=self.login(email,replacement)
+        self.assertEqual(fresh.status_code,200,fresh.text)
+        self.assertEqual(self.get("/me","farmer").status_code,200)
+        with app.db() as c:
+            changed=app.one(c,"SELECT hash FROM users WHERE id=?",(uid,))["hash"]
+            self.assertNotEqual(changed,before)
+            self.assertEqual(len(changed.split("$")[0]),32)
+            self.assertNotIn(replacement,changed)
+            self.assertEqual(changed,app.password(replacement,changed.split("$")[0]))
+            events=app.rows(c,"SELECT action,reason FROM audit WHERE entity='User' AND ref=? AND action='Password changed'",(uid,))
+        self.assertEqual(events,[{"action":"Password changed","reason":""}])
+
+    def test_competing_password_changes_only_one_wins(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        email="password-race-qa@demo.test"
+        account=self.provision("farmer",email)
+        self.assertEqual(account.status_code,200,account.text)
+        headers=[{"Authorization":"Bearer "+self.login(email).json()["token"]} for _ in range(2)]
+        barrier=Barrier(2)
+        candidates=["QA-race-password-alpha","QA-race-password-bravo"]
+        def change(i):
+            barrier.wait(timeout=5)
+            return self.client.post("/api/v1/auth/change-password",headers=headers[i],
+                                    json={"current_password":"QA-only-password-2026","new_password":candidates[i]})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(change,range(2)))
+        self.assertEqual(sorted(x.status_code for x in results),[200,401])
+        winner=next(i for i,x in enumerate(results) if x.status_code==200)
+        self.assertEqual(self.login(email,candidates[winner]).status_code,200)
+        self.assertEqual(self.login(email,candidates[1-winner]).status_code,401)
+        for issued in headers:
+            self.assertEqual(self.client.get("/api/v1/me",headers=issued).status_code,401)
+
+    def test_password_change_throttles_across_sessions_and_recovers(self):
+        email="password-throttle-qa@demo.test"
+        account=self.provision("farmer",email)
+        self.assertEqual(account.status_code,200,account.text)
+        tokens=[self.login(email).json()["token"] for _ in range(2)]
+        headers=[{"Authorization":"Bearer "+token} for token in tokens]
+        path="/api/v1/auth/change-password"
+        payload={"current_password":"not-the-password","new_password":"QA-replaced-credential"}
+        for i in range(6):
+            result=self.client.post(path,headers=headers[i%2],json=payload)
+            self.assertEqual(result.status_code,403,result.text)
+        payload["current_password"]="QA-only-password-2026"
+        self.assertEqual(self.client.post(path,headers=headers[1],json=payload).status_code,429)
+        self.assertEqual(self.client.get("/api/v1/me",headers=headers[0]).status_code,200)
+        uid=account.json()["id"]
+        attempt_key=app.hashlib.sha256(f"password-change:{uid}".encode()).hexdigest()
+        with app.db(True) as c:
+            self.assertEqual(app.one(c,"SELECT count FROM auth_attempts WHERE key=?",(attempt_key,))["count"],6)
+            c.execute("UPDATE auth_attempts SET window_start=window_start-301 WHERE key=?",(attempt_key,))
+        self.assertEqual(self.client.post(path,headers=headers[0],json=payload).status_code,200)
+        with app.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM auth_attempts WHERE key=?",(attempt_key,)).fetchone())
+        self.assertEqual(self.login(email,"QA-replaced-credential").status_code,200)
+
     def test_invalid_password_is_not_echoed_in_validation_errors(self):
         secret_probe = "not-a-real-secret-" * 20
         result = self.login("farmer@demo.test", secret_probe)
