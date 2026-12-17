@@ -447,6 +447,109 @@ class SecurityRegressions(unittest.TestCase):
                                    {"delta": -1, "reason": "cleanup"},
                                    "inflight-restore").status_code, 200)
 
+    def test_replayed_adjustments_and_order_actions_require_current_scope_and_role(self):
+        # All data and assignment changes below are confined to the test DB.
+        email = "replay-scope-manager@demo.test"
+        account = self.provision("manager", email, 1)
+        self.assertEqual(account.status_code, 200, account.text)
+        uid = account.json()["id"]
+
+        def login_as_actor():
+            result = self.login(email)
+            self.assertEqual(result.status_code, 200, result.text)
+            return {"Authorization": "Bearer " + result.json()["token"]}
+
+        issued = login_as_actor()
+
+        def action(path, payload, key):
+            return self.client.post("/api/v1" + path, json=payload,
+                                    headers={**issued, "Idempotency-Key": key})
+
+        new = self.post("/listings", "manager", {"name":"Replay scope seed fixture", "sku":"QA-REPLAY-SCOPE",
+                        "category":"Seeds", "unit":"bag", "price":2500, "threshold":1})
+        self.assertEqual(new.status_code, 200, new.text)
+        lid = new.json()["id"]
+        adjustment = (f"/inventory/{lid}/adjust", {"delta":4,"reason":"QA stock fixture"}, "replay-adjust")
+        adjusted = action(*adjustment)
+        self.assertEqual(adjusted.status_code, 200, adjusted.text)
+        self.assertEqual(action(*adjustment).json(), adjusted.json())
+
+        made = self.post("/orders", "farmer", self.order_payload(lid, 2), "replay-scope-order")
+        self.assertEqual(made.status_code, 200, made.text)
+        order = made.json()
+        base = f"/orders/{order['id']}"
+        operations = [
+            (base+"/confirm", {}, "replay-confirm"),
+            (base+"/prepare", {}, "replay-prepare"),
+            (base+"/handover", {"notes":"Synthetic handover"}, "replay-handover"),
+            (base+"/payment", {"payment_status":"Paid"}, "replay-payment"),
+            (base+"/return", {"line_id":order["lines"][0]["id"],"qty":1,"reason":"QA return"}, "replay-return"),
+        ]
+        cancelled = self.post("/orders", "farmer", self.order_payload(lid,1), "replay-scope-cancel-order")
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        operations.append((f"/orders/{cancelled.json()['id']}/cancel", {"reason":"QA cancellation"}, "replay-cancel"))
+        snapshots = {}
+        for op in operations:
+            result = action(*op)
+            self.assertEqual(result.status_code, 200, result.text)
+            snapshots[op[2]] = result.json()
+        # Replay even after subsequent workflow transitions: status checks
+        # are for fresh writes, not successful retries.
+        for op in operations:
+            self.assertEqual(action(*op).json(), snapshots[op[2]])
+
+        def state():
+            with app.db() as c:
+                return {
+                    "stock": app.one(c,"SELECT * FROM listings WHERE id=?",(lid,)),
+                    "ledger": app.rows(c,"SELECT * FROM movements WHERE listing_id=? ORDER BY id",(lid,)),
+                    "orders": app.rows(c,"SELECT * FROM orders WHERE id IN (?,?) ORDER BY id",
+                                      (order["id"],cancelled.json()["id"])),
+                    "lines": app.rows(c,"SELECT * FROM order_lines WHERE order_id IN (?,?) ORDER BY id",
+                                     (order["id"],cancelled.json()["id"])),
+                    "audit": app.rows(c,"SELECT * FROM audit WHERE actor=? ORDER BY id",("Isolated QA account",)),
+                    "notifications": app.rows(c,"SELECT * FROM notifications ORDER BY id"),
+                    "idempotency": app.rows(c,"SELECT * FROM idempotency WHERE user_id=? ORDER BY operation,key",(uid,)),
+                }
+
+        # Downgrading to staff removes write capabilities even though it
+        # leaves read access to this store's orders and inventory.
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='staff' WHERE id=?",(uid,))
+        issued = login_as_actor()
+        baseline = state()
+        for op in (adjustment, operations[4]):
+            self.assertEqual(action(*op).status_code,403)
+            self.assertEqual(action(op[0],op[1],op[2]+"-fresh").status_code,403)
+        for op in operations[:4]+operations[5:]:
+            self.assertEqual(action(*op).json(),snapshots[op[2]])
+        self.assertEqual(state(),baseline)
+
+        # The same actor with a different store cannot read an old cached
+        # response, see whether its key matches, or post a new mutation.
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='manager',store_id=2 WHERE id=?",(uid,))
+        issued = login_as_actor()
+        baseline = state()
+        for op in [adjustment]+operations:
+            with self.subTest(path=op[0]):
+                self.assertEqual(action(*op).status_code,404)
+                self.assertEqual(action(op[0],{**op[1],"extra":"changed"},op[2]).status_code,404)
+                self.assertEqual(action(op[0],op[1],op[2]+"-fresh").status_code,404)
+        self.assertEqual(state(),baseline)
+
+        # Moving to farmer cannot replay staff-only actions, nor cancel an
+        # order owned by another farmer; platform admins have no such access.
+        for role in ("farmer","admin"):
+            with app.db(True) as c:
+                c.execute("UPDATE users SET role=?,store_id=NULL WHERE id=?",(role,uid))
+            issued=login_as_actor()
+            baseline=state()
+            for op in [adjustment]+operations[:5]:
+                self.assertEqual(action(*op).status_code,403)
+            self.assertEqual(action(*operations[5]).status_code,404 if role=="farmer" else 403)
+            self.assertEqual(state(),baseline)
+
     def test_captured_session_cannot_act_after_scope_change_expiry_or_signout(self):
         email = "inflight-scope@demo.test"
         user = self.provision("manager", email, 1)

@@ -99,6 +99,55 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(client.get(po_path,headers=mh).json()["status"],"Received")
                 inv=next(x for x in client.get("/api/v1/inventory",headers=mh).json() if x["id"]==product.json()["id"])
                 self.assertEqual(inv["on_hand"],3)
+                # Reauthorize idempotency replays after an assignment change.
+                # All membership changes are synthetic, in the disposable CI DB.
+                order_path="/api/v1/orders/"+str(success["id"])
+                adjust_path="/api/v1/inventory/"+str(product.json()["id"])+"/adjust"
+                adjustment={"delta":1,"reason":"CI replay fixture"}
+                returned={"line_id":success["lines"][0]["id"],"qty":1,"reason":"CI return fixture"}
+                operations=[
+                    (adjust_path,adjustment,"ci-replay-adjust"),
+                    (order_path+"/return",returned,"ci-replay-return"),
+                    (order_path+"/payment",{"payment_status":"Paid"},"ci-replay-payment"),
+                ]
+                def action(path,body,key):
+                    return client.post(path,headers={**mh,"Idempotency-Key":key},json=body)
+                for op in operations:
+                    result=action(*op)
+                    self.assertEqual(result.status_code,200,result.text)
+                    self.assertEqual(action(*op).json(),result.json())
+                def replay_state():
+                    with transaction(app.DB) as db:
+                        return (
+                            app.rows(db,"SELECT id,on_hand,reserved FROM listings ORDER BY id"),
+                            app.rows(db,"SELECT id,status,payment_status,updated FROM orders ORDER BY id"),
+                            app.rows(db,"SELECT id,returned FROM order_lines ORDER BY id"),
+                            [db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                             for table in ("audit","movements","notifications","idempotency")],
+                        )
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET role='staff' WHERE id=?",(manager,))
+                mh=auth("ci-manager@test.invalid","CI-manager-test-password")
+                baseline=replay_state()
+                for op in operations[:2]:
+                    self.assertEqual(action(*op).status_code,403)
+                self.assertEqual(action(*operations[2]).status_code,200)
+                self.assertEqual(replay_state(),baseline)
+                with transaction(app.DB,True) as db:
+                    second_store=app.insert_id(db,"INSERT INTO stores(name,location) VALUES(?,?)",("CI second store","Synthetic"))
+                    db.execute("UPDATE users SET role='manager',store_id=? WHERE id=?",(second_store,manager))
+                mh=auth("ci-manager@test.invalid","CI-manager-test-password")
+                baseline=replay_state()
+                for op in operations+[(order_path+"/confirm",{},"ci-confirm"),
+                                      (order_path+"/prepare",{},"ci-prepare"),
+                                      (order_path+"/handover",{},"ci-handover")]:
+                    self.assertEqual(action(*op).status_code,404)
+                    self.assertEqual(action(op[0],{**op[1],"extra":"changed"},op[2]).status_code,404)
+                    self.assertEqual(action(op[0],op[1],op[2]+"-fresh").status_code,404)
+                self.assertEqual(replay_state(),baseline)
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET store_id=? WHERE id=?",(store,manager))
+                mh=auth("ci-manager@test.invalid","CI-manager-test-password")
                 # Capture an authenticated manager before a concurrent revocation.
                 # The operation must check the committed session state after the
                 # PostgreSQL advisory write lock, rather than reuse the old identity.
@@ -120,7 +169,7 @@ class PostgresIntegration(unittest.TestCase):
                         pending.result(timeout=20)
                     self.assertEqual(denied.exception.status_code,401)
                 with transaction(app.DB) as db:
-                    self.assertEqual(db.execute("SELECT on_hand FROM listings WHERE id=?",(listing,)).fetchone()["on_hand"],0)
+                    self.assertEqual(db.execute("SELECT on_hand FROM listings WHERE id=?",(listing,)).fetchone()["on_hand"],1)
                     self.assertIsNone(db.execute("SELECT 1 FROM idempotency WHERE user_id=? AND key=?",(manager,"ci-stale")).fetchone())
                 self.assertEqual(client.get("/api/v1/inventory",headers=mh).status_code,401)
                 # Password rotation uses the existing least-privilege grants:
