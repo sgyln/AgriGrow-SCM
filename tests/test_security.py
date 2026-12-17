@@ -1,0 +1,393 @@
+"""Security and negative-path regression tests. No external database is contacted."""
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+
+import app
+import database
+
+
+class BackendConfiguration(unittest.TestCase):
+    def test_default_is_supabase_and_missing_url_fails_closed(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(database.backend(), "supabase")
+            with self.assertRaisesRegex(RuntimeError, "DATABASE_URL"):
+                with database.transaction(Path("not-created.db")):
+                    self.fail("A production connection without configuration must not fall back to SQLite")
+
+    def test_sqlite_needs_explicit_nonproduction_setting(self):
+        with patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "sqlite"}, clear=True):
+            self.assertEqual(database.backend(), "sqlite")
+        for key, value in (("VERCEL", "1"), ("AGRIGROW_ENV", "production")):
+            with self.subTest(key=key), patch.dict(
+                os.environ, {"AGRIGROW_DB_BACKEND": "sqlite", key: value}, clear=True
+            ):
+                with self.assertRaisesRegex(RuntimeError, "disabled in production"):
+                    database.backend()
+
+    def test_unknown_backend_is_rejected(self):
+        with patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "invalid"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "must be supabase or sqlite"):
+                database.backend()
+
+
+class SecurityRegressions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.original_db = app.DB
+        cls.env = patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "sqlite", "AGRIGROW_ENV": "test"})
+        cls.env.start()
+        cls.addClassCleanup(cls.env.stop)
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.addClassCleanup(setattr, app, "DB", cls.original_db)
+        app.DB = Path(cls.temp.name) / "security.db"
+        cls.client = TestClient(app.app, raise_server_exceptions=False)
+        cls.client.__enter__()
+        cls.addClassCleanup(cls.client.__exit__, None, None, None)
+        with app.db(True) as c:
+            farmer = app.one(c, "SELECT name,hash FROM users WHERE email=?", ("farmer@demo.test",))
+            c.execute(
+                "INSERT INTO users(name,email,hash,role) VALUES(?,?,?,?)",
+                ("Second test farmer", "farmer2@demo.test", farmer["hash"], "farmer"),
+            )
+        cls.auth = {}
+        for role in ("manager", "manager2", "farmer", "farmer2", "staff", "admin"):
+            response = cls.client.post(
+                "/api/v1/auth/sign-in",
+                json={"email": role + "@demo.test", "password": "AgriDemo!2026"},
+            )
+            assert response.status_code == 200, response.text
+            cls.auth[role] = {"Authorization": "Bearer " + response.json()["token"]}
+
+    def get(self, path, role=None, **kwargs):
+        return self.client.get("/api/v1" + path, headers=self.auth.get(role, {}), **kwargs)
+
+    def post(self, path, role, body, key=None):
+        headers = dict(self.auth.get(role, {}))
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        return self.client.post("/api/v1" + path, headers=headers, json=body)
+
+    def stock(self, listing_id=1):
+        return next(x for x in self.get("/inventory", "manager").json() if x["id"] == listing_id)
+
+    def order_payload(self, listing_id=1, quantity=1):
+        return {
+            "store_id": 1,
+            "lines": [{"listing_id": listing_id, "quantity": quantity,
+                       "expected_unit_price": self.stock(listing_id)["price"]}],
+            "contact": "Security fixture",
+            "fulfillment": "Pickup",
+            "payment_method": "Cash",
+        }
+
+    def assert_client_error(self, response, context=""):
+        self.assertGreaterEqual(response.status_code, 400, context + " " + response.text)
+        self.assertLess(response.status_code, 500, context + " " + response.text)
+
+    def test_config_and_health_do_not_expose_secrets(self):
+        secret_uri = "postgresql://synthetic:user-secret@example.invalid/db"
+        with patch.dict(os.environ, {"DATABASE_URL": secret_uri}):
+            config = self.get("/config")
+            self.assertEqual(config.status_code, 200)
+            self.assertTrue(config.json()["demo"])
+            self.assertNotIn("user-secret", config.text)
+            self.assertNotIn("DATABASE_URL", config.text)
+            self.assertEqual(set(config.json()), {"demo", "database"})
+            health = self.get("/health")
+            self.assertEqual(health.status_code, 200)
+            self.assertEqual(health.json()["status"], "ok")
+            self.assertNotIn("user-secret", health.text)
+
+    def test_private_endpoints_require_login_and_never_return_credentials(self):
+        for path in ("/me", "/orders", "/listings", "/purchase-orders", "/reports",
+                     "/reports/export", "/audit", "/admin/users", "/notifications"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path).status_code, 401)
+        for path, role in (("/me", "manager"), ("/admin/users", "admin"), ("/staff", "manager")):
+            with self.subTest(path=path):
+                result = self.get(path, role)
+                self.assertEqual(result.status_code, 200)
+                self.assertNotIn('"hash"', result.text)
+                self.assertNotIn('"session"', result.text)
+                self.assertNotIn('"password"', result.text)
+                self.assertNotIn('"token"', result.text)
+
+    def test_disabled_store_blocks_new_and_existing_sessions(self):
+        with app.db(True) as c:
+            c.execute("UPDATE stores SET active=0 WHERE id=2")
+        try:
+            existing = self.get("/inventory", "manager2")
+            self.assertEqual(existing.status_code, 401)
+            login = self.client.post(
+                "/api/v1/auth/sign-in",
+                json={"email": "manager2@demo.test", "password": "AgriDemo!2026"},
+            )
+            self.assertEqual(login.status_code, 401)
+            listings = self.get("/listings", "farmer").json()
+            self.assertTrue(all(x["store_id"] != 2 for x in listings))
+        finally:
+            with app.db(True) as c:
+                c.execute("UPDATE stores SET active=1 WHERE id=2")
+
+    def test_cross_tenant_mutation_isolation(self):
+        before = self.stock()
+        response = self.post("/inventory/1/adjust", "manager2",
+                             {"delta": 10, "reason": "must not apply"}, "wrong-tenant")
+        self.assertEqual(response.status_code, 404)
+        response = self.client.patch(
+            "/api/v1/listings/1", headers=self.auth["manager2"], json={"price": 1}
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.stock()["price"], before["price"])
+        self.assertEqual(self.stock()["on_hand"], before["on_hand"])
+        order = self.post("/orders", "farmer", self.order_payload(), "tenant-order")
+        self.assertEqual(order.status_code, 200, order.text)
+        order_id = order.json()["id"]
+        self.assertEqual(
+            self.post(f"/orders/{order_id}/cancel", "farmer2",
+                      {"reason": "foreign owner"}, "foreign-owner").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.post(f"/orders/{order_id}/confirm", "manager2", {}, "foreign-store").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.post(f"/orders/{order_id}/cancel", "farmer",
+                      {"reason": "cleanup"}, "tenant-cleanup").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.post("/purchase-orders", "manager2",
+                      {"supplier_id": 1, "listing_id": 7, "qty": 1, "cost": 10, "eta": "2027-01-03"}).status_code,
+            404,
+        )
+
+    def test_malformed_purchase_ids_are_client_errors(self):
+        payload = {"supplier_id": 1, "listing_id": 1, "qty": 1, "cost": 1000, "eta": "2027-01-03"}
+        for field in ("supplier_id", "listing_id"):
+            for value in ([], {}, True, 2**100):
+                with self.subTest(field=field, value=value):
+                    response = self.post("/purchase-orders", "manager", {**payload, field: value})
+                    self.assert_client_error(response, f"{field}={value!r}")
+
+    def test_malformed_order_inputs_leave_reservations_unchanged(self):
+        before = self.stock()
+        for field, value in (("quantity", True), ("quantity", 0), ("quantity", -1),
+                             ("quantity", 1.5), ("quantity", 2**100), ("listing_id", {})):
+            payload = self.order_payload()
+            payload["lines"][0][field] = value
+            with self.subTest(field=field, value=value):
+                response = self.post("/orders", "farmer", payload, "malformed-order")
+                self.assert_client_error(response)
+        self.assertEqual(self.stock()["available"], before["available"])
+
+    def test_reports_role_date_and_tenant_filter(self):
+        self.assertEqual(self.get("/reports", "farmer").status_code, 403)
+        self.assertEqual(self.get("/reports/export", "staff").status_code, 403)
+        for params in ({"start": "not-a-date"}, {"start": "2027-01-01", "end": "2026-01-01"},
+                       {"start": "20260101"}, {"start": "2026-W01-1"}):
+            with self.subTest(params=params):
+                self.assertEqual(self.get("/reports", "manager", params=params).status_code, 422)
+        manager2 = self.get("/reports", "manager2").json()
+        self.assertEqual(manager2["sales"], 0)
+        allowed_ids = {x["id"] for x in self.get("/inventory", "manager2").json()}
+        self.assertTrue(all(x["id"] in allowed_ids for x in manager2["inventory"]))
+        self.assertEqual(self.get("/reports/export", "manager2").text.strip(), "Date,Net sales PHP,Units")
+
+    def test_bound_parameters_not_sql_interpolation(self):
+        result = self.get("/listings", "farmer", params={"q": "' OR 1=1 --"})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), [])
+
+    def test_idempotency_key_is_per_actor_and_payload(self):
+        before = self.stock()
+        payload = self.order_payload()
+        a = self.post("/orders", "farmer", payload, "shared-actor-key")
+        b = self.post("/orders", "farmer2", payload, "shared-actor-key")
+        duplicate = self.post("/orders", "farmer", payload, "shared-actor-key")
+        for result in (a, b, duplicate):
+            self.assertEqual(result.status_code, 200, result.text)
+        self.assertNotEqual(a.json()["id"], b.json()["id"])
+        self.assertEqual(a.json()["id"], duplicate.json()["id"])
+        self.assertEqual(self.stock()["available"], before["available"] - 2)
+        self.assertEqual(
+            self.post("/orders", "farmer", {**payload, "contact": "changed"}, "shared-actor-key").status_code,
+            409,
+        )
+        for role, response in (("farmer", a), ("farmer2", b)):
+            self.assertEqual(
+                self.post(f"/orders/{response.json()['id']}/cancel", role,
+                          {"reason": "cleanup"}, "shared-actor-cleanup").status_code, 200
+            )
+        self.assertEqual(self.stock()["available"], before["available"])
+
+    def test_demo_login_is_local_only(self):
+        result = self.post("/auth/demo-sign-in", None, {"role": "farmer"})
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("token", result.json())
+        self.assertEqual(self.post("/auth/demo-sign-in", None, {"role": "manager2"}).status_code, 422)
+        # Verify production guard before any DB access; do not contact a remote database.
+        with patch.object(app, "backend", return_value="supabase"):
+            self.assertEqual(self.get("/config").json()["demo"], False)
+            result = self.post("/auth/demo-sign-in", None, {"role": "admin"})
+            self.assertEqual(result.status_code, 404)
+            self.assertNotIn("token", result.json())
+
+    def provision(self, role, email, store_id=None, actor="admin"):
+        payload = {"name": "Isolated QA account", "email": email, "role": role,
+                   "password": "QA-only-password-2026", "store_id": store_id}
+        return self.post("/admin/users", actor, payload)
+
+    def login(self, email, secret="QA-only-password-2026"):
+        return self.client.post("/api/v1/auth/sign-in", json={"email": email, "password": secret})
+
+    def patch_user(self, path, role, active):
+        return self.client.patch(
+            "/api/v1" + path, headers=self.auth[role], json={"active": active}
+        )
+
+    def test_throttling_persists_and_expires(self):
+        email = "rate-limit-qa@demo.test"
+        user = self.provision("farmer", email)
+        self.assertEqual(user.status_code, 200, user.text)
+        for index in range(6):
+            with self.subTest(index=index):
+                result = self.login(email, "incorrect-password")
+                self.assertEqual(result.status_code, 401, result.text)
+        result = self.login(email)
+        self.assertEqual(result.status_code, 429)
+        self.assertNotIn("token", result.json())
+        # SQLite direct read is limited to a test fixture database; ensure counts were committed.
+        with app.db() as c:
+            buckets = app.rows(c, "SELECT key,count,window_start FROM auth_attempts WHERE count>=6")
+        self.assertTrue(buckets)
+        self.assertTrue(all(len(x["key"]) == 64 and email not in x["key"] for x in buckets))
+        # Simulate elapsed window instead of sleeping or waiting 5 minutes.
+        with app.db(True) as c:
+            c.execute("UPDATE auth_attempts SET window_start=window_start-301 WHERE count>=6")
+        self.assertEqual(self.login(email).status_code, 200)
+
+    def test_provision_boundaries_and_no_secret_response(self):
+        manager_payload = {"name": "Store one QA staff", "email": "staff-sponsored@demo.test",
+                           "role": "admin", "store_id": 2, "password": "QA-only-password-2026"}
+        self.assertEqual(self.post("/staff", "staff", manager_payload).status_code, 403)
+        self.assertEqual(self.post("/admin/users", "manager", manager_payload).status_code, 403)
+        staff = self.post("/staff", "manager", manager_payload)
+        self.assertEqual(staff.status_code, 200, staff.text)
+        # Malicious extra fields must not grant admin or create outside actor store.
+        self.assertEqual(staff.json()["role"], "staff")
+        self.assertEqual(staff.json()["store_id"], 1)
+        self.assertNotIn("password", staff.text)
+        self.assertNotIn("hash", staff.text)
+        self.assertEqual(self.post("/staff", "manager", manager_payload).status_code, 409)
+        self.assertEqual(self.provision("farmer", "invalid-scope@demo.test", 1).status_code, 422)
+        self.assertEqual(self.provision("manager", "missing-store@demo.test").status_code, 422)
+
+        other = self.provision("staff", "staff-store-two@demo.test", 2)
+        self.assertEqual(other.status_code, 200, other.text)
+        other_id = other.json()["id"]
+        self.assertNotIn("password", other.text)
+        self.assertNotIn("hash", other.text)
+        self.assertNotIn(other_id, {u["id"] for u in self.get("/staff", "manager").json()})
+        self.assertEqual(self.patch_user(f"/staff/{other_id}", "manager", 0).status_code, 404)
+        self.assertEqual(self.patch_user(f"/staff/{other_id}", "staff", 0).status_code, 403)
+
+    def test_user_status_revokes_sessions_permanently(self):
+        email = "revocation-qa@demo.test"
+        user = self.provision("staff", email, 1)
+        self.assertEqual(user.status_code, 200, user.text)
+        uid = user.json()["id"]
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        issued = {"Authorization": "Bearer " + login.json()["token"]}
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 200)
+        self.assertEqual(self.patch_user(f"/staff/{uid}", "manager", 0).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 401)
+        self.assertEqual(self.patch_user(f"/staff/{uid}", "manager", 1).status_code, 200)
+        # Re-enabling must not resurrect the old token.
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 200)
+        admin = self.get("/me", "admin").json()
+        self.assertEqual(self.patch_user(f"/admin/users/{admin['id']}", "admin", 0).status_code, 409)
+
+    def test_store_status_revokes_sessions_permanently(self):
+        store_resp = self.post("/admin/stores", "admin", {"name": "QA isolated store", "location": "QA"})
+        self.assertEqual(store_resp.status_code, 200, store_resp.text)
+        sid = store_resp.json()["id"]
+        email = "store-revocation-qa@demo.test"
+        user = self.provision("manager", email, sid)
+        self.assertEqual(user.status_code, 200, user.text)
+        login = self.login(email)
+        self.assertEqual(login.status_code, 200, login.text)
+        issued = {"Authorization": "Bearer " + login.json()["token"]}
+        self.assertEqual(
+            self.patch_user(f"/admin/stores/{sid}", "manager", 0).status_code, 403
+        )
+        self.assertEqual(self.patch_user(f"/admin/stores/{sid}", "admin", 0).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 401)
+        self.assertEqual(self.patch_user(f"/admin/stores/{sid}", "admin", 1).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/me", headers=issued).status_code, 401)
+        self.assertEqual(self.login(email).status_code, 200)
+
+    def test_invalid_password_is_not_echoed_in_validation_errors(self):
+        secret_probe = "not-a-real-secret-" * 20
+        result = self.login("farmer@demo.test", secret_probe)
+        self.assertEqual(result.status_code, 422)
+        self.assertNotIn(secret_probe, result.text)
+
+    def test_oversized_path_ids_and_invalid_status_rejected(self):
+        invalid_id = 2**100
+        for path in (f"/inventory/{invalid_id}/movements",):
+            self.assert_client_error(self.get(path, "manager"))
+        for path in (f"/purchase-orders/{invalid_id}/approve", f"/orders/{invalid_id}/confirm"):
+            self.assert_client_error(self.post(path, "manager", {}, "huge-id"))
+        original = self.stock()
+        for inval in (True, 1.0, {}, []):
+            response = self.client.patch(
+                "/api/v1/listings/1", headers=self.auth["manager"], json={"active": inval}
+            )
+            self.assert_client_error(response)
+        self.assertEqual(self.stock()["active"], original["active"])
+
+    def test_return_requires_strict_line_id_without_mutating_stock(self):
+        order_resp = self.post("/orders", "farmer", self.order_payload(), "return-id-check")
+        self.assertEqual(order_resp.status_code, 200, order_resp.text)
+        order = order_resp.json()
+        for action in ("confirm", "prepare", "handover"):
+            result = self.post(f"/orders/{order['id']}/{action}", "staff", {}, "return-id-lifecycle")
+            self.assertEqual(result.status_code, 200, result.text)
+        before = self.stock()
+        line_id = order["lines"][0]["id"]
+        response = self.post(
+            f"/orders/{order['id']}/return", "manager",
+            {"line_id": float(line_id), "qty": 1, "reason": "invalid ID type"}, "return-id-invalid",
+        )
+        self.assert_client_error(response)
+        self.assertEqual(self.stock()["on_hand"], before["on_hand"])
+        response = self.post(
+            f"/orders/{order['id']}/return", "manager",
+            {"line_id": line_id, "qty": 1, "reason": "valid ID cleanup"}, "return-id-valid",
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_sensitive_responses_no_store_and_browser_policy(self):
+        result = self.get("/me", "admin")
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("no-store", result.headers.get("cache-control", ""))
+        self.assertEqual(result.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(result.headers.get("x-frame-options"), "DENY")
+        self.assertIn("script-src 'self'", result.headers.get("content-security-policy", ""))
+        result = self.client.get("/")
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("AgriDemo!2026", result.text)
+        script = self.client.get("/static/app.js")
+        self.assertEqual(script.status_code, 200)
+        self.assertNotIn("AgriDemo!2026", script.text)

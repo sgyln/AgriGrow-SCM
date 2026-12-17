@@ -1,0 +1,76 @@
+"""Real PostgreSQL integration gate. Only runs with a dedicated disposable CI database."""
+import os
+import hashlib
+import unittest
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+TEST_URL = os.getenv("AGRIGROW_TEST_POSTGRES_URL")
+@unittest.skipUnless(TEST_URL, "No disposable PostgreSQL CI database configured")
+class PostgresIntegration(unittest.TestCase):
+    def test_schema_and_live_transaction_workflow(self):
+        import psycopg
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        from fastapi.testclient import TestClient
+        import app
+        from database import transaction
+        info=conninfo_to_dict(TEST_URL)
+        if info.get("host") not in ("127.0.0.1","localhost") or info.get("dbname")!="agrigrow_ci":
+            self.fail("PostgreSQL test requires disposable loopback agrigrow_ci database.")
+        with psycopg.connect(TEST_URL, autocommit=True) as owner:
+            for role in ("anon","authenticated","service_role"):
+                if not owner.execute("SELECT 1 FROM pg_roles WHERE rolname=%s",(role,)).fetchone():
+                    # Fixed trusted role names from the tuple above.
+                    owner.execute(f"CREATE ROLE {role} NOLOGIN")
+            exists=owner.execute("SELECT 1 FROM pg_namespace WHERE nspname='agrigrow'").fetchone()
+            self.assertIsNone(exists, "Test requires a fresh database (no existing agrigrow schema)")
+            owner.execute((Path(__file__).parents[1]/"supabase_schema.sql").read_text(),prepare=False)
+            self.assertFalse(owner.execute("SELECT has_schema_privilege('anon','agrigrow','USAGE')").fetchone()[0])
+            self.assertFalse(owner.execute("SELECT has_schema_privilege('authenticated','agrigrow','USAGE')").fetchone()[0])
+            # CI role separate from owner and restricted by the documented runtime grants.
+            import secrets
+            from psycopg import sql
+            runtime_secret=secrets.token_urlsafe(24)
+            owner.execute(sql.SQL("CREATE ROLE agrigrow_app LOGIN PASSWORD {}").format(sql.Literal(runtime_secret)))
+            text=(Path(__file__).parents[1]/"supabase_schema.sql").read_text()
+            grant_lines=[line[6:] for line in text.splitlines() if line.startswith("--    ") and not line.startswith("--    No UPDATE") and not line.startswith("--    snapshots")]
+            grant_sql="\n".join(grant_lines)
+            grant_sql=grant_sql[grant_sql.index("GRANT USAGE"):grant_sql.index("ALTER ROLE agrigrow_app SET search_path")+len("ALTER ROLE agrigrow_app SET search_path = agrigrow, pg_catalog;")]
+            owner.execute(grant_sql,prepare=False)
+            runtime=make_conninfo(TEST_URL,user="agrigrow_app",password=runtime_secret)
+        with patch.dict(os.environ,{"AGRIGROW_DB_BACKEND":"supabase","AGRIGROW_ENV":"ci","DATABASE_URL":runtime},clear=False):
+            app.init()
+            with transaction(app.DB,True) as db:
+                store=app.insert_id(db,"INSERT INTO stores(name,location) VALUES(?,?)",("CI Store","Synthetic"))
+                manager=app.insert_id(db,"INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",("CI Manager","ci-manager@test.invalid",app.password("CI-manager-test-password"),"manager",store))
+                farmer=app.insert_id(db,"INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",("CI Farmer","ci-farmer@test.invalid",app.password("CI-farmer-test-password"),"farmer",None))
+                listing=app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand) VALUES(?,?,?,?,?,?,?)",(store,"CI-1","CI seeds","Seeds","bag",12000,5))
+                db.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(listing,5,"Opening","CI","CI","Fixture",app.now()))
+            with TestClient(app.app) as client:
+                self.assertEqual(client.get("/api/v1/health").json()["database"],"supabase")
+                self.assertFalse(client.get("/api/v1/config").json()["demo"])
+                self.assertEqual(client.post("/api/v1/auth/demo-sign-in",json={"role":"admin"}).status_code,404)
+                def auth(email,secret):
+                    r=client.post("/api/v1/auth/sign-in",json={"email":email,"password":secret})
+                    self.assertEqual(r.status_code,200,r.text)
+                    return {"Authorization":"Bearer "+r.json()["token"]}
+                fh=auth("ci-farmer@test.invalid","CI-farmer-test-password")
+                mh=auth("ci-manager@test.invalid","CI-manager-test-password")
+                payload={"store_id":store,"lines":[{"listing_id":listing,"quantity":5,"expected_unit_price":12000}],"fulfillment":"Pickup","payment_method":"Cash","contact":"Synthetic"}
+                def order(k):return client.post("/api/v1/orders",json=payload,headers={**fh,"Idempotency-Key":k})
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results=list(pool.map(order,["ci-race-one","ci-race-two"]))
+                self.assertEqual(sorted(r.status_code for r in results),[200,409])
+                success=next(r for r in results if r.status_code==200).json()
+                for action in ("confirm","prepare","handover"):
+                    r=client.post(f"/api/v1/orders/{success['id']}/{action}",json={},headers={**mh,"Idempotency-Key":"ci-"+action})
+                    self.assertEqual(r.status_code,200,r.text)
+                inventory=client.get("/api/v1/inventory",headers=mh).json()
+                self.assertEqual(inventory[0]["on_hand"],0)
+                self.assertEqual(inventory[0]["reserved"],0)
+                reports=client.get("/api/v1/reports",headers=mh).json()
+                self.assertEqual(reports["sales"],60000)
+                self.assertEqual(client.get("/api/v1/reports/export",headers=mh).status_code,200)
+                self.assertEqual(client.get("/api/v1/reports",headers=fh).status_code,403)
+if __name__=="__main__": unittest.main()
