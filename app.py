@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException, Depends, Header, Request
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from database import backend, transaction, DatabaseIntegrityError, DatabaseUnavailableError
 
 ROOT=Path(__file__).parent
@@ -227,6 +227,41 @@ def demo_signin(p:dict,request:Request):
     role=p.get("role")
     if role not in ("manager","farmer","staff","admin"): fail(422,"Invalid demo role")
     return sign_in(Credentials(email=role+"@demo.test",password="AgriDemo!2026"),request)
+
+class PasswordChange(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    current_password: str = Field(min_length=1,max_length=256,strict=True)
+    new_password: str = Field(min_length=12,max_length=256,strict=True)
+
+@app.post("/api/v1/auth/change-password")
+def change_password(data:PasswordChange,u=Depends(auth)):
+    # An authenticated session alone must never authorize a password change.
+    # Use a separate account-scoped throttle: multiple sessions and source IPs
+    # cannot bypass it. Only the current actor's account can be changed.
+    if not data.new_password.strip() or data.current_password==data.new_password:
+        fail(422,"Choose a different password of 12 to 256 characters.")
+    attempt_key=hashlib.sha256(f"password-change:{u['id']}".encode()).hexdigest()
+    invalid=False
+    with authorized_db(u,True) as c:
+        current=int(time.time())
+        c.execute("DELETE FROM auth_attempts WHERE window_start<?",(current-600,))
+        row=c.execute("SELECT count,window_start FROM auth_attempts WHERE key=?",(attempt_key,)).fetchone()
+        if row and row["window_start"]>current-300 and row["count"]>=6:
+            fail(429,"Too many password change attempts. Please try again later.")
+        stored=one(c,"SELECT hash FROM users WHERE id=?",(u["id"],))["hash"]
+        if not hmac.compare_digest(stored,password(data.current_password,stored.split("$")[0])):
+            invalid=True
+            count=row["count"]+1 if row and row["window_start"]>current-300 else 1
+            start=row["window_start"] if count>1 else current
+            c.execute("INSERT INTO auth_attempts(key,count,window_start) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,window_start=excluded.window_start",(attempt_key,count,start))
+        else:
+            c.execute("UPDATE users SET hash=? WHERE id=?",(password(data.new_password),u["id"]))
+            c.execute("DELETE FROM sessions WHERE user_id=?",(u["id"],))
+            c.execute("DELETE FROM auth_attempts WHERE key=?",(attempt_key,))
+            audit(c,u,u["store_id"],"User",u["id"],"Password changed")
+    # Persist a failed attempt before returning its generic rejection.
+    if invalid: fail(403,"Current password is incorrect.")
+    return {"ok":True}
 
 @app.post("/api/v1/auth/sign-out")
 def signout(u=Depends(auth)):
