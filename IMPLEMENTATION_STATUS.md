@@ -1,0 +1,37 @@
+# Requirements traceability and release status
+
+**Baseline:** AgriGrow SCM Project Management Plan(1).docx v1.0; AgriGrow SCM - UI UX Design Handoff.docx v1.0; AgriGrow SCM - Full Stack Developer Handoff.docx v1.0, dated 17 December 2026. All approvals in the documents are proposed/pending. This is a first working software increment, not sponsor go-live approval.
+
+| Requirement | v0.1 implementation | Remaining work |
+|---|---|---|
+| FR-01 / AT-01, C01–C04 | Role authentication, session expiry, sign-out, server-enforced scoped API, account and notifications | Rate limiting, password reset, invitation/onboarding, user/role editing, stronger session management, multi-membership model, active store enforcement for private routes |
+| FR-02 / AT-02, F01–F02 S02–S03 | Listing catalog, SKU/category/unit/price, active toggle, search/filter, add to cart, price snapshots | Full listing editor, product detail route, store filter, pagination, product photos and pack conversion |
+| FR-03 / AT-03, S04–S08 | Inventory, reserve/on-hand/available, ledger, adjustment reason, low-stock overview | Lot-level balances and allocations, expiry alerts, approved adjustment queue/acknowledgement, cycle counts and notifications |
+| FR-04 / AT-04, S11–S15 | Supplier create/list, single-line PO draft/approve, receive accepted/rejected with lot metadata, partial receipt, duplicate protection | Multi-line POs, supplier/PO edits, receipt detail/lots validation, closing rejected/backorder policy, supplier document/export |
+| FR-05 / AT-05, F03–F05 | Single-store cart, quantity and price validation, atomic reserve, order list confirmation | Separate checkout/confirmation routes, explicit fee and contact policy, timeout recovery UI/persistent idempotency keys |
+| FR-06 / AT-06, S16–S20 | Confirm, ready, handover, pre-issue cancel, accepted return, immutable issue/reversal ledger | Dispatch-specific state, return inspection entity, rejection workflow, richer handover evidence, versioning |
+| FR-07 / AT-07 | Pickup or manual delivery, offline paid/unpaid independently recorded, handover note | Separate event/payment history and approved delivery policy |
+| FR-08 / AT-08, F06–F07 | Farmer own order history, role scope, in-app order notifications | Low-stock notifications, timestamps/history detail and deep links |
+| FR-09 / AT-09, S23/A04 | Scoped append-only app-level audit for critical operations; ledger | Before/after and request IDs, database append-only enforcement, audit filters and controlled admin PII |
+| FR-10 / AT-10, S21–S22/A05 | Server-derived net sales, order status, inventory snapshot, procurement, filters/report, CSV sales export | All approved KPI definitions and denominators, source data drilldowns, stockout and accuracy metrics, hourly refresh, stale status and broader exports |
+| FR-11–13 / AT-11–13 | Disabled per conditional scope | Forecast feasibility, reorder formulas, scorecard only after validation and approval |
+| S09–S10/A01–A03 | Platform/store overview, store creation and account visibility | Store settings, enable/disable, staff admin and role invitations |
+| NFR-01–06 / AT-14–16 | PBKDF2 password hashing, bound SQL parameters, bearer authorization, responsive CSS, automated tests | Production auth/security review and rate limiting, TLS, restore proof, CI, monitoring, PostgreSQL, browser/a11y/performance and UAT |
+
+## Tests and known limitations
+- Automated: Python integration tests (seven cases) and JavaScript syntax parse. No browser screenshots or real-device visual sign-off.
+- The current UI groups actions into pages and dialogs rather than implementing each of the 39 screen references as a separate route.
+- Idempotency records exist server-side, but UI timeout/reload recovery is not complete. Do not submit real transactions.
+- Fixed integer base units; no pack- or lot-specific availability. Receipt lot/expiry values are stored as metadata only.
+- Report data is development fixture data; actual demand history and KPI denominators are not provided. No unsupported forecast or invented accuracy/fulfillment rates are presented.
+- Sale net amount is attributed to completion date even after return; confirm financial period and fiscal policies with Product Owner.
+- Platform admin visibility and retention policies, password-reset email, user provisioning, and regulatory/product-handling requirements remain unresolved.
+- Known demo credentials, in-browser session storage, no authentication rate limiting, default HTTP local serving, and no TLS/restore/recovery proof mean this must not be published as a live business system.
+- No approved migration, Figma frame mapping, security penetration test, 50-user load benchmark, backup/restore rehearsal, or sponsor/PO acceptance exists yet.
+
+## Recommended next engineering stages
+1. Approve ERD, product units, stock-issue moment, role permissions and screen-to-Figma mappings.
+2. Stand up React/Tailwind, Django/DRF, PostgreSQL, versioned migrations, CI and test environments; port the service contracts and use PostgreSQL row locking.
+3. Complete mandatory account, catalog/lot, procurement, delivery, reporting, and exception screens with full error and loading states.
+4. Validate receipt/order/payment events and data mart reconciliation against approved fixtures; add metric definitions, refresh and export coverage.
+5. Audit access, add rate-safe auth, security headers, backup/recovery, responsive accessibility and performance checks, and obtain UAT sign-off before release.
