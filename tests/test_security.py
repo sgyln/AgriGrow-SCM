@@ -177,6 +177,80 @@ class SecurityRegressions(unittest.TestCase):
                     response = self.post("/purchase-orders", "manager", {**payload, field: value})
                     self.assert_client_error(response, f"{field}={value!r}")
 
+    def test_purchase_receipt_detail_validation_reconciliation_and_replay_scope(self):
+        before = self.stock()["on_hand"]
+        payload = {"supplier_id": 1, "listing_id": 1, "qty": 5, "cost": 12345, "eta": "2027-01-03"}
+        created = self.post("/purchase-orders", "manager", payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        path = f"/purchase-orders/{created.json()['id']}"
+        self.assertEqual(self.post(path+"/approve", "manager", {}).status_code, 200)
+        for role, status in ((None,401),("farmer",403),("admin",403),("manager2",404)):
+            self.assertEqual(self.get(path, role).status_code, status)
+            self.assertEqual(self.post(path+"/receipts", role, {"accepted":1}, "denied-po").status_code, status)
+        initial = self.get(path, "staff").json()
+        self.assertNotIn("cost", initial)
+        self.assertEqual(initial["receipt_history"], [])
+        self.assertEqual(initial["outstanding"], 5)
+        self.assertTrue(initial["history_reconciled"])
+        valid = {"accepted":2,"rejected":1,"lot":"Test lot","expiry":"2027-02-01","reason":"Damaged"}
+        for field, value in (( "lot", {}), ("lot", "x"*501), ("expiry", None),
+                             ("expiry","2027-02-30"), ("expiry","February 2027"),
+                             ("reason",[]), ("reason",""), ("reason","x"*501)):
+            with self.subTest(field=field, value=value):
+                r = self.post(path+"/receipts","manager",{**valid,field:value},"receipt-validation")
+                self.assertEqual(r.status_code,422,r.text)
+        for field, value in (("lot",None),("reason",{}),("reason","x"*501)):
+            r = self.post(path+"/receipts","manager",{"accepted":1,field:value},"receipt-validation")
+            self.assertEqual(r.status_code,422,r.text)
+        self.assertEqual(self.stock()["on_hand"], before)
+        self.assertEqual(self.get(path,"manager").json()["receipt_history"], [])
+        with app.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM idempotency WHERE key=?",("receipt-validation",)).fetchone())
+        # Use a distinct synthetic actor so scope changes cannot affect other tests.
+        new = self.provision("manager","receipt-scope@demo.test",1)
+        self.assertEqual(new.status_code,200,new.text)
+        uid = new.json()["id"]
+        login = self.login("receipt-scope@demo.test")
+        self.assertEqual(login.status_code,200,login.text)
+        headers = {"Authorization":"Bearer "+login.json()["token"],"Idempotency-Key":"receipt-first"}
+        def receipt():
+            return self.client.post("/api/v1"+path+"/receipts",headers=headers,json=valid)
+        first = receipt()
+        self.assertEqual(first.status_code,200,first.text)
+        self.assertEqual(receipt().json(),first.json())
+        ref = first.json()["receipt_id"]
+        self.assertEqual(first.json()["outstanding"],3)
+        self.assertEqual(first.json()["cost"],12345)
+        self.assertEqual(self.stock()["on_hand"],before+2)
+        # A fresh authentication after a role change must redact old cached costs.
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='staff' WHERE id=?",(uid,))
+        self.assertEqual(receipt().status_code,200)
+        self.assertNotIn("cost",receipt().json())
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=2 WHERE id=?",(uid,))
+        self.assertEqual(receipt().status_code,404)
+        detail = self.get(path,"staff").json()
+        self.assertNotIn("cost",detail)
+        self.assertEqual(detail["rejected_total"],1)
+        self.assertEqual(detail["received"],2)
+        self.assertEqual(len(detail["receipt_history"]),1)
+        self.assertEqual(detail["receipt_history"][0]["id"],ref)
+        self.assertEqual(detail["receipt_history"][0]["lot"],"Test lot")
+        self.assertEqual(detail["receipt_history"][0]["expiry"],"2027-02-01")
+        ledger = self.get("/inventory/1/movements","staff").json()
+        self.assertEqual([m["delta"] for m in ledger if m["source"]==f"REC-{ref}"],[2])
+        second = self.post(path+"/receipts","staff",{"accepted":3},"receipt-second")
+        self.assertEqual(second.status_code,200,second.text)
+        self.assertNotIn("cost",second.json())
+        self.assertEqual(self.post(path+"/receipts","staff",{"accepted":1},"receipt-second").status_code,409)
+        self.assertEqual(self.post(path+"/receipts","staff",{"accepted":1},"receipt-over").status_code,409)
+        final = self.get(path,"manager").json()
+        self.assertEqual((final["status"],final["received"],final["outstanding"],final["rejected_total"]),("Received",5,0,1))
+        self.assertTrue(final["history_reconciled"])
+        self.assertEqual(len(final["receipt_history"]),2)
+        self.assertEqual(self.stock()["on_hand"],before+5)
+
     def test_malformed_order_inputs_leave_reservations_unchanged(self):
         before = self.stock()
         for field, value in (("quantity", True), ("quantity", 0), ("quantity", -1),

@@ -73,6 +73,32 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(reports["sales"],60000)
                 self.assertEqual(client.get("/api/v1/reports/export",headers=mh).status_code,200)
                 self.assertEqual(client.get("/api/v1/reports",headers=fh).status_code,403)
+                # Procurement runs against the same restricted role, in the disposable DB.
+                supplier=client.post("/api/v1/suppliers",headers=mh,json={"name":"CI supplier","lead_days":2})
+                self.assertEqual(supplier.status_code,200,supplier.text)
+                product=client.post("/api/v1/listings",headers=mh,json={"sku":"CI-PO","name":"CI receipt seeds","category":"Seeds","unit":"bag","price":1000,"threshold":1})
+                self.assertEqual(product.status_code,200,product.text)
+                purchase=client.post("/api/v1/purchase-orders",headers=mh,json={"listing_id":product.json()["id"],"supplier_id":supplier.json()["id"],"qty":3,"cost":500,"eta":"2027-01-01"})
+                self.assertEqual(purchase.status_code,200,purchase.text)
+                po_path="/api/v1/purchase-orders/"+str(purchase.json()["id"])
+                self.assertEqual(client.post(po_path+"/approve",headers=mh).status_code,200)
+                self.assertEqual(client.get(po_path,headers=fh).status_code,403)
+                receipt={"accepted":2,"rejected":1,"lot":"CI lot","expiry":"2027-02-01","reason":"Damaged"}
+                h={**mh,"Idempotency-Key":"ci-receipt"}
+                invalid=client.post(po_path+"/receipts",headers=h,json={**receipt,"expiry":"2027-02-30"})
+                self.assertEqual(invalid.status_code,422,invalid.text)
+                r=client.post(po_path+"/receipts",headers=h,json=receipt)
+                self.assertEqual(r.status_code,200,r.text)
+                self.assertEqual(client.post(po_path+"/receipts",headers=h,json=receipt).json(),r.json())
+                detail=client.get(po_path,headers=mh).json()
+                self.assertEqual((detail["received"],detail["outstanding"],detail["rejected_total"]),(2,1,1))
+                self.assertTrue(detail["history_reconciled"])
+                self.assertEqual(len(detail["receipt_history"]),1)
+                self.assertEqual(detail["receipt_history"][0]["id"],r.json()["receipt_id"])
+                self.assertEqual(client.post(po_path+"/receipts",headers={**mh,"Idempotency-Key":"ci-final-receipt"},json={"accepted":1}).status_code,200)
+                self.assertEqual(client.get(po_path,headers=mh).json()["status"],"Received")
+                inv=next(x for x in client.get("/api/v1/inventory",headers=mh).json() if x["id"]==product.json()["id"])
+                self.assertEqual(inv["on_hand"],3)
                 # Capture an authenticated manager before a concurrent revocation.
                 # The operation must check the committed session state after the
                 # PostgreSQL advisory write lock, rather than reuse the old identity.
