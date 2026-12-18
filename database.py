@@ -10,7 +10,14 @@ SCHEMA = "agrigrow"
 # development baseline; replace with consistent per-entity row locking when load tested.
 WRITE_LOCK = 735294181
 
+def demo_fallback():
+    """On Vercel with no database configured, run on throwaway demo data instead of failing."""
+    return bool(os.environ.get("VERCEL") and not os.environ.get("AGRIGROW_DB_BACKEND")
+                and not os.environ.get("DATABASE_URL"))
+
 def backend():
+    if demo_fallback():
+        return "sqlite"
     value = os.environ.get("AGRIGROW_DB_BACKEND", "supabase").lower()
     if value not in ("supabase", "sqlite"):
         raise RuntimeError("AGRIGROW_DB_BACKEND must be supabase or sqlite")

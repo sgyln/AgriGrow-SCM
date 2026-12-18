@@ -8,10 +8,11 @@ from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, ConfigDict
-from database import backend, transaction, DatabaseIntegrityError, DatabaseUnavailableError
+from database import backend, demo_fallback, transaction, DatabaseIntegrityError, DatabaseUnavailableError
 
 ROOT=Path(__file__).parent
-DB=Path(os.getenv("AGRIGROW_DB",str(ROOT/"agrigrow.db")))
+# Vercel's filesystem is read-only except /tmp, where the demo database lives.
+DB=Path(os.getenv("AGRIGROW_DB",str(Path("/tmp/agrigrow.db") if os.environ.get("VERCEL") else ROOT/"agrigrow.db")))
 def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat()
 def fail(code,msg): raise HTTPException(code,msg)
 def password(p,s=None):
@@ -19,6 +20,7 @@ def password(p,s=None):
     return s+"$"+hashlib.pbkdf2_hmac("sha256",p.encode(),bytes.fromhex(s),600000).hex()
 @contextmanager
 def db(write=False):
+    ensure_init()
     with transaction(DB, write) as c:
         yield c
 
@@ -195,9 +197,32 @@ def apply_schema():
     import psycopg
     with psycopg.connect(os.environ["DATABASE_URL"],autocommit=True,prepare_threshold=None) as conn:
         conn.execute((ROOT/"supabase_schema.sql").read_text(),prepare=False)
+# Startup state: a database problem must not take the whole site down, so the
+# error is kept for /api/v1/health and setup is retried on a later request.
+STARTUP={"ready":None,"running":False,"error":None,"tried":0.0}
+def ensure_init():
+    key=(backend(),str(DB))
+    if STARTUP["ready"]==key or STARTUP["running"]: return
+    if STARTUP["error"] and time.monotonic()-STARTUP["tried"]<20:
+        raise DatabaseUnavailableError(STARTUP["error"])
+    STARTUP["running"]=True; STARTUP["tried"]=time.monotonic()
+    try:
+        init(); STARTUP["ready"]=key; STARTUP["error"]=None
+    except Exception as exc:
+        import traceback; traceback.print_exc()
+        STARTUP["error"]=startup_message(exc)
+        raise DatabaseUnavailableError(STARTUP["error"]) from exc
+    finally:
+        STARTUP["running"]=False
+def startup_message(exc):
+    text=str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    if "://" in text or "password" in text.lower(): text=type(exc).__name__  # never echo a connection string
+    return f"Database setup failed: {text}"
 @asynccontextmanager
 async def lifespan(app):
-    init(); yield
+    try: ensure_init()
+    except Exception: pass  # reported by /api/v1/health; pages still load
+    yield
 app=FastAPI(title="AgriGrow SCM",version="0.2.0",lifespan=lifespan)
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request, exc):
@@ -220,13 +245,16 @@ async def secure_headers(request, call_next):
 
 @app.exception_handler(DatabaseUnavailableError)
 async def db_unavailable(request, exc):
-    return JSONResponse(status_code=503,content={"detail":"Database temporarily unavailable. Please retry."})
+    detail=STARTUP["error"] or "Database temporarily unavailable. Please retry."
+    return JSONResponse(status_code=503,content={"detail":detail})
 @app.exception_handler(DatabaseIntegrityError)
 async def db_integrity(request, exc):
     return JSONResponse(status_code=409,content={"detail":"Operation conflicts with database constraints."})
 @app.get("/api/v1/config")
 def public_config():
-    return {"demo":demo_enabled(),"database":"Supabase PostgreSQL" if backend()=="supabase" else "Local SQLite"}
+    if demo_fallback(): label="Demo data (resets; set DATABASE_URL to use Supabase)"
+    else: label="Supabase PostgreSQL" if backend()=="supabase" else "Local SQLite"
+    return {"demo":demo_enabled(),"database":label}
 @app.get("/api/v1/health")
 def health():
     with db() as c:
