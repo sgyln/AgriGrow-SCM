@@ -1,0 +1,205 @@
+// Node VM smoke tests for the classic-script frontend. These are not browser,
+// accessibility or end-to-end tests; all API responses are local fixtures.
+"use strict";
+const {test}=require("node:test");
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const path=require("node:path");
+const vm=require("node:vm");
+const {webcrypto}=require("node:crypto");
+const root=path.resolve(__dirname,"../static");
+const html=fs.readFileSync(path.join(root,"index.html"),"utf8");
+const scripts=[...html.matchAll(/<script\b[^>]*\bsrc=["']\/static\/([^"']+)["']/g)].map(m=>m[1]);
+const required=["common-ui.js","farmer-ui.js","order-ui.js","management-ui.js","procurement-ui.js","bi-ui.js","navigation-ui.js","app.js"];
+const date="2026-12-17T01:00:00Z";
+const product={id:101,store_id:1,name:"Rice <unsafe>",sku:"SEED-1",category:"Seeds",unit:"bag",price:12500,available:3,on_hand:5,reserved:2,threshold:4,active:1,store_name:"QA Store"};
+const supplier={id:301,name:"Supply <unsafe>",contact:"QA contact",lead_days:3,active:1};
+const po={id:401,store_id:1,supplier_id:301,listing_id:101,supplier:supplier.name,product:product.name,sku:product.sku,qty:5,cost:1500,received:2,eta:"2026-12-18",status:"Partial",created:date,outstanding:3,rejected_total:1,history_reconciled:true,receipt_history:[{id:601,created:date,accepted:2,rejected:1,lot:"Lot 1",expiry:"2027-01-01",reason:"QA reason"}]};
+const draft={...po,id:402,status:"Draft",received:0,outstanding:5,rejected_total:0,receipt_history:[]};
+const order={id:201,store_id:1,farmer_id:2,contact:"Synthetic contact",address:"Synthetic address",status:"Ready",fulfillment:"Pickup",payment_method:"Cash",payment_status:"Unpaid",total:25000,created:date,updated:date,notes:"QA notes",lines:[{id:501,listing_id:101,name:product.name,sku:product.sku,unit:product.unit,qty:2,price:product.price,returned:0}]};
+const completed={...order,id:202,status:"Completed",completed_at:date,payment_status:"Paid"};
+const store={id:1,name:"QA Store",location:"Bacolod",active:1};
+const account={id:3,name:"QA Staff",email:"staff@example.invalid",role:"staff",store_id:1,active:1};
+const audit={id:701,entity:"Inventory",ref:101,actor:"QA manager",created:date,action:"Adjusted",reason:"QA reason",store_id:1};
+const report={sales:25000,trend:[{date:"2026-12-17",sales:25000,units:2}],inventory:[product],orders:[{status:"Ready",count:1},{status:"Completed",count:1}],procurement:[{status:"Partial",count:1,ordered:5,received:2}],low_stock:1,refreshed_at:date};
+function node(){
+ const classes=new Set();
+ return {innerHTML:"",textContent:"",dataset:{},style:{},open:false,hidden:false,
+  addEventListener(){},removeEventListener(){},setAttribute(){},removeAttribute(){},focus(){},close(){this.open=false;},
+  showModal(){this.open=true;},querySelector(){return node();},querySelectorAll(){return [];},
+  classList:{contains:k=>classes.has(k),toggle:(k,v)=>v?classes.add(k):classes.delete(k),add:k=>classes.add(k),remove:k=>classes.delete(k)}};
+}
+function form(values){const n=node();n._values=values;n.reportValidity=()=>true;return n;}
+class FixtureFormData{constructor(f){this.values=Object.entries(f._values||{});}[Symbol.iterator](){return this.values[Symbol.iterator]();}}
+function response(value,status=200){return {ok:status>=200&&status<300,status,json:async()=>JSON.parse(JSON.stringify(value))};}
+async function harness(role){
+ const elements=new Map(),storage=new Map(),requests=[];
+ const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
+ const fixture={timeoutCheckout:false};
+ async function fetch(url,opts={}){
+  const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0];
+  const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body});
+  if(method==="POST"&&endpoint==="/orders"){
+   if(fixture.timeoutCheckout){fixture.timeoutCheckout=false;throw Error("Synthetic network timeout");}
+   return response({...order,id:203,status:"Submitted"});
+  }
+  if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
+  const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
+  const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
+   "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
+   "/suppliers":[supplier],"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
+   "/orders":[order,completed],"/notifications":[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}],"/health":{status:"ok",database:"sqlite"},
+   "/audit":[audit],"/admin/stores":[store],"/admin/users":[account],"/staff":[account],"/reports":report};
+  if(!Object.hasOwn(endpoints,endpoint))throw Error("Unexpected fixture endpoint "+endpoint);
+  return response(endpoints[endpoint]);
+ }
+ const context=vm.createContext({console,fetch,crypto:webcrypto,URLSearchParams,Intl,Date,FormData:FixtureFormData,
+  document:{querySelector(s){if(!elements.has(s))elements.set(s,node());return elements.get(s);},querySelectorAll(){return [];},addEventListener(){},getElementById(s){return this.querySelector("#"+s);}},
+  sessionStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},
+  matchMedia:()=>({matches:false,addEventListener(){}}),location:{pathname:"/",hash:"",search:""},history:{replaceState(){},pushState(){}},
+  addEventListener(){},setTimeout(){return 1;},clearTimeout(){},confirm:()=>true});
+ context.window=context;context.globalThis=context;
+ const run=js=>vm.runInContext(js,context);
+ for(const script of scripts)vm.runInContext(fs.readFileSync(path.join(root,script),"utf8"),context,{filename:script});
+ await new Promise(setImmediate); // wait for bootstrap's mocked config response
+ context.fixtureUser=who;
+ run('user=fixtureUser;token="test-only";page=user.role==="farmer"?"Browse":"Overview";cart=[];state={};');
+ // Capture the actual route function and navigation action handlers without
+ // assuming fake DOM nodes implement browser parsing or input binding.
+ run('render=async()=>{++renderId;globalThis.lastMarkup=await screen();return lastMarkup};');
+ const render=async page=>{context.fixturePage=page;const markup=await run('page=fixturePage;render()');return validate(markup,page);};
+ const action=async value=>{context.fixtureAction=value;await run('action(fixtureAction)');return validate(context.lastMarkup,run("page"));};
+ return {context,run,render,action,requests,storage,fixture};
+}
+function validate(markup,page){
+ assert.equal(typeof markup,"string",page+" returned no HTML");
+ assert.match(markup,/<h1(?:\s|>)/,page+" has no heading");
+ assert.doesNotMatch(markup,/<unsafe>/,page+" did not escape a fixture value");
+ assert.doesNotMatch(markup,/\b(?:NaN|undefined)\b/,page+" has invalid display data");
+ return markup;
+}
+test("index registers the shared shell and all frontend modules",()=>{
+ for(const name of required)assert.ok(scripts.includes(name),"Missing script: "+name);
+ assert.equal(new Set(scripts).size,scripts.length,"Duplicate script asset");
+ for(const name of required.filter(n=>!["app.js","navigation-ui.js"].includes(n))){
+  assert.ok(fs.existsSync(path.join(root,name.replace(".js",".css"))));
+  assert.ok(html.includes(name.replace(".js",".css")),"Missing style: "+name);
+ }
+});
+for(const role of ["farmer","manager","staff","admin"]){
+ test(role+" renders each role navigation destination and rejects an unauthorized nav",async()=>{
+  const h=await harness(role);
+  const expected={farmer:["Browse","Cart","Orders","Account","Notifications"],manager:["Overview","Inventory","Catalog","Orders","Suppliers","Purchase orders","Reports","Audit","Staff","Notifications","Account"],staff:["Overview","Inventory","Orders","Purchase orders","Notifications","Account"],admin:["Overview","Stores","Users","Reports","Audit","Notifications","Account"]}[role];
+  const pages=h.run("navs().flatMap(x=>x[1])");
+  for(const p of expected)assert.ok(pages.includes(p),role+" missing "+p);
+  for(const p of pages)await h.render(p);
+  await assert.rejects(h.action(role==="admin"?"nav:Cart":"nav:Stores"),/unavailable|access|required|denied/i);
+ });
+}
+test("farmer product → cart → checkout retries the same request after an uncertain result",async()=>{
+ const h=await harness("farmer");
+ assert.match(await h.render("Browse"),/Rice &lt;unsafe&gt;/);
+ await h.action("productdetail:101");assert.equal(h.run("page"),"Product detail");
+ await h.action("add:101");assert.equal(h.run("cart.length"),1);
+ await h.action("increment:101");assert.equal(h.run("cart[0].qty"),2);
+ await h.action("checkout");assert.equal(h.run("page"),"Checkout");
+ h.context.fixtureForm=form({fulfillment:"Pickup",payment_method:"Cash",contact:"Private fixture contact",address:"Private fixture address"});
+ h.fixture.timeoutCheckout=true;
+ await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ assert.equal(h.run("page"),"Checkout");
+ assert.equal(h.run("cart.length"),1);
+ const pending=h.storage.get("agri_pending_checkout:2");assert.ok(pending);
+ assert.doesNotMatch(pending,/Private fixture|contact|address/);
+ h.context.fixtureForm=form({fulfillment:"Pickup",payment_method:"Cash",contact:"Private fixture contact",address:"Private fixture address"});
+ await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ assert.equal(h.run("page"),"Order confirmation");
+ assert.equal(h.run("cart.length"),0);
+ assert.equal(h.storage.has("agri_pending_checkout:2"),false);
+ assert.match(h.context.lastMarkup,/ORD-0203/);
+ const posted=h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="POST");
+ assert.equal(posted.length,2);
+ assert.ok(posted[0].headers["Idempotency-Key"]);
+ assert.equal(posted[0].headers["Idempotency-Key"],posted[1].headers["Idempotency-Key"]);
+ assert.equal(posted[0].body,posted[1].body);
+});
+test("store manager gets inventory, supplier, PO, return and reporting drill-downs",async()=>{
+ const h=await harness("manager");
+ await h.render("Inventory");
+ assert.match(await h.action("mg-stock:101"),/Stock movement ledger/);
+ assert.equal(h.run("page"),"Inventory detail");
+ await h.action("adjust:101");assert.equal(h.run("page"),"Stock adjustment");
+ await h.render("Catalog");
+ await h.action("newlisting");assert.equal(h.run("page"),"Listing form");
+ await h.render("Suppliers");
+ await h.action("mg-supplier:301");assert.equal(h.run("page"),"Supplier detail");
+ await h.render("Purchase orders");
+ assert.match(await h.action("po:401"),/Unit cost/);
+ await h.action("receive:401");assert.equal(h.run("page"),"Goods receipt");
+ await h.action("newpo");assert.equal(h.run("page"),"Purchase order draft");
+ await h.action("approve:402");assert.equal(h.run("page"),"Purchase order approval");
+ await h.render("Orders");
+ await h.action("order:201");assert.equal(h.run("page"),"Order detail");
+ await h.action("transition:201:handover");assert.equal(h.run("page"),"Order action");
+ await h.action("return:202:501");
+ assert.equal(h.run('orderUIAllowed(state.orders.find(o=>o.id===202),"return",501)'),true);
+ await h.render("Reports");
+ await h.action("bi-tab:inventory");assert.equal(h.run("state.biTab"),"inventory");
+});
+test("staff cannot access manager approval, adjustment or return controls",async()=>{
+ const h=await harness("staff");
+ assert.doesNotMatch(await h.render("Inventory"),/data-act="adjust:/);
+ await assert.rejects(h.action("adjust:101"),/manager/i);
+ await h.render("Purchase orders");
+ assert.doesNotMatch(await h.action("po:401"),/Unit cost|Ordered cost|data-act="approve:/);
+ await assert.rejects(h.action("newpo"),/manager/i);
+ await h.render("Orders");
+ assert.equal(h.run('orderUIAllowed(state.orders.find(o=>o.id===202),"return",501)'),false);
+ assert.doesNotMatch(await h.action("order:202"),/data-act="return:/);
+});
+test("administrator can drill into store, account and audit records",async()=>{
+ const h=await harness("admin");
+ await h.render("Stores");
+ await h.action("mg-store:1");assert.equal(h.run("page"),"Store detail");
+ await h.render("Users");
+ await h.action("mg-account:3");assert.equal(h.run("page"),"Account detail");
+ await h.render("Audit");
+ assert.match(await h.action("mg-audit:701"),/Audit event #701/);
+});
+
+test("deep links are role scoped and restore write routes to read-only details",async()=>{
+ const f=await harness("farmer");
+ assert.equal(f.run('applyRoute("#/product-detail/101")'),true);
+ assert.equal(f.run("page"),"Product detail");
+ assert.equal(f.run("routePath()"),"#/product-detail/101");
+ assert.equal(f.run('applyRoute("#/stores")'),false);
+ assert.equal(f.run('applyRoute("#/order-action/201")'),true);
+ assert.equal(f.run("page"),"Order detail");
+ assert.equal(f.run('applyRoute("#/product-detail/9999999999999999999999")'),false);
+ const staff=await harness("staff");
+ assert.equal(staff.run('applyRoute("#/purchase-order-approval/402")'),true);
+ assert.equal(staff.run("page"),"Purchase order detail");
+ assert.equal(staff.run('applyRoute("#/purchase-order-draft")'),false);
+ assert.equal(staff.run('applyRoute("#/account-detail/3")'),false);
+ const admin=await harness("admin");
+ assert.equal(admin.run('applyRoute("#/inventory-detail/101")'),false);
+ assert.equal(admin.run('applyRoute("#/store-detail/1")'),true);
+});
+test("uncertain receipt retry remains available after its PO becomes fully received",async()=>{
+ const h=await harness("staff");
+ h.run('state.procurementPendings={401:{id:401,payload:{accepted:3,rejected:0,lot:"",expiry:"",reason:""},idem:"fixture-key"}}');
+ assert.match(h.run('poActions({id:401,status:"Received"})'),/Recover receipt/);
+ assert.match(await h.action("po:401"),/Recover receipt/);
+ const markup=await h.action("receive:401");
+ assert.match(markup,/Retry same receipt/);
+ assert.match(markup,/<fieldset disabled/);
+});
+
+test("uncertain stock adjustment is recoverable from inventory detail",async()=>{
+ const h=await harness("manager");
+ h.run('managementState().adjustments={101:{payload:{delta:-2,reason:"QA correction"},idem:"fixture-key"}}');
+ assert.match(await h.action("mg-stock:101"),/Recover adjustment/);
+ const markup=await h.action("adjust:101");
+ assert.match(markup,/<fieldset disabled/);
+ assert.match(markup,/Retry same adjustment/);
+ assert.match(markup,/QA correction/);
+});
