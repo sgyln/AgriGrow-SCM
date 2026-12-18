@@ -49,7 +49,7 @@ class PostgresIntegration(unittest.TestCase):
                 db.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(listing,5,"Opening","CI","CI","Fixture",app.now()))
             with TestClient(app.app) as client:
                 self.assertEqual(client.get("/api/v1/health").json()["database"],"supabase")
-                self.assertFalse(client.get("/api/v1/config").json()["demo"])
+                self.assertTrue(client.get("/api/v1/config").json()["accounts_ready"])
                 self.assertEqual(client.post("/api/v1/auth/demo-sign-in",json={"role":"admin"}).status_code,404)
                 def auth(email,secret):
                     r=client.post("/api/v1/auth/sign-in",json={"email":email,"password":secret})

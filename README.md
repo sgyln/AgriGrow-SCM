@@ -27,7 +27,7 @@ pip install -r requirements.txt
 AGRIGROW_DB_BACKEND=sqlite python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Open http://127.0.0.1:8000. The first start creates `agrigrow.db` with six months of sample history. Delete `agrigrow.db` to start over. API docs are at http://127.0.0.1:8000/docs.
+Open http://127.0.0.1:8000. The first start creates `agrigrow.db` with the AgriGrow starting data (three branches, suppliers, products and six months of orders). Delete `agrigrow.db` to start over. API docs are at http://127.0.0.1:8000/docs.
 
 ## Run it on your Supabase database
 
@@ -38,31 +38,32 @@ Open http://127.0.0.1:8000. The first start creates `agrigrow.db` with six month
 AGRIGROW_DB_BACKEND=supabase
 DATABASE_URL="postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/postgres?sslmode=require"
 AGRIGROW_AUTO_MIGRATE=1   # creates or upgrades the agrigrow schema on start
-AGRIGROW_SEED_DEMO=1      # optional: fills an empty database with the sample data
-AGRIGROW_DEMO=1           # optional: shows the demo sign-in buttons
+AGRIGROW_SEED_DEMO=1      # optional: fills an empty database with the starting data
+AGRIGROW_SEED_PASSWORD=   # starting password for the four AgriGrow accounts
 python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 `supabase_schema.sql` is safe to run again: it creates the schema on a new project and upgrades a v0.2 schema in place. You can also paste it into the Supabase SQL Editor instead of using `AGRIGROW_AUTO_MIGRATE`. See [SUPABASE_SETUP.md](SUPABASE_SETUP.md).
 
-## Demo accounts
+## Accounts
 
-With sample data loaded, the sign-in page has one-click buttons for each role. Password for all: `AgriDemo!2026`.
+The starting data includes four accounts. They share one starting password, which is never in the code: set it as `AGRIGROW_SEED_PASSWORD` in the host's environment settings (in Vercel: Project Settings > Environment Variables), then redeploy. Until it is set, the sign-in page says so and these accounts cannot sign in. Each person can change their password under Profile afterwards.
 
 | Role | Email | Sees |
 | --- | --- | --- |
-| Store manager | manager@demo.test | Everything for AgriGrow Bacolod |
-| Store staff | staff@demo.test | Orders, delivery, receiving, stock, forecast |
-| Farmer | farmer@demo.test | Shop, cart, own orders and tracking |
-| Platform admin | admin@demo.test | All stores, all users, platform reports |
-| Second store manager | manager2@demo.test | Harvest Point only |
+| Store manager | kaye@agrigrow.ph | Everything for AgriGrow Bacolod |
+| Store staff | symon@agrigrow.ph | Orders, delivery, receiving, stock, forecast |
+| Farmer | asha@agrigrow.ph | Shop, cart, own orders and tracking |
+| Platform admin | sapugay@agrigrow.ph | All stores, all users, platform reports |
+
+The other farmers in the order history are counter customers without an online account.
 
 ## Modules (Figma screens)
 
 | Screen | Route | What works |
 | --- | --- | --- |
 | Landing page | `#/` | Modules, how it works, benefits, sign in |
-| Login | `#/login` | Email and password, demo role buttons |
+| Login | `#/login` | Email and password |
 | Dashboard | `#/dashboard` | Stock alerts, pending orders, open POs, 14-day sales chart, top products; separate farmer and admin dashboards |
 | Products | `#/products` | Catalog by category, add and edit products, preferred supplier, CSV export |
 | Inventory | `#/inventory` | Stock levels, low and out-of-stock filters, stock in/out with reason, per-product history, recent movements |

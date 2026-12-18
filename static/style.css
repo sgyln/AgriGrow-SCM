@@ -262,12 +262,11 @@ dialog::backdrop{background:#0f2414a0}
 .brandpanel p{color:#d7ecd8;font-size:15px;max-width:520px;line-height:1.6}
 .brandpanel .back{position:absolute;top:28px;left:60px;color:#d7ecd8;font-size:13px}
 .formpanel{display:grid;place-items:center;padding:40px 24px}
+.setupnote{border:1px solid #f2d27a;background:linear-gradient(135deg,var(--butter-t),var(--peach-t));border-radius:10px;padding:12px 14px;font-size:12.5px;line-height:1.5;color:#5c4510}
+.setupnote code{font-size:11.5px;background:rgba(255,255,255,.7);padding:1px 5px;border-radius:4px}
 .loginbox{width:min(400px,100%);display:grid;gap:16px}
 .loginbox h2{font-size:28px;font-weight:700;margin-top:10px}
 .loginbox .sub{color:var(--muted);font-size:13px;margin-top:-8px}
-.demo{border:1px dashed #cfe2cc;background:linear-gradient(135deg,var(--sage-t),var(--mint-t));border-radius:10px;padding:14px;display:grid;gap:10px}
-.demo p{font-size:12px;color:var(--g800);font-weight:600}
-.demo .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .fineprint{font-size:11px;color:var(--faint)}
 
 /* Landing page */
