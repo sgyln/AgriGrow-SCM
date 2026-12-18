@@ -126,6 +126,7 @@ const head = (title, sub, actions = "", crumb = "") =>
   `<div class="pagehead"><div>${crumb}<h1>${esc(title)}</h1>${sub ? `<p>${esc(sub)}</p>` : ""}</div><div class="actions">${actions}</div></div>`;
 const stat = (label, value, note, ic = "box", tone = "") =>
   `<div class="stat"><div class="top"><span class="label">${esc(label)}</span><span class="ic ${tone}">${icon(ic)}</span></div><div class="value">${esc(value)}</div><div class="note ${tone}">${esc(note)}</div></div>`;
+const LOGO = (cls = "") => `<img class="brandlogo ${cls}" src="/static/img/agrigrow-logo.svg" alt="AgriGrow Supply Chain">`;
 const stats = (...cards) => `<section class="stats">${cards.join("")}</section>`;
 const card = (title, body, actions = "", sub = "") =>
   `<section class="card"><div class="cardhead"><div><h2>${esc(title)}</h2>${sub ? `<p>${esc(sub)}</p>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>${body}</section>`;
@@ -218,7 +219,7 @@ function shell(path, inner) {
   const storeLine = user.store_name ? `<div class="storecard">${esc(ROLE[user.role])}<strong>${esc(user.store_name)}</strong></div>` : `<div class="storecard">Signed in as<strong>${esc(ROLE[user.role])}</strong></div>`;
   return `<div class="shell">
   <aside class="sidebar" id="sidebar">
-    <a class="logo" href="#/dashboard"><span class="logo-mark">${icon("leaf")}</span>AgriGrow SCM</a>
+    <a class="logo side" href="#/dashboard">${LOGO()}</a>
     <div class="navlabel">Modules</div>
     <nav class="nav" aria-label="Main">${nav}</nav>
     <div class="sidefoot">${storeLine}
@@ -302,7 +303,7 @@ function renderLanding() {
   const signedIn = !!token;
   const main = signedIn ? link("Open dashboard", "/dashboard", "light") : link("Sign in to System", "/login", "light");
   $app.innerHTML = `<div class="landing">
-  <header class="lnav"><a class="logo" href="#/"><span class="logo-mark">${icon("leaf")}</span>AgriGrow SCM</a>
+  <header class="lnav"><a class="logo" href="#/">${LOGO("nav")}</a>
     <nav><button type="button" data-act="scroll" data-arg="modules">Modules</button><button type="button" data-act="scroll" data-arg="how">How it works</button><button type="button" data-act="scroll" data-arg="benefits">Benefits</button></nav>
     <div class="actions">${signedIn ? link("Open dashboard", "/dashboard", "primary") : link("Sign In", "/login") + link("Get Started", "/login", "primary")}</div></header>
   <section class="hero"><span class="chip">Inventory · Procurement · Orders · Delivery</span>
@@ -327,9 +328,9 @@ async function renderLogin() {
   if (token) return go("/dashboard");
   try { config = await api("/config"); } catch { /* show the form anyway */ }
   $app.innerHTML = `<div class="login">
-  <section class="brandpanel"><a class="back" href="#/">← Back to home</a><span class="logo-mark lg">${icon("leaf")}</span><div class="eyebrow">AgriGrow Solutions</div><h1>Supply Chain Management System</h1><p>Inventory monitoring, procurement, order tracking and delivery in one centralized platform for farmers and agricultural stores.</p></section>
+  <section class="brandpanel"><a class="back" href="#/">← Back to home</a><span class="logotile">${LOGO()}</span><div class="eyebrow">AgriGrow Solutions</div><h1>Supply Chain Management System</h1><p>Inventory monitoring, procurement, order tracking and delivery in one centralized platform for farmers and agricultural stores.</p></section>
   <section class="formpanel"><form class="loginbox" data-form="login" novalidate>
-    <span class="logo-mark">${icon("leaf")}</span><h2>Sign in</h2><p class="sub">Enter your credentials to continue.</p>
+    ${LOGO("form")}<h2>Sign in</h2><p class="sub">Enter your credentials to continue.</p>
     ${fld("Email", "email", "", "email", 'placeholder="Enter your email" autocomplete="username" required')}
     ${fld("Password", "password", "", "password", 'placeholder="Enter your password" autocomplete="current-password" required')}
     <p class="error" data-error></p>
@@ -360,16 +361,17 @@ function barChart(points, opts = {}) {
   points.forEach((p, i) => {
     const cx = padL + slot * i + slot / 2;
     const hA = hOf(p.a), xA = two ? cx - bw - 2 : cx - bw / 2;
-    bars += `<rect x="${xA}" y="${H - padB - hA}" width="${bw}" height="${Math.max(hA, 1)}" rx="3" fill="#2e7d32"><title>${esc(p.sub || p.label)}: ${esc(fmtV(p.a))}</title></rect>`;
+    bars += `<rect x="${xA}" y="${H - padB - hA}" width="${bw}" height="${Math.max(hA, 1)}" rx="5" fill="url(#gA)"><title>${esc(p.sub || p.label)}: ${esc(fmtV(p.a))}</title></rect>`;
     if (two) {
       const hB = hOf(p.b);
-      bars += `<rect x="${cx + 2}" y="${H - padB - hB}" width="${bw}" height="${Math.max(hB, 1)}" rx="3" fill="#a5d6a7"><title>${esc(p.label)} procurement: ${esc(fmtV(p.b))}</title></rect>`;
+      bars += `<rect x="${cx + 2}" y="${H - padB - hB}" width="${bw}" height="${Math.max(hB, 1)}" rx="5" fill="url(#gB)"><title>${esc(p.label)} procurement: ${esc(fmtV(p.b))}</title></rect>`;
     }
     if ((p.a || 0) > 0 && points.length <= 8) bars += `<text x="${two ? xA + bw / 2 : cx}" y="${H - padB - hA - 5}" text-anchor="middle" font-size="10" fill="#4b5b4b">${esc(fmtV(p.a))}</text>`;
     bars += `<text x="${cx}" y="${H - 8}" text-anchor="middle" font-size="11" fill="#6b7a6b">${esc(p.label)}</text>`;
   });
   const grid = [0.25, 0.5, 0.75, 1].map((f) => { const y = H - padB - f * (H - padB - padT); return `<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="#eef2ee"/>`; }).join("");
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || "Bar chart")}">${grid}<line x1="0" x2="${W}" y1="${H - padB}" y2="${H - padB}" stroke="#e3e9e3"/>${bars}</svg>`;
+  const defs = `<defs><linearGradient id="gA" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6fa86d"/><stop offset="1" stop-color="#9ec49d"/></linearGradient><linearGradient id="gB" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f2a97f"/><stop offset="1" stop-color="#f9ccb0"/></linearGradient></defs>`;
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || "Bar chart")}">${defs}${grid}<line x1="0" x2="${W}" y1="${H - padB}" y2="${H - padB}" stroke="#e3e9e3"/>${bars}</svg>`;
 }
 
 /* =====================================================================
@@ -791,7 +793,7 @@ ROUTES.reports = async () => {
       stat("Order Fulfilment", orders ? Math.round((completed / orders) * 100) + "%" : "—", `${num(completed)} of ${num(orders)} orders completed`, "truck")
     ) +
     `<div class="grid-wide">` +
-    card("Monthly Sales vs Procurement", `<div class="chart">${barChart(r.monthly.map((m) => ({ label: m.label, a: m.sales, b: m.procurement })), { money: true, height: 300, label: "Monthly sales and procurement" })}</div>`, `<span class="legend"><span><i style="background:#2e7d32"></i>Sales</span><span><i style="background:#a5d6a7"></i>Procurement</span></span>`, "Last 6 months, all categories") +
+    card("Monthly Sales vs Procurement", `<div class="chart">${barChart(r.monthly.map((m) => ({ label: m.label, a: m.sales, b: m.procurement })), { money: true, height: 300, label: "Monthly sales and procurement" })}</div>`, `<span class="legend"><span><i style="background:#6fa86d"></i>Sales</span><span><i style="background:#f2a97f"></i>Procurement</span></span>`, "Last 6 months, all categories") +
     (fc ? card("Seasonal Demand Outlook", `<div class="list outlook">${fc.items.slice(0, 7).map((x) => `<div class="item"><div class="t">${esc(x.name)}</div>${demandBadge(x.demand)}</div>`).join("")}</div>`, link("Forecast", "/forecast", "ghost"), "Based on sales history and planting season")
       : card("Sales by category", r.by_category.length ? `<div class="list">${r.by_category.map((c) => `<div class="item"><div><div class="t">${esc(c.category)}</div><small>${num(c.units)} units</small></div><strong>${peso(c.sales)}</strong></div>`).join("")}</div>` : empty("No sales in this range."))) +
     `</div><div class="grid2">` +
