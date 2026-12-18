@@ -15,3 +15,9 @@
 .procurement-success-mark{display:grid;place-items:center;width:60px;height:60px;border-radius:50%;background:#e2f0e6;color:var(--green);font-weight:800;font-size:30px}
 @media(max-width:850px){.procurement-layout{grid-template-columns:1fr}}
 @media(max-width:460px){.procurement-facts{gap:10px}.procurement-success{padding:20px}.procurement-layout .actions>*{flex:1}}
+
+/* A submitted draft without a confirmed response needs review, not a resubmit. */
+.procurement-warning{border-color:#e4c997;background:#fffaf0}
+.procurement-warning p{line-height:1.55}
+.procurement-warning button{justify-self:start}
+.procurement-warning dd{min-width:0}

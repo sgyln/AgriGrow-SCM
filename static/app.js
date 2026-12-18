@@ -82,7 +82,8 @@ async function screen(ver=renderId){
 }
 
 function poActions(p){
- if(state.procurementPendings?.[p.id])return btn("Recover receipt","receive:"+p.id,"secondary");
+ if(state.procurementApprovals?.[p.id])return '<span class="muted" role="status">Waiting for approval response…</span>';
+ if(state.procurementPendings?.[p.id])return state.procurementPendings[p.id].inFlight?'<span class="muted" role="status">Waiting for receipt response…</span>':btn("Recover receipt","receive:"+p.id,"secondary");
  return (p.status==="Draft"&&manager()?btn("Approve","approve:"+p.id):["Approved","Partial"].includes(p.status)?btn("Receive","receive:"+p.id):"");
 }
 function ordersTable(ords){return table(["Order","Date","Fulfillment","Total","Payment","Status","Action"],ords.map(o=>[orderRef(o.id),date(o.created),e(o.fulfillment),money(o.total),pill(o.payment_status),pill(o.status),btn("View","order:"+o.id,"secondary")]))}
