@@ -33,7 +33,7 @@ function formModal(name,fields,submit,label="Save",successMessage="Saved success
 dialog.addEventListener("cancel",ev=>{if(mb.querySelector('button[type="submit"]:disabled'))ev.preventDefault();});
 function infoModal(name,html){dialog.setAttribute("aria-labelledby","dialog-title");mb.innerHTML=`<h2 id="dialog-title">${e(name)}</h2>${html}<div class="dialogfooter">${btn("Close","modalclose","secondary")}</div>`;dialog.showModal()}
 function login(notice=""){
- app.innerHTML=`<div class="login"><section class="login-art"><div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div><div><h1>Agricultural supply chain management</h1><p>Manage purchases, inventory and farmer orders in one workspace.</p></div></section><main class="loginform" id="loginMain" tabindex="-1"><div class="loginbox"><div><h2>Sign in</h2><p class="muted">Use your AgriGrow account to continue.</p></div>${notice?`<div id="loginNotice" class="banner" role="status">${e(notice)}</div>`:""}${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required maxlength=254 autocomplete=username")}<div class="login-password">${field("Password","password","password","","required maxlength=256 autocomplete=current-password")}<button type="button" class="secondary" data-act="toggle-login-password" aria-label="Toggle password visibility" aria-pressed="false">Show</button></div><div class="login-extras">${btn("Forgot password?","forgot-password","text-button")}</div><div class="error" id="loginerror" role="alert"></div><p id="loginStatus" class="muted login-status" role="status"></p><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}</div></main></div>`;
+ app.innerHTML=authLayout("loginMain","Sign in","Use your AgriGrow account to continue.",`${notice?`<div id="loginNotice" class="banner" role="status">${e(notice)}</div>`:""}${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required maxlength=254 autocomplete=username")}<div class="login-password">${field("Password","password","password","","required maxlength=256 autocomplete=current-password")}<button type="button" class="secondary" data-act="toggle-login-password" aria-label="Toggle password visibility" aria-pressed="false">Show</button></div><div class="login-extras">${btn("Forgot password?","forgot-password","text-button")}</div><div class="error" id="loginerror" role="alert" tabindex="-1"></div><p id="loginStatus" class="muted login-status" role="status"></p><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}`);
  document.querySelector("#loginform").onsubmit=ev=>{ev.preventDefault();if(authFlight)return;const data=Object.fromEntries(new FormData(ev.target));return runSignIn("/auth/sign-in",data);};
  if(notice)document.querySelector("#loginMain")?.focus();
 }
@@ -47,15 +47,31 @@ async function runSignIn(endpoint,data){
  if(authFlight||user)return;
  const flight={};authFlight=flight;
  const error=document.querySelector("#loginerror");if(error)error.textContent="";
+ let failed=false;
  setSignInBusy(true);
  try{
   const r=await api(endpoint,"POST",data);
   if(authFlight!==flight||user)return;
   await establishSession(r,flight);
  }catch(err){
-  if(authFlight===flight&&!user){const target=document.querySelector("#loginerror");if(target)target.textContent=err.message;if(err.status===401){const p=document.querySelector('#loginform input[name="password"]');if(p)p.value="";}}
+  if(authFlight===flight&&!user){
+   const target=document.querySelector("#loginerror");
+   if(target){target.textContent=err.message;failed=true;}
+   // Re-mask a revealed password when the attempt fails. Only rejected
+   // credentials are cleared; a transient failure lets the user retry.
+   const password=document.querySelector('#loginform input[name="password"]');
+   const reveal=document.querySelector('[data-act="toggle-login-password"]');
+   if(password){password.type="password";if(err.status===401)password.value="";}
+   if(reveal){reveal.textContent="Show";reveal.setAttribute("aria-pressed","false");}
+  }
  }finally{
-  if(authFlight===flight){authFlight=null;if(!user)setSignInBusy(false);}
+  if(authFlight===flight){
+   authFlight=null;
+   if(!user){
+    setSignInBusy(false);
+    if(failed)document.querySelector("#loginerror")?.focus();
+   }
+  }
  }
 }
 async function establishSession(r,flight){

@@ -25,3 +25,49 @@ button.text-button{background:none;border:0;color:var(--green);padding:6px 0;tex
 .notice-status{line-height:1.5}
 #loginMain:focus{outline:none}
 @media(max-width:460px){.pagehead>.actions{width:100%}}
+
+/* C01/C02 — shared authentication layout based on the original Figma login
+   frame (10:349). Local assets retain their original file bytes; the logo
+   image is scaled proportionately within the two draft tile sizes. */
+.auth-layout{background:#fff;min-height:100vh;min-height:100dvh;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-areas:"brand form"}
+.auth-layout .login-art{grid-area:brand;display:flex;align-items:center;padding:clamp(32px,5vw,72px);background:#1b5e20;isolation:isolate;min-width:0}
+.auth-layout .login-art:after{display:none}
+.auth-layout .login-photo{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.2;pointer-events:none;z-index:-1}
+.auth-layout .login-art-content{display:grid;gap:20px;max-width:576px;min-width:0}
+.auth-layout .login-brand-logo,.auth-layout .login-form-logo{display:grid;place-items:center;flex-shrink:0;overflow:hidden}
+.auth-layout .login-brand-logo{width:96px;height:96px;border-radius:24px;background:#fff}
+.auth-layout .login-brand-logo img{display:block;width:60.75px;height:auto}
+.auth-layout .login-form-logo{width:56px;height:56px;border-radius:14px;background:#e3f4e4}
+.auth-layout .login-form-logo img{display:block;width:37.125px;height:auto}
+.auth-layout .login-art p{margin:0;line-height:1.45}
+.auth-layout .login-art .login-brand-name{font-weight:650;color:#a5d6a7;font-size:16px}
+.auth-layout .login-art .login-art-title{color:white;font-size:clamp(32px,3.1vw,40px);font-weight:750;line-height:1.2;max-width:576px;letter-spacing:-.02em}
+.auth-layout .login-art .login-art-description{max-width:520px;color:#e0f2e1;font-size:16px}
+.auth-layout .loginform{grid-area:form;padding:clamp(28px,5vw,72px);min-width:0;display:grid;place-items:center}
+.auth-layout .loginbox{width:min(400px,100%);gap:20px;min-width:0}
+.auth-layout .login-heading{display:grid;gap:10px}
+.auth-layout .login-heading h1{color:#1a2b1a;font-size:28px;line-height:1.25;letter-spacing:-.02em}
+.auth-layout .login-heading p{color:#5b6b5b;font-size:14px;line-height:1.5}
+.auth-layout .loginbox input{border-color:#c6d2c6;min-height:46px;font-size:16px}
+.auth-layout .loginbox label{color:#4b5b4b;font-size:14px}
+.auth-layout .loginbox button{min-height:44px}
+.auth-layout .loginbox button[type=submit],.auth-layout .loginbox [data-act=back-sign-in]{background:#2e7d32;color:#fff}
+.auth-layout .loginbox button:focus-visible,.auth-layout .loginbox input:focus-visible{outline:3px solid #245a42;outline-offset:2px}
+.auth-layout #loginerror:focus{outline:2px solid var(--danger);outline-offset:3px;border-radius:3px}
+.auth-layout #loginMain:focus,.auth-layout #recoveryMain:focus{outline:none}
+.auth-layout .demo{background:#f2f7f2;border-color:#d5ded5}
+@media(max-width:850px){
+ .auth-layout{grid-template-columns:minmax(0,1fr);grid-template-areas:"form"}
+ .auth-layout .login-art{display:none}
+ .auth-layout .loginform{align-items:start;padding:clamp(24px,5vw,40px) 20px 28px}
+ .auth-layout .loginbox{gap:16px}
+ .auth-layout .login-heading{gap:6px}
+ .auth-layout .loginbox .fields{gap:12px}
+ .auth-layout .login-form-logo{width:56px;height:56px}
+}
+@media(max-width:390px){
+ .auth-layout .loginform{padding:20px 18px 24px}
+ .auth-layout .loginbox{gap:14px}
+ .auth-layout .loginbox .fields{gap:10px}
+ .auth-layout .login-heading h1{font-size:26px}
+}

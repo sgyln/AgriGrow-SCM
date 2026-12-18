@@ -1,7 +1,13 @@
 "use strict";
 const commonPages=["Notifications","Account"];
+// Original Figma draft assets are served locally; no prototype navigation or
+// remote image dependency is used. The form precedes decorative branding in
+// document order so mobile and keyboard users reach account access first.
+function authLayout(mainId,heading,description,body){
+ return `<div class="login auth-layout"><main class="loginform" id="${e(mainId)}" tabindex="-1" aria-labelledby="authHeading"><div class="loginbox"><div class="login-form-logo"><img src="/static/agrigrow-logo.svg" alt=""></div><div class="login-heading"><h1 id="authHeading">${e(heading)}</h1><p class="muted">${e(description)}</p></div>${body}</div></main><section class="login-art" aria-label="About AgriGrow"><img class="login-photo" src="/static/agrigrow-login.jpg" alt=""><div class="login-art-content"><div class="login-brand-logo"><img src="/static/agrigrow-logo.svg" alt=""></div><p class="login-brand-name">AgriGrow Solutions</p><p class="login-art-title">Supply Chain Management System</p><p class="login-art-description">Inventory monitoring, procurement, order tracking and delivery in one centralized platform for farmers and agricultural stores.</p></div></section></div>`;
+}
 function recoveryScreen(){
- app.innerHTML=`<div class="login"><section class="login-art"><div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div><div><h1>Account recovery</h1><p>Regain access to your agricultural supply chain workspace.</p></div></section><main class="loginform" id="recoveryMain" tabindex="-1"><div class="loginbox"><div><h2>Reset your password</h2><p class="muted">Account recovery</p></div><div class="banner" role="status">Self-service password reset is not connected yet. No recovery email can be sent from this version.</div><p>Contact your authorized store administrator or platform administrator for help with your account. If you know your current password, sign in and change it from Account.</p>${btn("Back to sign in","back-sign-in")}</div></main></div>`;
+ app.innerHTML=authLayout("recoveryMain","Reset your password","Account recovery",`<div class="banner" role="status">Self-service password reset is not connected yet. No recovery email can be sent from this version.</div><p>Contact your authorized store administrator or platform administrator for help with your account. If you know your current password, sign in and change it from Account.</p>${btn("Back to sign in","back-sign-in")}`);
  document.querySelector("#recoveryMain")?.focus();
 }
 function notificationRows(items,mode="all"){
