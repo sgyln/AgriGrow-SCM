@@ -29,3 +29,6 @@
 .mg-positive{color:var(--green)}.mg-negative{color:var(--danger)}
 @media(max-width:1050px){.mg-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:640px){.mg-details,.mg-form-grid{grid-template-columns:1fr}.mg-details{gap:0}.mg-details div{padding:10px 0}.mg-filter.tools .field{flex:1 1 100%}.mg-page .actions{gap:6px}.mg-editor .actions button{flex:1}.mg-page td:last-child{min-width:105px}}
+
+.mg-write-warning{border-color:#e4c997;background:#fffaf0}
+.mg-write-warning p{line-height:1.55}

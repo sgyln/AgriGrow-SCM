@@ -3,7 +3,31 @@
 "use strict";
 const managementPages = new Set(["Inventory","Catalog","Stock alerts","Inventory detail","Listing detail","Listing form","Stock adjustment","Adjustment review","Store settings","Suppliers","Supplier detail","Supplier form","Stores","Store detail","Users","Staff","Account detail","Audit","Audit detail"]);
 const managementState=()=>state.management||(state.management={filters:{},selected:null,origin:"Inventory"});
-const mgAdjustmentPending=id=>managementState().adjustments?.[id];
+const mgAdjustmentPending=id=>user?.role==="manager"?managementState().adjustments?.[id]:null;
+const mgListingPending=()=>user?.role==="manager"?managementState().listingWrite:null;
+const mgWriteDefinitive=err=>Number.isInteger(err.status)&&err.status>=400&&err.status<500&&![408,429].includes(err.status);
+function mgReadCurrent(){
+ const captured=state,actor=user,view=page,version=renderId;
+ return ()=>state===captured&&user===actor&&page===view&&renderId===version;
+}
+function mgAdjustmentAction(x,detail=false){
+ if(!manager())return "";
+ const p=mgAdjustmentPending(x.id);
+ return p?.inFlight?'<span class="muted" role="status">Waiting for adjustment response…</span>':btn(p?"Recover adjustment":detail?"Adjust stock":"Adjust","adjust:"+x.id,p?"secondary":"");
+}
+function mgListingAction(x,detail=false){
+ if(!manager())return "";
+ return mgListingPending()?btn("Review listing changes","nav:Catalog","secondary"):btn(detail?"Edit listing":"Edit","edit:"+x.id);
+}
+function mgListingWarning(rows){
+ const r=mgListingPending();if(!r)return "";
+ const match=rows.find(x=>r.id===null?x.sku===r.sku:x.id===r.id);
+ return `<section class="card fields mg-write-warning"><h2>${r.inFlight?"Listing submission in progress":"Listing change not confirmed"}</h2>
+ <p role="status">${r.inFlight?"Wait for the server response before making another listing change.":"Review the current catalog before another listing change. A matching SKU or values does not prove which request changed it. Do not resubmit automatically."}</p>
+ ${mgDetails([["SKU",e(r.sku)],["Submitted selling price",money(r.payload.price)],["Submitted threshold",fmt(r.payload.threshold)],["Current listing",match?e(match.name)+" · "+money(match.price)+" · "+e(match.active?"Active":"Inactive"):"No matching listing found"]])}
+ <div class="actions">${match?btn("View current listing","mg-listing:"+match.id,"secondary"):""}${r.inFlight?"":btn("I reviewed the catalog","mg-listing-reviewed","secondary")}</div></section>`;
+}
+
 const mgRole=r=>({manager:"Store manager",staff:"Store staff",farmer:"Farmer",admin:"Platform admin"}[r]||r);
 const mgIsStore=()=>["manager","staff"].includes(user?.role);
 const mgStatus=x=>!x.active?"Inactive":x.available===0?"Out of stock":x.available<=x.threshold?"Low stock":"In stock";
@@ -26,15 +50,15 @@ function mgStockFilter(rows,f,alerts=false){
  return rows.filter(x=>(!alerts||x.active&&x.available<=x.threshold)&&mgFind(x,f.q,["name","sku","unit","category"])&&(!f.category||x.category===f.category)&&(!f.status||mgStatus(x)===f.status)&&(!f.unit||x.unit===f.unit)).sort((a,b)=>f.sort==="price-up"?a.price-b.price:f.sort==="price-down"?b.price-a.price:f.sort==="available"?a.available-b.available:String(a.name).localeCompare(String(b.name)));
 }
 function mgStockTable(rows,catalog=false){
- return table(["Product","Category",...(catalog?["Selling price"]:[]),"Unit","On hand","Reserved","Available","Threshold","Status","Action"],rows.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">${e(x.sku)}</div>`,e(x.category),...(catalog?[money(x.price)]:[]),e(x.unit),fmt(x.on_hand),fmt(x.reserved),fmt(x.available),fmt(x.threshold),pill(mgStatus(x)),`<div class="actions">${btn("Details",(catalog?"mg-listing:":"mg-stock:")+x.id,"secondary","Details for "+x.name)}${manager()?btn(catalog?"Edit":mgAdjustmentPending(x.id)?"Recover adjustment":"Adjust",(catalog?"edit:":"adjust:")+x.id):""}</div>`]));
+ return table(["Product","Category",...(catalog?["Selling price"]:[]),"Unit","On hand","Reserved","Available","Threshold","Status","Action"],rows.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">${e(x.sku)}</div>`,e(x.category),...(catalog?[money(x.price)]:[]),e(x.unit),fmt(x.on_hand),fmt(x.reserved),fmt(x.available),fmt(x.threshold),pill(mgStatus(x)),`<div class="actions">${btn("Details",(catalog?"mg-listing:":"mg-stock:")+x.id,"secondary","Details for "+x.name)}${catalog?mgListingAction(x):mgAdjustmentAction(x)}</div>`]));
 }
 async function mgInventory(){
- const rows=await api("/inventory");state.inventory=rows;
+ const current=mgReadCurrent(),rows=await api("/inventory");if(!current())return null;state.inventory=rows;
  const catalog=page==="Catalog",alerts=page==="Stock alerts",kind=catalog?"catalog":alerts?"alerts":"inventory",f=mgFilter(kind),visible=mgStockFilter(rows,f,alerts);
  const active=rows.filter(x=>x.active),zero=active.filter(x=>x.available===0),low=active.filter(x=>x.available>0&&x.available<=x.threshold);
  const heading=catalog?"Product catalog":alerts?"Stock alerts":"Inventory";
  const description=catalog?"Manage your store’s catalog, selling prices and listing status.":alerts?"Review active listings at or below their low-stock threshold.":"Track stock by SKU, base unit and availability.";
- return title(heading,description,catalog?btn("Add listing","newlisting"):alerts?mgBack("Inventory","Inventory"):btn("Stock alerts","mg-back:Stock alerts","secondary"))+
+ return title(heading,description,catalog?(mgListingPending()?"":btn("Add listing","newlisting")):alerts?mgBack("Inventory","Inventory"):btn("Stock alerts","mg-back:Stock alerts","secondary"))+(catalog?mgListingWarning(rows):"")+
  `<div class="mg-stats">${mgStat("Active listings",fmt(active.length))}${mgStat("Low stock",fmt(low.length),"Above zero, at or below threshold")}${mgStat("Out of stock",fmt(zero.length),"Zero available units")}${mgStat("Inactive listings",fmt(rows.length-active.length))}</div>
  <section class="card mg-page">${mgFilterBox(kind,mgSearch("Search product or SKU","q",f.q)+select("Category","category",mgOptions(rows,x=>x.category,"All categories"),f.category)+select("Unit / pack","unit",mgOptions(rows,x=>x.unit,"All units"),f.unit)+select("Status","status",alerts?[["","All alerts"],"Low stock","Out of stock"]:[["","All statuses"],"In stock","Low stock","Out of stock","Inactive"],f.status)+select("Sort by","sort",[["","Product name"],["available","Available: lowest first"],...(catalog?[["price-up","Price: low to high"],["price-down","Price: high to low"]]:[])],f.sort))}
  ${mgTableBox(kind,mgStockTable(visible,catalog),visible.length)}</section>`+
@@ -43,24 +67,25 @@ async function mgInventory(){
 const mgMovementRows=(list,f)=>list.filter(x=>(!f.kind||x.kind===f.kind)&&mgFind(x,f.q,["source","actor","reason","kind"])&&(!f.start||mgDay(x.created)>=f.start)&&(!f.end||mgDay(x.created)<=f.end));
 const mgMovementTable=list=>table(["Timestamp","Movement","Quantity change","Source","Actor","Reason"],list.map(x=>[e(mgTime(x.created)),e(x.kind),`<strong class="${x.delta>=0?"mg-positive":"mg-negative"}">${x.delta>0?"+":""}${fmt(x.delta)}</strong>`,e(x.source),e(x.actor),e(x.reason||"—")]));
 async function mgStockDetail(catalog=false){
- const m=managementState(),rows=await api("/inventory");state.inventory=rows;const x=mgId(rows,m.selected);
+ const current=mgReadCurrent(),m=managementState(),selected=m.selected,rows=await api("/inventory");if(!current())return null;state.inventory=rows;const x=mgId(rows,selected);
  if(!x)throw Error("This listing is not available in your store.");
- const actions=`<div class="actions">${manager()?btn(catalog?"Edit listing":mgAdjustmentPending(x.id)?"Recover adjustment":"Adjust stock",(catalog?"edit:":"adjust:")+x.id):""}${btn(catalog?"View inventory":"View listing",(catalog?"mg-stock:":"mg-listing:")+x.id,"secondary")}</div>`;
+ const actions=`<div class="actions">${catalog?mgListingAction(x,true):mgAdjustmentAction(x,true)}${btn(catalog?"View inventory":"View listing",(catalog?"mg-stock:":"mg-listing:")+x.id,"secondary")}</div>`;
  let movements=[],ledger="";
  if(!catalog){
-  movements=await api("/inventory/"+x.id+"/movements");m.movements=movements;const f=mgFilter("movements"),visible=mgMovementRows(movements,f);
+  movements=await api("/inventory/"+x.id+"/movements");if(!current())return null;m.movements=movements;const f=mgFilter("movements"),visible=mgMovementRows(movements,f);
   ledger=`<section class="card mg-page"><div class="sectionhead"><h2>Stock movement ledger</h2><span class="pill">Read-only</span></div>${mgFilterBox("movements",mgSearch("Search source or reason","q",f.q)+select("Movement type","kind",mgOptions(movements,r=>r.kind,"All movements"),f.kind)+field("From","start","date",f.start)+field("Through","end","date",f.end))}${mgTableBox("movements",mgMovementTable(visible),visible.length)}</section>`;
  }
  return mgBack(catalog?"Catalog":m.origin==="Stock alerts"?"Stock alerts":"Inventory",catalog?"Catalog":m.origin==="Stock alerts"?"Stock alerts":"Inventory")+
- title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+
+ title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+(catalog?mgListingWarning(rows):mgAdjustmentPending(x.id)?'<div class="banner" role="status">'+(mgAdjustmentPending(x.id).inFlight?"An adjustment is in progress. Wait for the server response.":"An earlier adjustment has no confirmed response. Review the stock ledger and retry the original request.")+'</div>':"")+
  `<section class="card mg-page"><div class="sectionhead"><h2>Listing information</h2>${pill(mgStatus(x))}</div>${mgDetails([["SKU",e(x.sku)],["Category",e(x.category)],["Unit / pack",e(x.unit)],["Selling price",money(x.price)],["Listing status",e(x.active?"Active":"Inactive")],["Low-stock threshold",fmt(x.threshold)]])}</section>
  <div class="mg-stats">${mgStat("On hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}${mgStat("Low-stock threshold",fmt(x.threshold),x.unit)}</div>${ledger}`+
  (!catalog?mgPending("Batch and lot inventory","The current API reports listing-level balances and movements only. Lot-specific stock, expiry and allocation details will appear here when supported."):mgNotice("Stock is maintained through receiving, fulfillment and authorized stock adjustments. The current listing model uses one base unit."));
 }
 async function mgListingForm(){
  if(!manager())throw Error("Only a store manager can maintain listings.");
- const m=managementState(),rows=await api("/inventory");state.inventory=rows;
- const edit=m.selected!==null,x=edit?mgId(rows,m.selected):null;if(edit&&!x)throw Error("Listing not found.");
+ if(mgListingPending())return title("Review listing changes","Review the catalog before another listing submission.",btn("View catalog","nav:Catalog","secondary"))+'<section class="card"><p>The previous listing change is pending review.</p></section>';
+ const current=mgReadCurrent(),m=managementState(),selected=m.selected,rows=await api("/inventory");if(!current())return null;state.inventory=rows;
+ const edit=selected!==null,x=edit?mgId(rows,selected):null;if(edit&&!x)throw Error("Listing not found.");
  const attr="required maxlength=500",number="required min=0 max=2147483647 step=1",locked="readonly";
  const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...rows.map(x=>x.category)])];
  return mgBack("Catalog","Catalog")+title(edit?"Edit listing":"New product listing",edit?"Update the selling price, low-stock threshold and status.":"Create an active listing for your store.")+
@@ -70,16 +95,16 @@ async function mgListingForm(){
 }
 async function mgAdjustment(){
  if(!manager())throw Error("Only a store manager can post stock adjustments.");
- const m=managementState(),rows=await api("/inventory");state.inventory=rows;const x=mgId(rows,m.selected);
+ const current=mgReadCurrent(),m=managementState(),selected=m.selected,rows=await api("/inventory");if(!current())return null;state.inventory=rows;const x=mgId(rows,selected);
  if(!x)throw Error("Listing not found.");
  const pending=mgAdjustmentPending(x.id),draft=pending?.payload;
  return mgBack("Inventory detail","Inventory detail")+title("Adjust stock",x.name+" · "+x.sku)+
  `<div class="mg-stats">${mgStat("Current on hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}</div>
  <form class="card mg-page mg-editor" id="mg-adjust-form">
- <h2>Adjustment details</h2>${pending?'<div class="banner" role="status">The previous adjustment has no confirmed response. Retry the identical request.</div>':""}<fieldset ${pending?"disabled":""} class="procurement-fieldset"><div class="mg-form-grid">${select("Adjustment type","direction",[["1","Increase stock"],["-1","Decrease stock"]],draft?.delta<0?"-1":"1")}${field("Quantity","qty","number",draft?Math.abs(draft.delta):1,"required min=1 max=2147483647 step=1")}</div>
+ <h2>Adjustment details</h2>${pending?'<div class="banner" role="status">The original adjustment is saved in this tab. Review its values and retry the identical request.</div>':""}<fieldset ${pending?"disabled":""} class="procurement-fieldset"><div class="mg-form-grid">${select("Adjustment type","direction",[["1","Increase stock"],["-1","Decrease stock"]],draft?.delta<0?"-1":"1")}${field("Quantity","qty","number",draft?Math.abs(draft.delta):1,"required min=1 max=2147483647 step=1")}</div>
  ${field("Adjustment reason","reason","text",draft?.reason||"","required maxlength=500")}</fieldset>
  <div class="banner" id="mg-adjust-preview" role="status"></div><p class="muted">This authorized manager adjustment posts immediately to the stock ledger. Reserved units cannot be adjusted away.</p>
- <div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">${pending?"Retry same adjustment":"Post adjustment"}</button>${mgBack("Cancel","Inventory detail")}</div></form>`;
+ <div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit" ${pending?.inFlight?"disabled":""}>${pending?.inFlight?"Waiting for response…":pending?"Retry same adjustment":"Post adjustment"}</button>${mgBack("Cancel","Inventory detail")}</div></form>`;
 }
 async function mgAdjustmentReview(){
  if(!manager())throw Error("Only a store manager can review adjustments.");
@@ -205,6 +230,10 @@ function mgRefresh(kind){
 }
 async function managementAction(op,val,other){
  const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form"};
+ if(op==="mg-listing-reviewed"){
+  if(!manager()||!["Catalog","Listing detail"].includes(page)||!mgListingPending()||mgListingPending().inFlight)throw Error("Review the catalog first.");
+  delete managementState().listingWrite;await render(true);return true;
+ }
  if(op==="mg-clear"){
   if(!managementPages.has(page))return false;
   managementState().filters[val]={};const group=document.querySelector('[data-mg-filter="'+val+'"]');
@@ -245,15 +274,28 @@ function managementBind(){
   el.addEventListener("input",update);
  });
  const listingForm=main.querySelector("#mg-listing-form");
- mgForm(listingForm,async(v,current)=>{
-  if(!manager())throw Error("Manager access is required.");
-  const m=managementState(),edit=m.selected!==null;
+ if(listingForm)listingForm.addEventListener("submit",async ev=>{
+  ev.preventDefault();const b=listingForm.querySelector('button[type="submit"]'),err=listingForm.querySelector("[data-mg-error]");
+  if(!manager()||b.disabled||mgListingPending()||!listingForm.reportValidity())return;
+  const m=managementState(),id=m.selected,edit=id!==null,v=Object.fromEntries(new FormData(listingForm));
   const price=Math.round(Number(v.price)*100),threshold=Number(v.threshold);
-  if(!Number.isSafeInteger(price)||price<0||price>2147483647||!Number.isSafeInteger(threshold)||threshold<0||threshold>2147483647)throw Error("Enter valid price and threshold values.");
-  let result;
-  if(edit)result=await api("/listings/"+m.selected,"PATCH",{price,threshold,active:Number(v.active)});
-  else result=await api("/listings","POST",{name:v.name,sku:v.sku,category:v.category,unit:v.unit,price,threshold});
-  if(current()){m.selected=result.id;page="Listing detail";toast(edit?"Listing updated":"Listing created");await render(true);}
+  if(!Number.isSafeInteger(price)||price<0||price>2147483647||!Number.isSafeInteger(threshold)||threshold<0||threshold>2147483647){err.textContent="Enter valid price and threshold values.";return;}
+  const payload=edit?{price,threshold,active:Number(v.active)}:{name:v.name,sku:v.sku,category:v.category,unit:v.unit,price,threshold};
+  const captured=state,actor=user,same=()=>state===captured&&user===actor&&manager();
+  const r={id,sku:v.sku.trim(),payload,inFlight:true};m.listingWrite=r;
+  const controls=[...listingForm.elements];controls.forEach(c=>c.disabled=true);err.textContent="";
+  try{
+   const result=await api(edit?"/listings/"+id:"/listings",edit?"PATCH":"POST",payload);if(!same())return;
+   delete m.listingWrite;toast(edit?"Listing updated":"Listing created");
+   if(listingForm.isConnected||page==="Listing form"){m.selected=result.id;page="Listing detail";await render(true);}
+   else if(["Catalog","Listing detail"].includes(page))await render(true);
+  }catch(ex){
+   if(!same())return;r.inFlight=false;
+   if(mgWriteDefinitive(ex)){delete m.listingWrite;if(listingForm.isConnected){err.textContent=ex.message;controls.forEach(c=>c.disabled=false);}else if(["Catalog","Listing form","Listing detail"].includes(page))await render(true);return;}
+   toast("Listing change not confirmed. Review the current catalog.");
+   if(listingForm.isConnected||page==="Listing form"){page="Catalog";await render(true);}
+   else if(["Catalog","Listing detail"].includes(page))await render(true);
+  }
  });
  const supplierForm=main.querySelector("#mg-supplier-form");
  mgForm(supplierForm,async(v,current)=>{
@@ -263,22 +305,31 @@ function managementBind(){
  const f=main.querySelector("#mg-adjust-form");if(!f)return;
  const m=managementState(),x=mgId(state.inventory,m.selected);
  const preview=f.querySelector("#mg-adjust-preview");
- const update=()=>{const q=f.elements.qty.valueAsNumber,d=Number(f.elements.direction.value)*q,valid=Number.isInteger(q)&&q>0&&q<=2147483647&&x.available+d>=0;
-  f.elements.qty.setCustomValidity(valid||!f.elements.qty.value?"":"Quantity cannot consume reserved stock.");
+ const update=()=>{const q=f.elements.qty.valueAsNumber,d=Number(f.elements.direction.value)*q,valid=Number.isInteger(q)&&q>0&&q<=2147483647&&x.available+d>=0&&x.on_hand+d<=2147483647;
+  f.elements.qty.setCustomValidity(valid||!f.elements.qty.value?"":"Quantity cannot consume reserved stock or exceed supported stock limits.");
   preview.textContent=mgAdjustmentPending(x.id)?"The original adjustment may already be recorded; retrying does not create a new request.":valid?"On hand: "+fmt(x.on_hand)+" → "+fmt(x.on_hand+d)+" · Reserved: "+fmt(x.reserved)+" · Available: "+fmt(x.available)+" → "+fmt(x.available+d):"Enter a valid whole quantity within the available balance.";
  };
  f.addEventListener("input",update);update();
- mgForm(f,async(v,current)=>{
-  const pending=mgAdjustmentPending(x.id),delta=Number(v.direction)*Number(v.qty),p={delta,reason:v.reason};
-  if(!manager()||(!pending&&(!Number.isSafeInteger(delta)||!delta||x.available+delta<0)))throw Error("Adjustment cannot consume reserved stock.");
-  const request=pending||{payload:p,idem:key()};
-  (m.adjustments||={})[x.id]=request;
-  try{await api("/inventory/"+x.id+"/adjust","POST",request.payload,request.idem);delete m.adjustments[x.id];}
-  catch(err){
-   if(err.status>=400&&err.status<500){delete m.adjustments[x.id];if(current()){f.querySelector("fieldset").disabled=false;f.querySelector('button[type="submit"]').textContent="Post adjustment";update();}throw err;}
-   if(current()){f.querySelector("fieldset").disabled=true;f.querySelector('button[type="submit"]').textContent="Retry same adjustment";update();}
-   throw Error("Adjustment status is uncertain. Retry the same request or review the movement ledger.");
+ f.addEventListener("submit",async ev=>{
+  ev.preventDefault();const b=f.querySelector('button[type="submit"]'),err=f.querySelector("[data-mg-error]"),pending=mgAdjustmentPending(x.id);
+  if(!manager()||b.disabled||pending?.inFlight||!f.reportValidity())return;
+  const v=Object.fromEntries(new FormData(f)),delta=Number(v.direction)*Number(v.qty),p={delta,reason:v.reason};
+  if(!pending&&(!Number.isSafeInteger(delta)||!delta||Math.abs(delta)>2147483647||x.available+delta<0||x.on_hand+delta>2147483647)){err.textContent="Enter a quantity within the available balance and stock limits.";return;}
+  const captured=state,actor=user,same=()=>state===captured&&user===actor&&manager();
+  const request=pending||{payload:p,idem:key()};request.inFlight=true;(m.adjustments||={})[x.id]=request;
+  b.disabled=true;f.querySelector("fieldset").disabled=true;err.textContent="";
+  const refresh=async()=>{if(f.isConnected||["Stock adjustment","Inventory detail"].includes(page)&&m.selected===x.id){page="Inventory detail";await render(true);}else if(["Inventory","Stock alerts"].includes(page))await render(true);};
+  try{
+   await api("/inventory/"+x.id+"/adjust","POST",request.payload,request.idem);if(!same())return;
+   delete m.adjustments[x.id];toast("Adjustment posted to the stock ledger");await refresh();
+  }catch(ex){
+   if(!same())return;request.inFlight=false;
+   if(mgWriteDefinitive(ex)){
+    delete m.adjustments[x.id];
+    if(!pending&&ex.status===422&&f.isConnected){f.querySelector("fieldset").disabled=false;err.textContent=ex.message;b.disabled=false;update();return;}
+    toast("Adjustment rejected: "+ex.message);
+   }else toast("Adjustment request not confirmed. Recover the same adjustment.");
+   await refresh();
   }
-  if(current()){page="Inventory detail";toast("Adjustment posted to the stock ledger");await render(true);}
  });
 }
