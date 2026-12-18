@@ -243,7 +243,7 @@ function farmerBind(){
     const result=farmerFilteredProducts();document.querySelector("#farmerCount").textContent=fmt(result.length)+" products found";
     document.querySelector("#farmerProducts").innerHTML=farmerProductCards(result);
    };
-   filters.addEventListener("input",refresh);filters.addEventListener("change",refresh);
+   filters.addEventListener("input",refresh);
   }
  }
  if(page==="Checkout"){

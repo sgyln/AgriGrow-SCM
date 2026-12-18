@@ -242,7 +242,7 @@ function managementBind(){
  main.querySelectorAll("[data-mg-filter]").forEach(el=>{
   const kind=el.dataset.mgFilter;
   const update=()=>{const f=mgFilter(kind);el.querySelectorAll("input,select").forEach(x=>f[x.name]=x.value);mgRefresh(kind);};
-  el.addEventListener("input",update);el.addEventListener("change",update);
+  el.addEventListener("input",update);
  });
  const listingForm=main.querySelector("#mg-listing-form");
  mgForm(listingForm,async(v,current)=>{

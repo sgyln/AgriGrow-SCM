@@ -78,7 +78,7 @@ async function procurementAction(op,val){
 }
 function procurementBind(){
  const filters=document.querySelector("#procurementFilters");
- if(filters){filters.addEventListener("input",procurementFiltered);filters.addEventListener("change",procurementFiltered);filters.addEventListener("submit",ev=>{ev.preventDefault();procurementFiltered()})}
+ if(filters){filters.addEventListener("input",procurementFiltered);filters.addEventListener("submit",ev=>{ev.preventDefault();procurementFiltered()})}
  const draft=document.querySelector("#procurementDraft");
  if(draft){
   const preview=()=>{const qty=Number(draft.elements.qty.value),cost=amount(draft.elements.cost.value);

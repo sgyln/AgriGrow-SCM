@@ -301,7 +301,6 @@ function orderBind() {
     }
     filterForm.addEventListener("submit", event => {event.preventDefault();applyFilters();});
     filterForm.addEventListener("input",applyFilters);
-    filterForm.addEventListener("change",applyFilters);
     filterForm.addEventListener("reset",() => {
       // Defaults in a re-rendered form reflect prior filters; reset explicitly.
       queueMicrotask(() => {for (const input of filterForm.elements) if (input.name) input.value = "";applyFilters();});

@@ -78,3 +78,9 @@ button:disabled:hover{filter:none}
  .sidebar .nav,.drawer-close{min-height:44px}
  .sidebar{overscroll-behavior:contain}
 }
+
+/* Prevent grid children containing wide tables from defining the page width. */
+.mg-page,.fields,.farmer-checkout-main,.farmer-detail-copy{grid-template-columns:minmax(0,1fr)}
+[data-mg-table],#procurementTable,#biInventoryRows,#biBreakdown{min-width:0;max-width:100%}
+.tablebox{width:100%;min-width:0}
+@media(max-width:850px){.shell{grid-template-columns:minmax(0,1fr)}}
