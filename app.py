@@ -629,28 +629,43 @@ def add_store(p:dict,u=Depends(auth)):
     with authorized_db(u,True) as c:
         id=insert_id(c, "INSERT INTO stores(name,location) VALUES(?,?)",(string(p.get("name"),"Name"),string(p.get("location"),"Location")))
         audit(c,u,id,"Store",id,"Created"); return {"id":id}
-def report(c,u,start,end,category):
+def report_store_filter(c,u,request):
+    # The platform already has aggregate read access; an explicit store only
+    # narrows that scope. Managers cannot override their session's store.
+    require(u,"manager","admin")
+    values=request.query_params.getlist("store_id")
+    if not values: return None
+    require(u,"admin")
+    if len(values)!=1 or not re.fullmatch(r"[1-9][0-9]{0,9}",values[0]):
+        fail(422,"Store filter must be a single positive whole ID")
+    sid=integer(int(values[0]),"Store ID",1)
+    # Retain historical reporting for inactive stores; unknown IDs are errors,
+    # not a misleading empty or aggregate report.
+    one(c,"SELECT id FROM stores WHERE id=?",(sid,))
+    return sid
+
+def report(c,u,start,end,category,store_id=None):
     require(u,"manager","admin")
     try:
         if parse_date(start)>parse_date(end): fail(422,"Invalid report date range")
     except ValueError: fail(422,"Invalid report date")
-    sid=u["store_id"] if u["role"]=="manager" else None
+    sid=u["store_id"] if u["role"]=="manager" else store_id
     w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
     inv=rows(c,f"SELECT l.id,l.name,l.category,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
-    sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
-    os=rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE (CAST(? AS BIGINT) IS NULL OR store_id=?) AND substr(created,1,10)>=? AND substr(created,1,10)<=? AND (?='' OR EXISTS(SELECT 1 FROM order_lines ol JOIN listings l ON l.id=ol.listing_id WHERE ol.order_id=orders.id AND l.category=?)) GROUP BY status",(sid,sid,start,end,category,category))
-    procurement=rows(c,f"SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received FROM pos p JOIN listings l ON l.id=p.listing_id WHERE {w} AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=? GROUP BY p.status",args+(start,end))
+    sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
+    os=rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE (CAST(? AS BIGINT) IS NULL OR store_id=?) AND substr(created,1,10)>=? AND substr(created,1,10)<=? AND (?='' OR EXISTS(SELECT 1 FROM order_lines ol JOIN listings l ON l.id=ol.listing_id WHERE ol.order_id=orders.id AND l.store_id=orders.store_id AND l.category=?)) GROUP BY status",(sid,sid,start,end,category,category))
+    procurement=rows(c,f"SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received FROM pos p JOIN listings l ON l.id=p.listing_id AND l.store_id=p.store_id WHERE {w} AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=? GROUP BY p.status",args+(start,end))
     for record in sales:
         record["sales"]=int(record["sales"]); record["units"]=int(record["units"])
     for record in procurement:
         record["ordered"]=int(record["ordered"]); record["received"]=int(record["received"])
-    return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category}
+    return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category,"store_id":store_id}
 @app.get("/api/v1/reports")
-def reports(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends(auth)):
-    with authorized_db(u) as c: return report(c,u,start,end,category)
+def reports(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
+    with authorized_db(u) as c: return report(c,u,start,end,category,report_store_filter(c,u,request))
 @app.get("/api/v1/reports/export")
-def export(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends(auth)):
-    with authorized_db(u) as c: r=report(c,u,start,end,category)
+def export(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
+    with authorized_db(u) as c: r=report(c,u,start,end,category,report_store_filter(c,u,request))
     stream=io.StringIO(); writer=csv.writer(stream); writer.writerow(["Date","Net sales PHP","Units"])
     for x in r["trend"]:writer.writerow([x["date"],f'{x["sales"]/100:.2f}',x["units"]])
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-sales.csv"})
