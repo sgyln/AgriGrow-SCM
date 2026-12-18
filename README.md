@@ -1,82 +1,86 @@
-# AgriGrow SCM — development increment v0.2.0
+# AgriGrow SCM v0.3.0
 
-A runnable, data-backed first increment for a centralized agricultural supply chain platform. It is **not production-ready or a completed 39-screen MVP**. The source is self-contained except Python dependencies.
+A supply chain management system for farmers and agricultural stores: products, inventory, suppliers, purchase orders, customer orders, delivery, demand forecasting, reports and user management, with a role-based web interface built from the "AgriGrow SCM - UI Design" Figma file.
 
-## Primary database: Supabase PostgreSQL
+- **Backend:** FastAPI (`app.py`), JSON API under `/api/v1`.
+- **Database:** Supabase PostgreSQL (private `agrigrow` schema, `supabase_schema.sql`), or SQLite for local runs.
+- **Frontend:** plain HTML, CSS and JavaScript in `static/` (no build step).
 
-Target project: https://lnpawzekulhktogypemj.supabase.co
+## Run it locally (SQLite, sample data)
 
-The API now defaults to Supabase PostgreSQL and fails closed without a server-side `DATABASE_URL`. Apply `supabase_schema.sql`, provision a restricted database login, configure hosting secrets and bootstrap the first admin using the instructions in [SUPABASE_SETUP.md](SUPABASE_SETUP.md). The initial live private schema migration is verified; the application’s restricted runtime connection is not yet configured. Do not expose live workflows before the production gates.
+Python 3.12 or newer.
 
-## Run the explicit local development demo on Windows (PowerShell)
-
-1. Clone this repository or extract the ZIP, then install Python 3.12 or a compatible newer version.
-2. Execute:
+Windows (PowerShell):
 
 ```powershell
-$env:AGRIGROW_DB_BACKEND = "sqlite"
-$env:AGRIGROW_ENV = "development"
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:AGRIGROW_DB_BACKEND = "sqlite"
 .venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Open **http://127.0.0.1:8000**. Interactive API documentation is at **http://127.0.0.1:8000/docs**. Stop using Ctrl+C.
-
-Linux/macOS:
+Linux / macOS:
 
 ```sh
-export AGRIGROW_DB_BACKEND=sqlite
-export AGRIGROW_ENV=development
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+AGRIGROW_DB_BACKEND=sqlite python -m uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+Open http://127.0.0.1:8000. The first start creates `agrigrow.db` with six months of sample history. Delete `agrigrow.db` to start over. API docs are at http://127.0.0.1:8000/docs.
+
+## Run it on your Supabase database
+
+1. In Supabase, open **Connect** and copy the database connection string (Session pooler or Direct), with your database password.
+2. Start the app with these environment variables:
+
+```sh
+AGRIGROW_DB_BACKEND=supabase
+DATABASE_URL="postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/postgres?sslmode=require"
+AGRIGROW_AUTO_MIGRATE=1   # creates or upgrades the agrigrow schema on start
+AGRIGROW_SEED_DEMO=1      # optional: fills an empty database with the sample data
+AGRIGROW_DEMO=1           # optional: shows the demo sign-in buttons
 python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-In local demo mode only, the first launch initializes `agrigrow.db` with synthetic development records. Set `AGRIGROW_DB` to a different local database path if desired. To reset **development data only**, stop the server and remove the SQLite database; the next launch recreates demo records. Never do this with real operational data.
+`supabase_schema.sql` is safe to run again: it creates the schema on a new project and upgrades a v0.2 schema in place. You can also paste it into the Supabase SQL Editor instead of using `AGRIGROW_AUTO_MIGRATE`. See [SUPABASE_SETUP.md](SUPABASE_SETUP.md).
 
-## Demo access
+## Demo accounts
 
-The local login screen provides role shortcuts. Demo accounts are never seeded in Supabase and the demo login endpoint is disabled there.
+With sample data loaded, the sign-in page has one-click buttons for each role. Password for all: `AgriDemo!2026`.
 
-| Role | Email |
-| --- | --- |
-| Store manager | manager@demo.test |
-| Farmer | farmer@demo.test |
-| Staff | staff@demo.test |
-| Platform admin | admin@demo.test |
-| Second-store manager | manager2@demo.test |
+| Role | Email | Sees |
+| --- | --- | --- |
+| Store manager | manager@demo.test | Everything for AgriGrow Bacolod |
+| Store staff | staff@demo.test | Orders, delivery, receiving, stock, forecast |
+| Farmer | farmer@demo.test | Shop, cart, own orders and tracking |
+| Platform admin | admin@demo.test | All stores, all users, platform reports |
+| Second store manager | manager2@demo.test | Harvest Point only |
 
-All local fixtures are synthetic. Do not expose the local demo service to the public.
+## Modules (Figma screens)
 
-## Walkthrough
+| Screen | Route | What works |
+| --- | --- | --- |
+| Landing page | `#/` | Modules, how it works, benefits, sign in |
+| Login | `#/login` | Email and password, demo role buttons |
+| Dashboard | `#/dashboard` | Stock alerts, pending orders, open POs, 14-day sales chart, top products; separate farmer and admin dashboards |
+| Products | `#/products` | Catalog by category, add and edit products, preferred supplier, CSV export |
+| Inventory | `#/inventory` | Stock levels, low and out-of-stock filters, stock in/out with reason, per-product history, recent movements |
+| Suppliers | `#/suppliers` | Directory, add and edit, supplier page with POs, products, spend and rejections |
+| Purchase orders | `#/purchase-orders` | Multi-line POs, draft, approve, partial or full receiving with rejected units and lot/expiry |
+| Customer orders | `#/orders` | Status tabs, order tracking timeline, confirm, pack, dispatch, deliver or hand over, payment, cancel, return |
+| Delivery | `#/delivery` | For dispatch, out for delivery, delivered and delayed; record courier, vehicle and expected date |
+| Demand forecast | `#/forecast` | Next-month forecast from 30 and 90-day sales, suggested order quantities, seasonal outlook, one-click PO |
+| Reports & analytics | `#/reports` | Sales, procurement, inventory and fulfilment; monthly sales vs procurement chart; filters; CSV export |
+| User management | `#/users` | Add, enable and disable accounts; role permissions |
+| Farmer shop | `#/shop`, `#/cart` | Browse by store and category, product page, cart, checkout for pickup or delivery |
+| Also | | Stores (admin), store settings, notifications, profile, activity log |
 
-1. Sign in as farmer. Browse products, search/filter, add items from one store, change quantity, select pickup/manual delivery and offline payment, and submit. View the submitted order.
-2. Sign out and sign in as a manager or staff. Confirm the order, mark ready, record handover, and record the payment independently. Reservation converts to an issue exactly once at handover. Cancelling before issue releases the reservation. Managers can post eligible accepted returns.
-3. As manager, create a listing or supplier; draft and approve a purchase order; receive goods partially or in full. Only accepted quantities increase stock. Check the movement ledger and audit trail.
-4. Open Reports, select date/category filters, inspect sales/stock/procurement data, and export the sales CSV. Platform admin sees aggregate reporting and can create a store.
-5. Sign in as second-store manager and confirm first-store private inventory and orders are not listed.
-
-## Architecture
-
-- **Frontend:** semantic HTML, responsive CSS and JavaScript; role-based nav, dialog forms, filters, dashboard charts and tables.
-- **Backend:** FastAPI/Pydantic JSON endpoints under `/api/v1`, server-side authentication and authorization, hashed credentials and expiring hashed bearer tokens.
-- **Database:** Supabase PostgreSQL via a private schema and transactional server connection; SQLite only for explicit local tests. Foreign keys, uniqueness, checks and transactional write serialization. Inventory balances and immutable movement history reconcile. Quantities are integer base packs; monetary values are integer PHP centavos.
-- **BI:** synchronous transaction-derived reports, sales grouped by completion date, accepted returns retrospectively reduce original order net sales; current inventory is a snapshot. Date/category filters scope sales, orders, procurement; CSV exports sales only. No forecasts.
-- **Source files:** `app.py`, `static/index.html`, `static/style.css`, `static/app.js`, `tests/test_workflows.py`.
-
-The proposed React/Tailwind and Django/DRF frontend/API have not been ported. The application retains the existing FastAPI and JavaScript implementation while aligning the database target with PostgreSQL through Supabase. Final technical, design, security and UAT approvals remain pending.
-
-UX tokens follow the handoff (green #245A42, white surfaces, #F5F7F5 background, muted text). Figma draft node 38:930 was not inspected or measured, so the UI is an original implementation based on written screen requirements, not verified pixel fidelity. Designer review remains necessary.
-
-## Verify
+## Tests
 
 ```sh
-python -m unittest discover -s tests -v
+AGRIGROW_DB_BACKEND=sqlite python -m unittest discover -s tests
 node --check static/app.js
 ```
 
-The local workflow and QA regression tests validate authentication, tenant scope, role access, reservations, concurrent last-stock orders, idempotency, partial/over-receipt handling, lifecycle/payment/return, price snapshots, ledger balance, and basic report/export scope. Local tests use an isolated temporary database. GitHub CI additionally defines a disposable PostgreSQL transaction test; no live Supabase test is claimed.
-
-See `IMPLEMENTATION_STATUS.md` and `DELIVERY_PLAN.md` for traceability and release blockers. Browser visual QA, real-device testing, performance/security tests, backup/restore and UAT remain pending.
+`tests/test_postgres.py` runs against a disposable local PostgreSQL database when `AGRIGROW_TEST_POSTGRES_URL` points at a loopback database named `agrigrow_ci`.

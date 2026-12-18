@@ -1,202 +1,1160 @@
 "use strict";
-const app=document.querySelector("#app"), dialog=document.querySelector("#modal"), mb=document.querySelector("#modalbody");
-let token=sessionStorage.getItem("agri_token"), user=null, page="", cart=[], state={}, renderId=0;
-let config={demo:false,database:"Database"}, configUnavailable=false;
-const escapeHtml=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const e=escapeHtml, money=x=>new Intl.NumberFormat("en-PH",{style:"currency",currency:"PHP",maximumFractionDigits:2}).format(Number(x||0)/100), date=x=>x?new Date(x).toLocaleDateString("en-PH",{month:"short",day:"numeric",year:"numeric",timeZone:"Asia/Manila"}):"—";
-const fmt=x=>new Intl.NumberFormat("en-PH").format(x??0);
-const key=()=>globalThis.crypto?.randomUUID?.()||Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
-function clearSession(){token=null;sessionStorage.removeItem("agri_token");user=null;cart=[];state={};++renderId;}
-async function api(path,method="GET",body,idem){
- const requestToken=token;const res=await fetch("/api/v1"+path,{method,headers:{"Content-Type":"application/json",...(requestToken?{Authorization:"Bearer "+requestToken}:{}),...(idem?{"Idempotency-Key":idem}:{})},body:body===undefined?undefined:JSON.stringify(body)});
- if(!res.ok){const j=await res.json().catch(()=>({}));if(res.status===401&&user&&token===requestToken){clearSession();if(dialog.open)dialog.close();login();}throw new Error(typeof j.detail==="string"?j.detail:"Please check the request and try again.");}
- return res.json();
-}
-function toast(msg){const t=document.querySelector("#toast");t.className="toast";t.textContent=msg;clearTimeout(toast.timer);toast.timer=setTimeout(()=>{t.className="";t.textContent=""},4000);}
-const roleName=()=>({manager:"Store manager",staff:"Store staff",farmer:"Farmer",admin:"Platform admin"}[user.role]);
-const manager=()=>user.role==="manager";
-const title=(name,sub,action="")=>`<div class="pagehead"><div><h1>${e(name)}</h1><p>${e(sub)}</p></div>${action}</div>`;
-const btn=(label,act,cls="",aria="")=>`<button type="button" class="${cls}" data-act="${e(act)}"${aria?' aria-label="'+e(aria)+'"':""}>${e(label)}</button>`;
-const pill=s=>`<span class="pill ${["Low stock","Partial","Unpaid","Draft","Submitted"].includes(s)?"warn":["Out of stock","Cancelled"].includes(s)?"bad":["Confirmed","Approved","Ready"].includes(s)?"info":""}">${e(s)}</span>`;
-const table=(heads,items)=>items.length?`<div class="tablebox" tabindex="0" role="region" aria-label="Scrollable data table"><table><thead><tr>${heads.map(h=>`<th scope="col">${e(h)}</th>`).join("")}</tr></thead><tbody>${items.map(x=>`<tr>${x.map((v,i)=>`<td${i===x.length-1?' class="last"':''}>${v}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`:'<div class="empty">No records yet.</div>';
-const field=(label,name,type="text",value="",extra="")=>`<label class="field">${e(label)}<input name="${e(name)}" type="${type}" value="${e(value)}" ${extra}></label>`;
-const select=(label,name,options,value="")=>`<label class="field">${e(label)}<select name="${e(name)}">${options.map(x=>{const [v,l]=Array.isArray(x)?x:[x,x];return `<option value="${e(v)}" ${String(v)===String(value)?"selected":""}>${e(l)}</option>`}).join("")}</select></label>`;
-const amount=v=>Math.round(Number(v)*100);
-function formModal(name,fields,submit,label="Save",successMessage="Saved successfully"){
- dialog.setAttribute("aria-labelledby","dialog-title");
- mb.innerHTML=`<form id="dialogform"><h2 id="dialog-title">${e(name)}</h2><div class="fields">${fields}</div><div class="error" id="ferror" role="alert"></div><div class="dialogfooter">${btn("Cancel","modalclose","secondary")}<button type="submit">${e(label)}</button></div></form>`;
- const f=mb.querySelector("form"), cancel=f.querySelector('[data-act="modalclose"]');cancel.type="button";const idem=key();f.addEventListener("submit",async ev=>{ev.preventDefault();const b=f.querySelector('[type="submit"]');b.disabled=true;cancel.disabled=true;try{const result=await submit(Object.fromEntries(new FormData(f)),idem);f.reset();dialog.close();toast(typeof successMessage==="function"?successMessage(result):successMessage);await render();}catch(err){if(f.isConnected){f.querySelector("#ferror").textContent=err.message;b.disabled=false;cancel.disabled=false;}}});
- if(f.querySelector('input[type="password"]'))dialog.addEventListener("close",()=>{f.querySelectorAll('input[type="password"]').forEach(input=>input.value="");},{once:true});
- dialog.showModal();
-}
-dialog.addEventListener("cancel",ev=>{if(mb.querySelector('button[type="submit"]:disabled'))ev.preventDefault();});
-function infoModal(name,html){dialog.setAttribute("aria-labelledby","dialog-title");mb.innerHTML=`<h2 id="dialog-title">${e(name)}</h2>${html}<div class="dialogfooter">${btn("Close","modalclose","secondary")}</div>`;dialog.showModal()}
-function login(){
- app.innerHTML=`<div class="login"><section class="login-art"><div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div><div><h1>Agricultural supply chain management</h1><p>Manage purchases, inventory and farmer orders in one workspace.</p></div></section><main class="loginform"><div class="loginbox"><div><h2>Sign in</h2><p class="muted">Use your AgriGrow account to continue.</p></div>${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required autocomplete=username")}${field("Password","password","password","","required autocomplete=current-password")}<div class="error" id="loginerror" role="alert"></div><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}</div></main></div>`;
- document.querySelector("#loginform").onsubmit=async ev=>{ev.preventDefault();const f=ev.target, b=f.querySelector('[type="submit"]');b.disabled=true;f.querySelector("#loginerror").textContent="";const data=Object.fromEntries(new FormData(f));try{await signIn(data)}catch(err){if(f.isConnected){f.querySelector("#loginerror").textContent=err.message;b.disabled=false;}}};
-}
-async function establishSession(r){
- if(typeof r?.token!=="string"||!r.token)throw Error("No sign-in session was returned.");
- token=r.token;sessionStorage.setItem("agri_token",token);
- try{user=await api("/me");page=user.role==="farmer"?"Browse":"Overview";cart=[];state={};await render(true);}
- catch(err){token=null;sessionStorage.removeItem("agri_token");user=null;throw err;}
-}
-async function signIn(data){await establishSession(await api("/auth/sign-in","POST",data));}
-const icons={"Overview":"⌂","Inventory":"▤","Catalog":"▦","Suppliers":"♧","Purchase orders":"▧","Orders":"▣","Reports":"▥","Audit":"◷","Staff":"♙","Stores":"⌂","Users":"♙","Browse":"▦","Cart":"🛒","Notifications":"◉","Account":"○"};
-function navs(){switch(user.role){case "farmer":return [["Shop",["Browse","Cart","Orders"]],["Account",["Notifications","Account"]]];case "manager":return [["Workspace",["Overview","Inventory","Catalog","Orders"]],["Procurement",["Suppliers","Purchase orders"]],["Business intelligence",["Reports","Audit"]],["Administration",["Staff","Notifications","Account"]]];case "staff":return [["Workspace",["Overview","Inventory","Orders","Purchase orders"]],["Account",["Notifications","Account"]]];default:return [["Platform",["Overview","Stores","Users","Reports","Audit"]],["Account",["Notifications","Account"]]]}}
-function shell(){return `<div class="shell"><a class="skip-link" href="#main">Skip to content</a><button type="button" class="nav-scrim" data-act="menuclose" aria-label="Close navigation" tabindex="-1" hidden></button><aside class="sidebar" id="sidebar"><button type="button" class="drawer-close mobile" data-act="menuclose">Close navigation <span aria-hidden="true">×</span></button><div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div><div class="workspace"><small>Workspace</small><strong>${e(roleName())}${user.store_id?' · '+e(user.store_name||user.store_id):""}</strong></div><nav class="navgroup" aria-label="Workspace navigation">${navs().map(([n,items])=>`<div class="nav-label">${n}</div>${items.map(x=>`<button class="nav ${page===x?'active':''}" data-act="nav:${x}" ${page===x?'aria-current="page"':''}><i aria-hidden="true">${icons[x]||"•"}</i>${x}${x==="Cart"&&cart.length?" ("+cart.length+")":""}</button>`).join("")}`).join("")}</nav><div class="bottom">${config.demo===true?'<small>Local demo environment</small>':""}${btn("Sign out","logout","secondary")}</div></aside><div class="content"><header class="topbar"><button type="button" class="mobile secondary" data-act="menu" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">☰</button><strong>${e(page)}</strong><div class="right"><button class="secondary" data-act="nav:Notifications" aria-label="Notifications">◉ Alerts</button><div class="avatar">${e(user.name.split(" ").map(x=>x[0]).slice(0,2).join(""))}</div><div class="usertext"><strong>${e(user.name)}</strong><div class="muted">${e(roleName())}</div></div></div></header><main class="main" id="main" tabindex="-1" aria-busy="true"><p class="muted" role="status">Loading…</p></main></div></div>`}
-const card=(heading,value,sub,icon)=>`<div class="card kpi"><div class="labelrow"><span class="label">${heading}</span><span class="icon" aria-hidden="true">${icon}</span></div><div class="value">${value}</div><small>${sub}</small></div>`;
-function chart(r){const max=Math.max(1,...r.trend.map(x=>x.sales));return r.trend.length?`<div class="chart" role="img" aria-label="Net sales by date">${r.trend.map(x=>`<div class="barcell"><strong>${money(x.sales)}</strong><div class="bar" style="height:${Math.max(2,x.sales/max*75)}%"></div><span>${e(x.date.slice(5))}</span></div>`).join("")}</div>`:'<div class="empty">No completed sales for this period.</div>'}
-const orderRef=id=>"ORD-"+String(id).padStart(4,"0"), poRef=id=>"PO-"+String(id).padStart(4,"0");
-function setDrawer(open,restoreFocus=true){
- const sidebar=document.querySelector("#sidebar"), toggle=document.querySelector('[data-act="menu"]'), scrim=document.querySelector(".nav-scrim"), content=document.querySelector(".content");
- if(!sidebar||!toggle||!scrim)return;
- sidebar.classList.toggle("open",open);scrim.hidden=!open;if(content)content.inert=open;toggle.setAttribute("aria-expanded",String(open));toggle.setAttribute("aria-label",open?"Close navigation":"Open navigation");
- if(open){sidebar.querySelector(".drawer-close")?.focus();}
- else if(restoreFocus){toggle.focus();}
-}
-const mobileLayout=matchMedia("(max-width: 850px)");
-mobileLayout.addEventListener("change",()=>setDrawer(false,false));
-async function render(focusPage=false){
- const ver=++renderId;if(!user){login();return}app.innerHTML=shell();const main=document.querySelector("#main");
- try{let html=await screen();if(ver===renderId){main.innerHTML=html;main.removeAttribute("aria-busy");if(focusPage)main.focus({preventScroll:true});}}
- catch(err){if(ver===renderId&&user){main.innerHTML=`<div class="card error" role="alert">${e(err.message)} <p>${btn("Retry","reload","secondary")}</p></div>`;main.removeAttribute("aria-busy");if(focusPage)main.focus({preventScroll:true});}}
-}
-async function screen(){
- if(page==="Overview"){
-  if(user.role==="staff"){const [inv,ords,pos]=await Promise.all([api("/inventory"),api("/orders"),api("/purchase-orders")]);return title("Store overview","Your daily operational tasks")+`<div class="kpis">${card("Active listings",inv.length,"Inventory records","▦")}${card("Orders to prepare",ords.filter(o=>o.status==="Confirmed").length,"Confirmed orders","▣")}${card("Open purchase orders",pos.filter(p=>["Approved","Partial"].includes(p.status)).length,"Awaiting receipt","▧")}${card("Stock alerts",inv.filter(x=>x.available<=x.threshold).length,"At or below threshold","!")}</div><div class="card"><h2>Orders</h2>${ordersTable(ords)}</div>`}
-  const r=await api("/reports");state.report=r;const total=r.orders.reduce((a,x)=>a+x.count,0),complete=r.orders.find(x=>x.status==="Completed")?.count||0;
-  const risk=r.inventory.filter(x=>x.available<=x.threshold);
-  const ords=user.role==="manager"?await api("/orders"):[];
-  return title(user.role==="admin"?"Platform overview":"Store overview",user.role==="admin"?"Aggregate supply chain performance":"Monitor your supply chain and take action.",btn("View reports","nav:Reports","secondary"))+`<div class="banner">${config.demo===true?"Local demo data · ":""}Updated ${e(date(r.refreshed_at))} · PHP</div><div class="kpis">${card("Net sales",money(r.sales),"Completed orders less accepted returns","₱")}${card("Total orders",fmt(total),complete+" completed","▣")}${card("Active listings",fmt(r.inventory.length),"Current catalog","▦")}${card("Low-stock items",fmt(r.low_stock),"Available at or below threshold","!")}</div><div class="split"><section class="card"><div class="sectionhead"><div><h2>Net sales</h2><p>Completed orders, by completion date</p></div><span class="pill">All recorded data</span></div>${chart(r)}${table(["Date","Net sales","Units"],r.trend.map(x=>[e(x.date),money(x.sales),fmt(x.units)]))}</section><section class="card"><div class="sectionhead"><div><h2>Stock risks</h2><p>Priority replenishment review</p></div>${user.role==="manager"?btn("Inventory","nav:Inventory","secondary"):""}</div>${risk.length?risk.map(x=>`<div class="lineitem"><div><strong>${e(x.name)}</strong><p>${x.available} available · threshold ${x.threshold}</p></div>${pill(x.available?"Low stock":"Out of stock")}</div>`).join(""):'<div class="empty">No low-stock alerts.</div>'}</section></div>${manager()?'<section class="card"><div class="sectionhead"><h2>Recent orders</h2>'+btn("All orders","nav:Orders","secondary")+'</div>'+ordersTable(ords.slice(0,5))+'</section>':""}`;
- }
- if(page==="Inventory"||page==="Catalog"){
-  state.inventory=await api("/inventory");const inv=state.inventory;
-  return title(page==="Inventory"?"Inventory":"Product catalog",page==="Inventory"?"Track on-hand, reserved and available stock.":"Maintain store-specific listings and prices.",manager()?btn("Add listing","newlisting"):"")+`<section class="card"><div class="tools">${field("Search listings","search","search","","placeholder='Search product or SKU' id='search'")}</div><div id="filtertable">${inventoryTable(inv)}</div></section>`
- }
- if(page==="Suppliers"){state.suppliers=await api("/suppliers");return title("Suppliers","Manage purchasing partners and lead times.",btn("Add supplier","newsupplier"))+`<div class="card">${table(["Supplier","Contact","Lead time","Status"],state.suppliers.map(x=>[e(x.name),e(x.contact),x.lead_days+" days",pill(x.active?"Active":"Inactive")]))}</div>`}
- if(page==="Purchase orders"){
-  state.pos=await api("/purchase-orders");const suppliers=[...new Map(state.pos.map(x=>[x.supplier_id,x.supplier])).entries()];
-  return title("Purchase orders","Track approved purchasing and partial goods receipts.",manager()?btn("Create purchase order","newpo"):"")+`<section class="card"><div class="tools" id="pofilters">${select("Status","poStatus",[["","All statuses"],"Draft","Approved","Partial","Received"])}${select("Supplier","poSupplier",[["","All suppliers"],...suppliers])}${field("Expected by","poEta","date")}</div><div id="potable">${poTable(state.pos)}</div></section>`
- }
- if(page==="Orders"){state.orders=await api("/orders");return title("Orders",user.role==="farmer"?"Follow the status of your orders.":"Manage order reservations, preparation and handover.")+`<div class="card">${ordersTable(state.orders)}</div>`}
- if(page==="Browse"){state.products=await api("/listings");return title("Browse farm supplies","Find agricultural products available at participating stores.",btn("View cart ("+cart.length+")","nav:Cart"))+`<div class="card tools">${field("Search products","browseSearch","search","","placeholder='Search seeds, fertilizer…' id='browseSearch'")}${select("Category","category",["All",...new Set(state.products.map(x=>x.category))])}</div><div class="catalog" id="products">${products(state.products)}</div>`}
- if(page==="Cart"){return title("Your cart","Submit products from one store per order.",btn("Continue browsing","nav:Browse","secondary"))+(cart.length?`<section class="card"><h2>${e(cart[0].store_name)}</h2>${cart.map(x=>`<div class="lineitem"><div><strong>${e(x.name)}</strong><p>${money(x.price)} / ${e(x.unit)}</p></div><div class="actions">${btn("−","decrement:"+x.id,"secondary","Decrease quantity of "+x.name)}<strong>${x.qty}</strong>${btn("+","increment:"+x.id,"secondary","Increase quantity of "+x.name)}${btn("Remove","remove:"+x.id,"danger","Remove "+x.name+" from cart")}</div></div>`).join("")}<div class="lineitem"><strong>Total</strong><h2>${money(cart.reduce((a,x)=>a+x.price*x.qty,0))}</h2></div>${btn("Proceed to checkout","checkout")}</section>`:'<div class="card empty">Your cart is empty. Browse agricultural supplies to start an order.</div>')}
- if(page==="Reports"){const filters=state.filters||{start:"2000-01-01",end:"2099-12-31",category:""};const qs=new URLSearchParams(filters);const r=await api("/reports?"+qs);state.report=r;return title("Business intelligence","Transaction-derived sales, inventory and purchasing metrics.",btn("Export sales CSV","export","secondary"))+`<form class="card tools" id="reportfilter">${field("Start date","start","date",filters.start,"required")}${field("End date","end","date",filters.end,"required")}${select("Category","category",[["","All categories"],"Seeds","Fertilizers","Tools","Equipment"],filters.category)}<button>Apply filters</button></form><div class="banner">${config.demo===true?"Local demo transactions · ":""}Updated ${e(new Date(r.refreshed_at).toLocaleString("en-PH",{timeZone:"Asia/Manila"}))}. Inventory is current, not historical.</div><div class="kpis">${card("Net sales",money(r.sales),"Completed order lines, less returns","₱")}${card("Orders",r.orders.reduce((a,x)=>a+x.count,0),"Created in selected period","▣")}${card("Low-stock items",r.low_stock,"Current stock at/below threshold","!")}${card("POs",r.procurement.reduce((a,x)=>a+x.count,0),"Created in selected period","▧")}</div><div class="split"><section class="card"><h2>Sales trend</h2>${chart(r)}${table(["Date","Net sales","Units"],r.trend.map(x=>[e(x.date),money(x.sales),fmt(x.units)]))}</section><section class="card"><h2>Order status</h2>${r.orders.map(x=>`<div class="lineitem">${pill(x.status)}<strong>${x.count}</strong></div>`).join("")||'<div class="empty">No data</div>'}</section></div><section class="card"><h2>Procurement</h2>${table(["Status","POs","Ordered units","Accepted units"],r.procurement.map(x=>[pill(x.status),x.count,fmt(x.ordered),fmt(x.received)]))}</section><section class="card"><h2>Inventory position</h2>${table(["Product","On hand","Reserved","Available","Unit"],r.inventory.map(x=>[e(x.name),x.on_hand,x.reserved,x.available,e(x.unit)]))}</section>`}
- if(page==="Audit"){const l=await api("/audit");return title("Audit trail","Read-only activity history for critical operations.")+`<div class="card">${table(["Date","Actor","Record","Action","Reason"],l.map(x=>[date(x.created),e(x.actor),e(x.entity)+" #"+x.ref,e(x.action),e(x.reason||"—")]))}</div>`}
- if(page==="Stores"){state.stores=await api("/admin/stores");return title("Stores","Manage agricultural store workspaces.",btn("Add store","newstore"))+`<div class="card">${table(["ID","Store","Location","Status","Action"],state.stores.map(x=>[fmt(x.id),e(x.name),e(x.location),pill(x.active?"Active":"Inactive"),btn(x.active?"Deactivate":"Activate","storestatus:"+x.id,x.active?"danger":"secondary",(x.active?"Deactivate ":"Activate ")+x.name)]))}</div>`}
- if(page==="Users"||page==="Staff"){
-  const isAdmin=page==="Users";state.accounts=await api(isAdmin?"/admin/users":"/staff");
-  if(isAdmin)state.stores=await api("/admin/stores");
-  const storeLabel=id=>state.stores?.find(s=>String(s.id)===String(id))?.name||(id?"Store "+id:"—");
-  return title(isAdmin?"Users and roles":"Store staff","Manage account membership and access.",btn(isAdmin?"Add user":"Add staff","newuser"))+`<div class="card">${table(["Name","Email","Role",...(isAdmin?["Store"]:[]),"Status","Action"],state.accounts.map(x=>[e(x.name),e(x.email),e(x.role),...(isAdmin?[e(storeLabel(x.store_id))]:[]),pill(x.active?"Active":"Inactive"),String(x.id)===String(user.id)?"Current account":btn(x.active?"Deactivate":"Activate","userstatus:"+x.id,x.active?"danger":"secondary",(x.active?"Deactivate ":"Activate ")+x.name)]))}</div>`
- }
- if(page==="Notifications"){const l=await api("/notifications");return title("Notifications","Order and system updates.",btn("Mark all read","read","secondary"))+`<div class="card">${l.map(x=>`<div class="lineitem"><div><strong>${e(x.message)}</strong><p>${date(x.created)}</p></div>${pill(x.read?"Read":"Unread")}</div>`).join("")||'<div class="empty">No notifications.</div>'}</div>`}
- if(page==="Account")return title("Account","Your current session and role.")+`<section class="card"><div class="lineitem"><strong>Name</strong>${e(user.name)}</div><div class="lineitem"><strong>Email</strong>${e(user.email)}</div><div class="lineitem"><strong>Role</strong>${e(roleName())}</div><div class="lineitem"><strong>Database</strong>${e(config.database)}${config.demo===true?" (local demo)":""}</div><div class="actions">${btn("Change password","change-password")}${btn("Sign out","logout","secondary")}</div></section>`;
-}
-function poActions(p){
- return (p.status==="Draft"&&manager()?btn("Approve","approve:"+p.id):["Approved","Partial"].includes(p.status)?btn("Receive","receive:"+p.id):"");
-}
-function poTable(items){return table(["Reference","Supplier / product","Expected","Ordered","Accepted","Outstanding",...(manager()?["Unit cost"]:[]),"Status","Action"],items.map(p=>[poRef(p.id),`<strong>${e(p.supplier)}</strong><div class="muted">${e(p.product)} · ${e(p.sku)}</div>`,e(p.eta),fmt(p.qty),fmt(p.received),fmt(p.qty-p.received),...(manager()?[money(p.cost)]:[]),pill(p.status),`<div class="actions">${btn("Details","po:"+p.id,"secondary","Details for "+poRef(p.id))}${poActions(p)}</div>`]))}
-function filterPos(){
- const f=document.querySelector("#pofilters"), status=f.querySelector('[name="poStatus"]').value, supplier=f.querySelector('[name="poSupplier"]').value, eta=f.querySelector('[name="poEta"]').value;
- document.querySelector("#potable").innerHTML=poTable(state.pos.filter(p=>(!status||p.status===status)&&(!supplier||String(p.supplier_id)===supplier)&&(!eta||p.eta<=eta)));
-}
-async function showPoDetail(id){
- const p=await api("/purchase-orders/"+id);
- if(dialog.open)dialog.close();
- infoModal(poRef(id),`<div class="actions">${pill(p.status)}<span>Expected ${e(p.eta)}</span></div><div class="lineitem"><strong>Supplier</strong>${e(p.supplier)}</div><div class="lineitem"><strong>Product</strong>${e(p.product)} · ${e(p.sku)}</div><div class="lineitem"><strong>Ordered</strong>${fmt(p.qty)}</div><div class="lineitem"><strong>Accepted</strong>${fmt(p.received)}</div><div class="lineitem"><strong>Rejected (total attempts)</strong>${fmt(p.rejected_total)}</div><div class="lineitem"><strong>Outstanding</strong>${fmt(p.outstanding)}</div>${manager()?'<div class="lineitem"><strong>Unit cost</strong>'+money(p.cost)+'</div>':""}<h3>Receipt history</h3><p class="muted">Only accepted units increase stock. Rejected units remain outstanding.</p>${p.history_reconciled?"":'<div class="banner" role="alert">Receipt history does not reconcile with accepted units. Contact your manager before receiving.</div>'}${table(["Receipt","Date","Accepted","Rejected","Lot","Expiry","Notes"],p.receipt_history.map(r=>["REC-"+r.id,date(r.created),fmt(r.accepted),fmt(r.rejected),e(r.lot||"—"),e(r.expiry||"—"),e(r.reason||"—")]))}<div class="actions">${btn("Stock ledger","ledger:"+p.listing_id,"secondary")}${p.history_reconciled?poActions(p):""}</div>`);
-}
-function inventoryTable(inv){return table(["Product","Category","Price","On hand","Reserved","Available","Status","Action"],inv.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">${e(x.sku)} · ${e(x.unit)}</div>`,e(x.category),money(x.price),fmt(x.on_hand),fmt(x.reserved),fmt(x.available),pill(!x.active?"Inactive":x.available===0?"Out of stock":x.available<=x.threshold?"Low stock":"In stock"),`<div class="actions">${btn("Ledger","ledger:"+x.id,"secondary")}${manager()?btn(page==="Catalog"?"Edit":"Adjust", (page==="Catalog"?"edit:":"adjust:")+x.id):""}</div>`]))}
-function ordersTable(ords){return table(["Order","Date","Fulfillment","Total","Payment","Status","Action"],ords.map(o=>[orderRef(o.id),date(o.created),e(o.fulfillment),money(o.total),pill(o.payment_status),pill(o.status),btn("View","order:"+o.id,"secondary")]))}
-function products(l){return l.length?l.map(x=>`<article class="card product"><div class="product-symbol" aria-hidden="true">${({"Seeds":"🌱","Fertilizers":"🌿","Tools":"🛠️","Equipment":"💧"})[x.category]||"🌾"}</div><div class="product-top"><small>${e(x.category)}</small>${pill(x.available?"In stock":"Out of stock")}</div><h2>${e(x.name)}</h2><small>${e(x.store_name)} · ${e(x.unit)}</small><div class="price">${money(x.price)}</div><small>${x.available} available</small><div class="actions"><button data-act="add:${x.id}" ${x.available?"":"disabled"}>Add to cart</button></div></article>`).join(""):'<div class="card empty">No matching products.</div>'}
-async function action(a){let [op,val,other]=a.split(":"),id=Number(val);
- if(op==="demo"){if(config.demo!==true||!["manager","farmer","staff","admin"].includes(val))throw Error("Local demo access is disabled.");await establishSession(await api("/auth/demo-sign-in","POST",{role:val}));return}
- if(op==="nav"){if(!navs().some(group=>group[1].includes(val)))throw Error("This page is unavailable for your role.");page=val;setDrawer(false,false);await render(true);return}
- if(op==="menu"){setDrawer(!document.querySelector("#sidebar").classList.contains("open"));return}
- if(op==="menuclose"){setDrawer(false);return}
- if(op==="reload"){await render();return}
- if(op==="logout"){await api("/auth/sign-out","POST");clearSession();login();return}
- if(op==="change-password"){
-  formModal("Change password",'<p class="muted">Changing your password signs you out on every device. Choose a unique password with at least 12 characters.</p>'+
-    field("Current password","current_password","password","","required maxlength=256 autocomplete=current-password")+
-    field("New password","new_password","password","","required minlength=12 maxlength=256 autocomplete=new-password")+
-    field("Confirm new password","confirm_password","password","","required minlength=12 maxlength=256 autocomplete=new-password"),
-    async v=>{
-     if(v.new_password!==v.confirm_password)throw Error("New passwords do not match.");
-     const requestToken=token;
-     await api("/auth/change-password","POST",{current_password:v.current_password,new_password:v.new_password});
-     if(token===requestToken)clearSession();
-    },"Change password","Password changed. Sign in with your new password.");return
- }
- if(op==="modalclose"){dialog.close();return}
- if(op==="newlisting"){formModal("Add product listing",field("Product name","name","text","","required")+field("SKU","sku","text","","required")+select("Category","category",["Seeds","Fertilizers","Tools","Equipment"])+field("Selling price (PHP)","price","number","","min=0 step=.01 required")+field("Unit / pack","unit","text","","required")+field("Low-stock threshold","threshold","number","10","min=0 required"),v=>api("/listings","POST",{...v,price:amount(v.price),threshold:Number(v.threshold)}));return}
- if(op==="edit"){let l=state.inventory.find(x=>x.id===id);formModal("Edit "+l.name,field("Selling price (PHP)","price","number",l.price/100,"min=0 step=.01 required")+field("Low stock threshold","threshold","number",l.threshold,"min=0 required")+select("Listing status","active",[[1,"Active"],[0,"Inactive"]],l.active),v=>api("/listings/"+id,"PATCH",{price:amount(v.price),threshold:Number(v.threshold),active:Number(v.active)}));return}
- if(op==="adjust"){let l=state.inventory.find(x=>x.id===id);formModal("Adjust stock · "+l.name,`<div class="banner">On hand ${l.on_hand} · reserved ${l.reserved} · available ${l.available}</div>`+field("Quantity change (+/−)","delta","number","","step=1 required")+field("Adjustment reason","reason","text","","required"),(v,k)=>api("/inventory/"+id+"/adjust","POST",{delta:Number(v.delta),reason:v.reason},k),"Post adjustment");return}
- if(op==="ledger"){const l=await api("/inventory/"+id+"/movements");if(dialog.open)dialog.close();infoModal("Stock movement ledger",table(["Date","Movement","Qty","Source / reason","Actor"],l.map(x=>[date(x.created),e(x.kind),x.delta,e(x.source)+" · "+e(x.reason),e(x.actor)])));return}
- if(op==="newsupplier"){formModal("Add supplier",field("Supplier name","name","text","","required")+field("Contact","contact")+field("Lead time (days)","lead_days","number","5","min=0 required"),v=>api("/suppliers","POST",{...v,lead_days:Number(v.lead_days)}));return}
- if(op==="newpo"){let [s,l]=await Promise.all([api("/suppliers"),api("/inventory")]);if(!s.length||!l.length)throw Error("Add a supplier and listing first.");formModal("Draft purchase order",select("Supplier","supplier_id",s.map(x=>[x.id,x.name]))+select("Product","listing_id",l.map(x=>[x.id,x.name+" · "+x.unit]))+field("Ordered quantity","qty","number","1","min=1 required")+field("Unit cost (PHP)","cost","number","","min=0 step=.01 required")+field("Expected date","eta","date","","required"),v=>api("/purchase-orders","POST",{...v,supplier_id:Number(v.supplier_id),listing_id:Number(v.listing_id),qty:Number(v.qty),cost:amount(v.cost)}),"Create draft");return}
- if(op==="po"){await showPoDetail(id);return}
- if(op==="approve"){
-  const p=await api("/purchase-orders/"+id);if(!manager()||p.status!=="Draft")throw Error("Only drafts can be approved.");
-  if(dialog.open)dialog.close();formModal("Approve "+poRef(id),`<p>Approve ${fmt(p.qty)} units of ${e(p.product)} from ${e(p.supplier)}?</p>`,()=>api("/purchase-orders/"+id+"/approve","POST"),"Approve");return
- }
- if(op==="receive"){
-  const p=await api("/purchase-orders/"+id);if(!["Approved","Partial"].includes(p.status)||!p.history_reconciled)throw Error("This purchase order is not ready for receipt. Refresh or contact your manager.");
-  if(dialog.open)dialog.close();
-  const limit="min=0 step=1 max="+p.outstanding+" required";
-  formModal("Receive "+poRef(id),`<div class="banner">${e(p.product)} · ${fmt(p.outstanding)} outstanding</div><p class="muted">Record accepted stock and any rejected units. Rejected units remain outstanding.</p>`+field("Accepted quantity","accepted","number","0",limit)+field("Rejected quantity","rejected","number","0",limit)+field("Lot reference (optional)","lot","text","","maxlength=500")+field("Expiry date (if applicable)","expiry","date")+field("Rejection reason / receipt notes","reason","text","","maxlength=500")+'<div class="banner" id="receiptPreview" role="status"></div>',(v,k)=>api("/purchase-orders/"+id+"/receipts","POST",{...v,accepted:Number(v.accepted),rejected:Number(v.rejected)},k),"Post receipt",r=>r.receipt_id?"REC-"+r.receipt_id+" posted · "+fmt(r.outstanding)+" outstanding":"Receipt already posted; view Details.");
-  const f=mb.querySelector("form"), accepted=f.elements.accepted,rejected=f.elements.rejected,reason=f.elements.reason,preview=f.querySelector("#receiptPreview");
-  const update=()=>{const a=accepted.valueAsNumber,r=rejected.valueAsNumber;reason.required=r>0;const valid=Number.isInteger(a)&&Number.isInteger(r)&&a>=0&&r>=0&&a+r>0&&a+r<=p.outstanding;accepted.setCustomValidity(valid||!accepted.value||!rejected.value?"":"Enter a nonempty receipt within the outstanding quantity.");preview.textContent=valid?"Stock increase: "+fmt(a)+" · Outstanding after receipt: "+fmt(p.outstanding-a):"Enter accepted and rejected quantities within the outstanding balance.";};
-  f.addEventListener("input",update);update();return
- }
- if(op==="order"){let o=state.orders?.find(x=>x.id===id)|| (await api("/orders")).find(x=>x.id===id);if(!o)throw Error("Order not found");
- let acts=[];if(user.role!=="farmer"){if(o.status==="Submitted")acts.push(btn("Confirm","transition:"+id+":confirm"));if(o.status==="Confirmed")acts.push(btn("Mark ready","transition:"+id+":prepare"));if(o.status==="Ready")acts.push(btn("Complete handover","transition:"+id+":handover"));if(o.payment_status!=="Paid")acts.push(btn("Record payment","transition:"+id+":payment","secondary"));}if(["Submitted","Confirmed","Ready"].includes(o.status))acts.push(btn("Cancel order","transition:"+id+":cancel","danger"));if(o.status==="Completed"&&manager())acts.push(...o.lines.filter(x=>x.qty>x.returned).map(x=>btn("Return "+x.name,"return:"+id+":"+x.id,"secondary")));
- infoModal(orderRef(id),`<div class="actions">${pill(o.status)}${pill(o.payment_status)}<span>${e(o.fulfillment)} · ${e(o.payment_method)}</span></div><div class="orderlines">${o.lines.map(x=>`<div class="lineitem"><div><strong>${e(x.name)}</strong><p>${x.qty} × ${money(x.price)} · ${e(x.unit)}${x.returned?" · "+x.returned+" returned":""}</p></div><strong>${money(x.qty*x.price)}</strong></div>`).join("")}</div><div class="lineitem"><strong>Order total</strong><h2>${money(o.total)}</h2></div><p class="muted">${e(o.contact||"")}${o.address?" · "+e(o.address):""}</p><div class="actions" style="margin-top:16px">${acts.join("")}</div>`);return}
- if(op==="transition"){dialog.close();const step=other;let fields=step==="cancel"?field("Cancellation reason","reason","text","","required"):step==="handover"?field("Handover notes","notes"):step==="payment"?'<p>Record an offline payment as received. No card data is stored.</p>':'<p>Confirm this order status change.</p>';formModal(step==="handover"?"Complete handover":step==="payment"?"Record payment":step==="cancel"?"Cancel order":"Update order",fields,(v,k)=>api("/orders/"+id+"/"+step,"POST",step==="payment"?{payment_status:"Paid"}:v,k),"Confirm");return}
- if(op==="return"){dialog.close();formModal("Record accepted return",field("Accepted quantity","qty","number","1","min=1 required")+field("Inspection / reason","reason","text","","required"),(v,k)=>api("/orders/"+id+"/return","POST",{line_id:Number(other),qty:Number(v.qty),reason:v.reason},k),"Post return");return}
- if(op==="add"){let p=state.products.find(x=>x.id===id);if(cart.length&&cart[0].store_id!==p.store_id){if(!confirm("Your cart contains products from another store. Clear it and switch stores?"))return;cart=[];}let item=cart.find(x=>x.id===id);if(item){if(item.qty>=p.available)throw Error("Available stock limit reached.");item.qty++}else cart.push({...p,qty:1});toast("Added to cart");await render();return}
- if(["increment","decrement","remove"].includes(op)){let item=cart.find(x=>x.id===id);if(op==="increment"){if(item.qty>=item.available)throw Error("Available stock limit reached.");item.qty++}else if(op==="remove"||item.qty===1)cart=cart.filter(x=>x.id!==id);else item.qty--;await render();return}
- if(op==="checkout"){formModal("Review and submit order",`<div class="banner">Total: ${money(cart.reduce((a,x)=>a+x.price*x.qty,0))}</div>`+select("Fulfillment","fulfillment",["Pickup","Delivery"])+select("Offline payment","payment_method",["Cash","Bank transfer"])+field("Contact details","contact","text","","required")+field("Delivery address (required for delivery)","address"),async(v,k)=>{const o=await api("/orders","POST",{...v,store_id:cart[0].store_id,lines:cart.map(x=>({listing_id:x.id,quantity:x.qty,expected_unit_price:x.price}))},k);cart=[];page="Orders";toast(orderRef(o.id)+" submitted successfully")},"Submit order");return}
- if(op==="export"){const r=await fetch("/api/v1/reports/export?"+new URLSearchParams(state.filters||{}),{headers:{Authorization:"Bearer "+token}});if(!r.ok)throw Error("Export failed");const blob=await r.blob(),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="agrigrow-sales.csv";a.click();URL.revokeObjectURL(url);return}
- if(op==="newstore"){formModal("Onboard store",field("Store name","name","text","","required")+field("Location","location","text","","required"),v=>api("/admin/stores","POST",v));return}
- if(op==="storestatus"){
-  const store=state.stores.find(x=>String(x.id)===String(id)), active=store.active?0:1;
-  formModal((active?"Activate ":"Deactivate ")+store.name,active?"<p>Restore access to this store?</p>":"<p>Deactivated stores cannot be accessed by their staff. Existing records are retained.</p>",()=>api("/admin/stores/"+id,"PATCH",{active}),active?"Activate":"Deactivate");return
- }
- if(op==="newuser"){
-  const isAdmin=user.role==="admin", activeStores=(state.stores||[]).filter(s=>s.active);
-  const identityFields=field("Full name","name","text","","required autocomplete=name maxlength=120")+field("Email address","email","email","","required autocomplete=email")+field("Temporary password","password","password","","required minlength=12 autocomplete=new-password");
-  const assignmentFields=isAdmin?select("Account role","role",activeStores.length?[["farmer","Farmer"],["manager","Store manager"],["staff","Store staff"],["admin","Platform administrator"]]:[["farmer","Farmer"],["admin","Platform administrator"]])+select("Store assignment","store_id",[["","Not assigned"],...activeStores.map(x=>[x.id,x.name])]):"";
-  formModal(isAdmin?"Create user account":"Create staff account",identityFields+assignmentFields,async v=>{
-   if(isAdmin&&["manager","staff"].includes(v.role)&&!v.store_id)throw Error("Select a store for the manager or staff role.");
-   if(isAdmin&&["farmer","admin"].includes(v.role)&&v.store_id)throw Error("Farmer and platform administrator accounts do not require a store.");
-   await api(isAdmin?"/admin/users":"/staff","POST",isAdmin?{...v,store_id:v.store_id?Number(v.store_id):null}:v);
-  },"Create account");
-  if(isAdmin){
-   const role=mb.querySelector('[name="role"]'), store=mb.querySelector('[name="store_id"]');
-   const update=()=>{const needsStore=["manager","staff"].includes(role.value);store.disabled=!needsStore;store.required=needsStore;store.closest("label").hidden=!needsStore;if(!needsStore)store.value="";};
-   role.addEventListener("change",update);update();
+/* AgriGrow SCM single-page frontend.
+   Layout and styling follow the "AgriGrow SCM - UI Design" Figma file.
+   Routing uses location.hash: #/dashboard, #/orders/12, #/purchase-orders/3 … */
+
+const $app = document.querySelector("#app");
+const dlg = document.querySelector("#modal");
+const dlgBody = document.querySelector("#modalbody");
+
+let token = sessionStorage.getItem("agri_token");
+let user = null;
+let config = { demo: false, database: "" };
+let cart = JSON.parse(sessionStorage.getItem("agri_cart") || "[]");
+let renderSeq = 0;
+const view = {}; // per-page UI state (filters, selected rows, loaded data)
+
+/* ---------- helpers ---------- */
+const esc = (x) => String(x ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const peso = (cents) => {
+  const v = Number(cents || 0) / 100;
+  return "₱" + v.toLocaleString("en-PH", { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 });
+};
+const pesoShort = (cents) => {
+  const v = Number(cents || 0) / 100;
+  if (v >= 1e6) return "₱" + (v / 1e6).toFixed(2).replace(/\.?0+$/, "") + "M";
+  if (v >= 1e4) return "₱" + (v / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+  return peso(cents);
+};
+const num = (x) => Number(x || 0).toLocaleString("en-PH");
+const TZ = { timeZone: "Asia/Manila" };
+const asDate = (x) => new Date(x.length === 10 ? x + "T00:00:00+08:00" : x);
+const day = (x) => (x ? asDate(x).toLocaleDateString("en-PH", { month: "short", day: "numeric", ...TZ }) : "—");
+const dayYear = (x) => (x ? asDate(x).toLocaleDateString("en-PH", { month: "short", day: "numeric", year: "numeric", ...TZ }) : "—");
+const stamp = (x) => (x ? new Date(x).toLocaleString("en-PH", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", ...TZ }) : "—");
+const todayISO = () => new Date().toLocaleDateString("en-CA", TZ);
+const addDays = (n) => new Date(Date.now() + n * 864e5).toLocaleDateString("en-CA", TZ);
+const ordNo = (id) => "#ORD-" + String(id).padStart(4, "0");
+const poNo = (id) => "PO-" + String(id).padStart(4, "0");
+const dlvNo = (id) => "DLV-" + String(id).padStart(4, "0");
+const initials = (n) => String(n || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+const idemKey = () => (crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""));
+const toCents = (v) => Math.round(parseFloat(String(v).replace(/[₱,\s]/g, "")) * 100);
+const ROLE = { manager: "Store manager", staff: "Store staff", farmer: "Farmer", admin: "Platform admin" };
+
+async function api(path, method = "GET", body, idem) {
+  const sent = token;
+  const res = await fetch("/api/v1" + path, {
+    method,
+    headers: { "Content-Type": "application/json", ...(sent ? { Authorization: "Bearer " + sent } : {}), ...(idem ? { "Idempotency-Key": idem } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const j = await res.json().catch(() => ({}));
+    if (res.status === 401 && token && token === sent) { signOutLocal(); go("/login"); }
+    throw new Error(typeof j.detail === "string" ? j.detail : "Something went wrong. Please try again.");
   }
-  return
- }
- if(op==="userstatus"){
-  const account=state.accounts.find(x=>String(x.id)===String(id)), active=account.active?0:1, base=user.role==="admin"?"/admin/users":"/staff";
-  if(String(id)===String(user.id))throw Error("You cannot change your own account status.");
-  formModal((active?"Activate ":"Deactivate ")+account.name,active?"<p>Allow this account to sign in again?</p>":"<p>This account will no longer be able to sign in. Existing records are retained.</p>",()=>api(base+"/"+id,"PATCH",{active}),active?"Activate":"Deactivate");return
- }
- if(op==="read"){await api("/notifications/read","POST");await render();return}
+  return res.json();
 }
-document.addEventListener("click",ev=>{const b=ev.target.closest("[data-act]");if(!b||b.disabled)return;ev.preventDefault();b.disabled=true;action(b.dataset.act).catch(err=>toast(err.message)).finally(()=>{if(b.isConnected)b.disabled=false;})});
-document.addEventListener("keydown",ev=>{if(ev.key==="Escape"&&!dialog.open&&document.querySelector("#sidebar.open")){ev.preventDefault();setDrawer(false);}});
-document.addEventListener("input",ev=>{if(ev.target.id==="search"){let q=ev.target.value.toLowerCase();document.querySelector("#filtertable").innerHTML=inventoryTable(state.inventory.filter(x=>(x.name+" "+x.sku).toLowerCase().includes(q)))}if(ev.target.id==="browseSearch")filterBrowse()});
-document.addEventListener("change",ev=>{if(page==="Browse"&&ev.target.name==="category")filterBrowse();if(page==="Purchase orders"&&ev.target.closest("#pofilters"))filterPos()});
-function filterBrowse(){let q=document.querySelector("#browseSearch").value.toLowerCase(),cat=document.querySelector('[name="category"]').value;document.querySelector("#products").innerHTML=products(state.products.filter(x=>(x.name+" "+x.sku).toLowerCase().includes(q)&&(cat==="All"||x.category===cat)))}
-document.addEventListener("submit",ev=>{if(ev.target.id==="reportfilter"){ev.preventDefault();let f=Object.fromEntries(new FormData(ev.target));if(f.start>f.end){toast("Start date must precede end date.");return}state.filters=f;render()}});
-(async()=>{
- app.innerHTML='<main class="startup"><p role="status">Loading workspace…</p></main>';
- try{const c=await api("/config");config={demo:c?.demo===true,database:typeof c?.database==="string"?c.database:"Database"};}
- catch{configUnavailable=true;}
- if(token){try{user=await api("/me");page=user.role==="farmer"?"Browse":"Overview";await render();return}catch{sessionStorage.removeItem("agri_token");token=null}}
- login();
-})();
+async function download(path, filename) {
+  const res = await fetch("/api/v1" + path, { headers: { Authorization: "Bearer " + token } });
+  if (!res.ok) throw new Error("Export failed");
+  saveBlob(await res.blob(), filename);
+}
+function saveBlob(blob, filename) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = filename;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function csv(rows) {
+  return rows.map((r) => r.map((v) => { const s = String(v ?? ""); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(",")).join("\n");
+}
+function toast(msg, bad = false) {
+  const t = document.querySelector("#toast");
+  t.textContent = msg; t.className = bad ? "bad" : "";
+  clearTimeout(toast.t); toast.t = setTimeout(() => { t.textContent = ""; }, 4200);
+}
+function signOutLocal() { token = null; user = null; sessionStorage.removeItem("agri_token"); }
+function saveCart() { sessionStorage.setItem("agri_cart", JSON.stringify(cart)); }
+function go(path) { if (location.hash === "#" + path) render(); else location.hash = path; }
+
+/* ---------- icons (stroke icons, 24px grid) ---------- */
+const P = {
+  leaf: '<path d="M5 19c0-8 6-14 15-14 0 9-6 15-14 15"/><path d="M5 19c3-4 6-7 10-9"/>',
+  dash: '<rect x="3" y="3" width="7" height="8" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="15" width="7" height="6" rx="1.5"/>',
+  box: '<path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>',
+  layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/><path d="M3 17.5l9 5 9-5" opacity=".5"/>',
+  truck: '<path d="M2 6h12v10H2zM14 10h4l3 3v3h-7z"/><circle cx="6" cy="18" r="2"/><circle cx="17" cy="18" r="2"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.5-3.5 3.2-5.5 6.5-5.5s6 2 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 010 7M18 14.5c2 .6 3.3 2.5 3.5 5.5"/>',
+  clip: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 10h6M9 14h6M9 18h3"/>',
+  cart: '<path d="M3 4h2l2.5 11h10.5l2-8H6.2"/><circle cx="9" cy="19.5" r="1.5"/><circle cx="17" cy="19.5" r="1.5"/>',
+  chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  trend: '<path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/>',
+  ucog: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.5-3.5 3.2-5.5 6.5-5.5 1.2 0 2.4.3 3.4.8"/><circle cx="18" cy="17" r="2.5"/><path d="M18 13v1.5M18 19.5V21M21.5 17H20M16 17h-1.5"/>',
+  bell: '<path d="M6 16V11a6 6 0 0112 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 004 0"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
+  store: '<path d="M3 9l2-5h14l2 5"/><path d="M3 9h18v2a3 3 0 01-6 0 3 3 0 01-6 0 3 3 0 01-6 0z"/><path d="M5 13v8h14v-8M10 21v-5h4v5"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
+  logout: '<path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  menu: '<path d="M3 6h18M3 12h18M3 18h18"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c.8-4 4-6 8-6s7.2 2 8 6"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  down: '<path d="M12 4v12M6 11l6 6 6-6M4 20h16"/>',
+  filter: '<path d="M3 5h18l-7 8v6l-4-2v-4z"/>',
+  alert: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
+  move: '<path d="M7 4v16M3 8l4-4 4 4M17 20V4M13 16l4 4 4-4"/>',
+  monitor: '<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4M6 13l3-3 3 2 5-5"/>',
+  seed: '<path d="M12 21V11"/><path d="M12 11C12 7 9 4 5 4c0 4 3 7 7 7zM12 13c0-3 2.5-6 7-6 0 3.5-2.5 6-7 6z"/>',
+  drop: '<path d="M12 3s6 7 6 11a6 6 0 01-12 0c0-4 6-11 6-11z"/>',
+  tool: '<path d="M14.5 6.5a4 4 0 00-5.4 5.2L3 17.8V21h3.2l6.1-6.1a4 4 0 005.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/>',
+  bug: '<rect x="7" y="8" width="10" height="12" rx="5"/><path d="M12 8v12M7 12H3M21 12h-4M7 17H4M20 17h-3M9 5l1.5 3M15 5l-1.5 3"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+};
+const icon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name] || ""}</svg>`;
+const catIcon = (c) => { c = String(c || "").toLowerCase(); return c.includes("seed") ? "seed" : c.includes("fert") ? "drop" : c.includes("tool") || c.includes("equip") ? "tool" : c.includes("protect") || c.includes("pest") || c.includes("herb") ? "bug" : "box"; };
+
+/* ---------- small UI builders ---------- */
+const badge = (text, tone = "neutral") => `<span class="badge ${tone}">${esc(text)}</span>`;
+const btn = (label, act, opts = {}) =>
+  `<button type="button" class="btn ${opts.cls || "secondary"}" data-act="${esc(act)}"${opts.id !== undefined ? ` data-id="${esc(opts.id)}"` : ""}${opts.arg !== undefined ? ` data-arg="${esc(opts.arg)}"` : ""}${opts.disabled ? " disabled" : ""}>${opts.icon ? icon(opts.icon) : ""}${esc(label)}</button>`;
+const link = (label, path, cls = "secondary", ic = "") => `<a class="btn ${cls}" href="#${esc(path)}">${ic ? icon(ic) : ""}${esc(label)}</a>`;
+const head = (title, sub, actions = "", crumb = "") =>
+  `<div class="pagehead"><div>${crumb}<h1>${esc(title)}</h1>${sub ? `<p>${esc(sub)}</p>` : ""}</div><div class="actions">${actions}</div></div>`;
+const stat = (label, value, note, ic = "box", tone = "") =>
+  `<div class="stat"><div class="top"><span class="label">${esc(label)}</span><span class="ic ${tone}">${icon(ic)}</span></div><div class="value">${esc(value)}</div><div class="note ${tone}">${esc(note)}</div></div>`;
+const stats = (...cards) => `<section class="stats">${cards.join("")}</section>`;
+const card = (title, body, actions = "", sub = "") =>
+  `<section class="card"><div class="cardhead"><div><h2>${esc(title)}</h2>${sub ? `<p>${esc(sub)}</p>` : ""}</div>${actions ? `<div class="actions">${actions}</div>` : ""}</div>${body}</section>`;
+const empty = (msg, ic = "box") => `<div class="empty">${icon(ic)}${esc(msg)}</div>`;
+/* Columns whose name ends with a space are right-aligned numbers. */
+function table(cols, rows, opts = {}) {
+  if (!rows.length) return empty(opts.empty || "Nothing here yet.", opts.emptyIcon);
+  const isNum = (i) => cols[i] && cols[i].endsWith(" ");
+  const th = cols.map((c, i) => `<th${isNum(i) ? ' class="num"' : ""} scope="col">${esc(c.trim())}</th>`).join("");
+  const tr = rows.map((r) => {
+    const cells = r.cells || r;
+    const attrs = r.go ? ` class="clickable${r.sel ? " selected" : ""}" data-go="${esc(r.go)}" tabindex="0"` : r.act ? ` class="clickable${r.sel ? " selected" : ""}" data-act="${esc(r.act)}" data-id="${esc(r.id)}" tabindex="0"` : "";
+    return `<tr${attrs}>${cells.map((v, i) => `<td${isNum(i) ? ' class="num"' : ""}>${v}</td>`).join("")}</tr>`;
+  }).join("");
+  return `<div class="tablewrap"><table><thead><tr>${th}</tr></thead><tbody>${tr}</tbody></table></div>`;
+}
+const fld = (label, name, value = "", type = "text", extra = "") =>
+  `<label class="field">${esc(label)}<input name="${esc(name)}" type="${type}" value="${esc(value)}" ${extra}></label>`;
+const area = (label, name, value = "", extra = "") => `<label class="field">${esc(label)}<textarea name="${esc(name)}" ${extra}>${esc(value)}</textarea></label>`;
+const sel = (label, name, options, value = "", extra = "") =>
+  `<label class="field">${esc(label)}<select name="${esc(name)}" ${extra}>${options.map((o) => { const [v, t] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(v)}"${String(v) === String(value) ? " selected" : ""}>${esc(t)}</option>`; }).join("")}</select></label>`;
+
+/* status → badge (Badge/Success, Warning, Danger, Info) */
+function orderBadge(o) {
+  const s = o.status, d = o.fulfillment === "Delivery";
+  const map = { Submitted: ["Pending", "warn"], Confirmed: ["Processing", "info"], Ready: [d ? "For dispatch" : "Ready for pickup", "info"], Dispatched: ["Out for delivery", "info"], Completed: [d ? "Delivered" : "Picked up", "ok"], Cancelled: ["Cancelled", "bad"] };
+  if (s === "Dispatched" && o.delivery_eta && o.delivery_eta < todayISO()) return badge("Delayed", "bad");
+  const [t, tone] = map[s] || [s, "neutral"];
+  return badge(t, tone);
+}
+function poBadge(p) {
+  if ((p.status === "Approved" || p.status === "Partial") && p.eta && p.eta < todayISO()) return badge("Delayed", "bad");
+  const map = { Draft: ["Draft", "warn"], Approved: ["Ordered", "info"], Partial: ["Partially received", "warn"], Received: ["Received", "ok"] };
+  const [t, tone] = map[p.status] || [p.status, "neutral"];
+  return badge(t, tone);
+}
+function stockBadge(l) {
+  if (l.active === 0) return badge("Inactive", "neutral");
+  const a = l.available ?? l.on_hand - (l.reserved || 0);
+  if (a <= 0) return badge("Out of stock", "bad");
+  if (a <= Math.floor(l.threshold / 2)) return badge("Critical", "bad");
+  if (a <= l.threshold) return badge("Low stock", "warn");
+  return badge("In stock", "ok");
+}
+const demandBadge = (d) => badge(d, { High: "bad", Medium: "warn", Low: "ok", "Overstock risk": "info" }[d] || "neutral");
+
+/* ---------- dialog ---------- */
+function openDialog(title, body, foot, opts = {}) {
+  dlg.className = opts.wide ? "wide" : "";
+  dlgBody.innerHTML = `<form data-form="${esc(opts.form || "")}" ${opts.id !== undefined ? `data-id="${esc(opts.id)}"` : ""} novalidate>
+    <div class="dlg-head"><div><h2 id="dlg-title">${esc(title)}</h2>${opts.sub ? `<p>${esc(opts.sub)}</p>` : ""}</div><button type="button" class="iconbtn" data-act="close" aria-label="Close">${icon("x")}</button></div>
+    <div class="dlg-body"><div class="form">${body}<p class="error" data-error></p></div></div>
+    <div class="dlg-foot">${foot ?? `<button type="button" class="btn secondary" data-act="close">Cancel</button><button class="btn primary" type="submit">${esc(opts.submit || "Save")}</button>`}</div></form>`;
+  if (!dlg.open) dlg.showModal();
+  const first = dlgBody.querySelector(".dlg-body input:not([type=hidden]):not([disabled]),.dlg-body select:not([disabled]),.dlg-body textarea");
+  if (first) first.focus();
+}
+const closeDialog = () => dlg.open && dlg.close();
+const formData = (f) => Object.fromEntries(new FormData(f).entries());
+
+/* ---------- navigation (Figma Nav/Default, Nav/Active) ---------- */
+const NAV = {
+  manager: [
+    ["Dashboard", "/dashboard", "dash"], ["Products", "/products", "box"], ["Inventory", "/inventory", "layers"], ["Suppliers", "/suppliers", "users"],
+    ["Purchase Orders", "/purchase-orders", "clip"], ["Customer Orders", "/orders", "cart"], ["Delivery", "/delivery", "truck"],
+    ["Demand Forecast", "/forecast", "trend"], ["Reports & Analytics", "/reports", "chart"], ["User Management", "/users", "ucog"],
+    ["Store Settings", "/store", "store"], ["Activity Log", "/activity", "list"],
+  ],
+  staff: [
+    ["Dashboard", "/dashboard", "dash"], ["Products", "/products", "box"], ["Inventory", "/inventory", "layers"], ["Purchase Orders", "/purchase-orders", "clip"],
+    ["Customer Orders", "/orders", "cart"], ["Delivery", "/delivery", "truck"], ["Demand Forecast", "/forecast", "trend"],
+  ],
+  farmer: [
+    ["Home", "/dashboard", "dash"], ["Shop Supplies", "/shop", "box"], ["My Cart", "/cart", "cart"], ["My Orders", "/orders", "clip"], ["Stores", "/stores", "store"],
+  ],
+  admin: [
+    ["Dashboard", "/dashboard", "dash"], ["Stores", "/stores", "store"], ["User Management", "/users", "ucog"], ["Reports & Analytics", "/reports", "chart"], ["Activity Log", "/activity", "list"],
+  ],
+};
+const bellDot = () => (user && user.unread ? `<span class="dot">${user.unread > 9 ? "9+" : user.unread}</span>` : "");
+
+function shell(path, inner) {
+  const items = NAV[user.role] || [];
+  const top = "/" + (path.split("/")[1] || "");
+  const units = cart.reduce((s, x) => s + x.qty, 0);
+  const nav = items.map(([label, href, ic]) => {
+    const count = href === "/cart" && units ? `<span class="count">${units}</span>` : "";
+    return `<a href="#${href}" class="${top === href ? "active" : ""}"${top === href ? ' aria-current="page"' : ""}>${icon(ic)}<span>${esc(label)}</span>${count}</a>`;
+  }).join("");
+  const storeLine = user.store_name ? `<div class="storecard">${esc(ROLE[user.role])}<strong>${esc(user.store_name)}</strong></div>` : `<div class="storecard">Signed in as<strong>${esc(ROLE[user.role])}</strong></div>`;
+  return `<div class="shell">
+  <aside class="sidebar" id="sidebar">
+    <a class="logo" href="#/dashboard"><span class="logo-mark">${icon("leaf")}</span>AgriGrow SCM</a>
+    <div class="navlabel">Modules</div>
+    <nav class="nav" aria-label="Main">${nav}</nav>
+    <div class="sidefoot">${storeLine}
+      <div class="nav"><a href="#/profile" class="${top === "/profile" ? "active" : ""}">${icon("user")}<span>My Profile</span></a><a href="#/" data-act="signout">${icon("logout")}<span>Sign out</span></a></div>
+    </div>
+  </aside>
+  <div class="scrim" data-act="menu"></div>
+  <div class="content">
+    <header class="topbar">
+      <button class="iconbtn menubtn" type="button" data-act="menu" aria-label="Open menu">${icon("menu")}</button>
+      <label class="search">${icon("search")}<input id="search" type="search" placeholder="${user.role === "farmer" ? "Search this page…" : "Search products, orders, suppliers…"}" aria-label="Search this page"></label>
+      <div class="topright">
+        <a class="iconbtn" id="bell" href="#/notifications" aria-label="Notifications">${icon("bell")}${bellDot()}</a>
+        ${user.role === "farmer" ? `<a class="iconbtn" href="#/cart" aria-label="Cart">${icon("cart")}${units ? `<span class="dot">${units}</span>` : ""}</a>` : `<a class="iconbtn" href="#/profile" aria-label="Settings">${icon("gear")}</a>`}
+        <span class="sep"></span>
+        <a class="userchip" href="#/profile"><span class="avatar">${esc(initials(user.name))}</span><span class="who"><strong>${esc(user.name)}</strong><small>${esc(ROLE[user.role])}</small></span></a>
+      </div>
+    </header>
+    <main class="main" id="main" tabindex="-1">${inner}</main>
+  </div></div>`;
+}
+
+/* ---------- router ---------- */
+const ROUTES = {};
+async function render() {
+  const seq = ++renderSeq;
+  const hash = location.hash.replace(/^#/, "") || "/";
+  const path = hash.split("?")[0];
+  const query = new URLSearchParams(hash.split("?")[1] || "");
+  const parts = path.split("/").filter(Boolean);
+  closeDialog();
+  if (path === "/" || path === "/home") return renderLanding();
+  if (path === "/login") return renderLogin();
+  if (!token) return go("/login");
+  try {
+    if (!user || ["dashboard", "notifications"].includes(parts[0])) user = await api("/me");
+    else api("/me").then((u) => { user = u; const b = document.querySelector("#bell"); if (b) b.innerHTML = icon("bell") + bellDot(); }).catch(() => {});
+  } catch { return; }
+  const route = ROUTES[parts[0]];
+  if (!route) return go("/dashboard");
+  if (!$app.querySelector(".shell")) $app.innerHTML = shell(path, `<div class="empty">Loading…</div>`);
+  let html;
+  try {
+    html = await route(parts.slice(1), query);
+  } catch (err) {
+    html = head("Something went wrong", "") + `<section class="card pad"><p class="error">${esc(err.message)}</p><p style="margin-top:12px">${link("Back to dashboard", "/dashboard")}</p></section>`;
+  }
+  if (seq !== renderSeq || html === undefined) return;
+  const scroll = window.scrollY, samePage = view.lastPath === path;
+  $app.innerHTML = shell(path, html);
+  view.lastPath = path;
+  if (samePage) window.scrollTo(0, scroll); else window.scrollTo(0, 0);
+  document.title = (document.querySelector(".pagehead h1")?.textContent || "AgriGrow") + " · AgriGrow SCM";
+}
+window.addEventListener("hashchange", render);
+
+/* ---------- landing (Figma "Landing Page") ---------- */
+const MODULES = [
+  ["User and Access", "Manage staff accounts, roles and access permissions", "ucog"], ["Product", "Record names, categories, prices and descriptions", "box"],
+  ["Inventory", "Monitor stock quantities and stock movements", "layers"], ["Supplier", "Store supplier contacts, offerings and delivery records", "users"],
+  ["Procurement", "Create purchase orders and monitor purchasing status", "clip"], ["Order", "Record customer orders and update order status", "cart"],
+  ["Demand Forecasting", "Analyze sales history and seasonal product demand", "trend"], ["Delivery", "Record dispatch details and delivery progress", "truck"],
+  ["Supply Chain Monitoring", "Display stock alerts, pending orders and delayed purchases", "monitor"], ["Reports and Analytics", "Generate inventory, sales, procurement and supplier reports", "chart"],
+];
+const STEPS = [
+  ["Input", "Staff register products, update stock and enter customer and purchase orders"],
+  ["Processing", "The system updates inventory, checks reorder levels and analyzes sales history"],
+  ["Decision", "Staff are alerted when a product reaches its reorder level"],
+  ["Output", "Stock reports, procurement recommendations and order updates"],
+  ["Action", "Authorized staff purchase products, update records and coordinate deliveries"],
+];
+const BENEFITS = [
+  ["Improved inventory accuracy", "Stock records are updated and monitored in one centralized system.", "layers"],
+  ["Fewer stock shortages", "Automatic alerts help staff identify products that need replenishment.", "alert"],
+  ["Better procurement planning", "Supplier and purchase order records help staff coordinate purchases.", "clip"],
+  ["Reduced overstocking", "Sales and demand information supports more appropriate purchasing decisions.", "trend"],
+  ["Improved customer service", "Order and delivery tracking gives clearer information about purchases.", "users"],
+  ["Better management decisions", "Reports and dashboards help managers evaluate supply chain performance.", "chart"],
+];
+function renderLanding() {
+  const signedIn = !!token;
+  const main = signedIn ? link("Open dashboard", "/dashboard", "light") : link("Sign in to System", "/login", "light");
+  $app.innerHTML = `<div class="landing">
+  <header class="lnav"><a class="logo" href="#/"><span class="logo-mark">${icon("leaf")}</span>AgriGrow SCM</a>
+    <nav><button type="button" data-act="scroll" data-arg="modules">Modules</button><button type="button" data-act="scroll" data-arg="how">How it works</button><button type="button" data-act="scroll" data-arg="benefits">Benefits</button></nav>
+    <div class="actions">${signedIn ? link("Open dashboard", "/dashboard", "primary") : link("Sign In", "/login") + link("Get Started", "/login", "primary")}</div></header>
+  <section class="hero"><span class="chip">Inventory · Procurement · Orders · Delivery</span>
+    <h1>Supply Chain Management System</h1>
+    <p>One centralized platform for inventory monitoring, supplier management, procurement, demand analysis and order tracking, built for farmers and agricultural stores.</p>
+    <div class="actions">${main}<button type="button" class="btn outline-light" data-act="scroll" data-arg="modules">Explore Modules</button></div></section>
+  <section class="lsection alt" id="modules"><div class="eyebrow">MODULES</div><h2>Ten modules, one connected supply chain</h2><p class="lead">Everything AgriGrow Solutions needs to keep products available and deliveries on time.</p>
+    <div class="modgrid">${MODULES.map(([t, d, i]) => `<div class="modcard"><span class="ic">${icon(i)}</span><h3>${esc(t)}</h3><p>${esc(d)}</p></div>`).join("")}</div></section>
+  <section class="lsection" id="how"><div class="eyebrow">HOW IT WORKS</div><h2>From stock update to delivery, in five steps</h2><p class="lead">&nbsp;</p>
+    <div class="steps">${STEPS.map(([t, d], i) => `<div><span class="n">${i + 1}</span><h3>${esc(t)}</h3><p>${esc(d)}</p></div>`).join("")}</div></section>
+  <section class="lsection alt" id="benefits"><div class="eyebrow">BENEFITS</div><h2>Built to keep farmers supplied and managers informed</h2><p class="lead">&nbsp;</p>
+    <div class="benefits">${BENEFITS.map(([t, d, i]) => `<div class="benefit"><span class="ic">${icon(i)}</span><div><h3>${esc(t)}</h3><p>${esc(d)}</p></div></div>`).join("")}</div></section>
+  <section class="cta"><h2>Ready to see your whole supply chain?</h2><p>Sign in with your staff credentials to open your role-based dashboard.</p>${main}</section>
+  <footer class="lfoot"><div><strong>AgriGrow SCM</strong>Supply Chain Management System for AgriGrow Solutions</div><div class="r">Carlos Hilado Memorial State University · College of Computer Studies<br>Bedonia · Javier · Jimena · Sapugay</div></footer>
+  </div>`;
+  document.title = "AgriGrow SCM · Supply Chain Management System";
+  window.scrollTo(0, 0);
+}
+
+/* ---------- login (Figma "Login": Brand Panel + Form Panel) ---------- */
+async function renderLogin() {
+  if (token) return go("/dashboard");
+  try { config = await api("/config"); } catch { /* show the form anyway */ }
+  $app.innerHTML = `<div class="login">
+  <section class="brandpanel"><a class="back" href="#/">← Back to home</a><span class="logo-mark lg">${icon("leaf")}</span><div class="eyebrow">AgriGrow Solutions</div><h1>Supply Chain Management System</h1><p>Inventory monitoring, procurement, order tracking and delivery in one centralized platform for farmers and agricultural stores.</p></section>
+  <section class="formpanel"><form class="loginbox" data-form="login" novalidate>
+    <span class="logo-mark">${icon("leaf")}</span><h2>Sign in</h2><p class="sub">Enter your credentials to continue.</p>
+    ${fld("Email", "email", "", "email", 'placeholder="Enter your email" autocomplete="username" required')}
+    ${fld("Password", "password", "", "password", 'placeholder="Enter your password" autocomplete="current-password" required')}
+    <p class="error" data-error></p>
+    <button class="btn primary block" type="submit">Sign in</button>
+    ${config.demo ? `<div class="demo"><p>Try a demo account (sample data)</p><div class="grid">
+      ${btn("Store manager", "demo", { arg: "manager" })}${btn("Store staff", "demo", { arg: "staff" })}${btn("Farmer", "demo", { arg: "farmer" })}${btn("Platform admin", "demo", { arg: "admin" })}</div></div>` : ""}
+    <p class="fineprint">Authorized AgriGrow Solutions staff and registered farmers only.${config.database ? " · " + esc(config.database) : ""}</p>
+  </form></section></div>`;
+  document.title = "Sign in · AgriGrow SCM";
+  document.querySelector("input[name=email]").focus();
+}
+async function startSession(t) {
+  token = t; sessionStorage.setItem("agri_token", t);
+  user = await api("/me");
+  go("/dashboard");
+}
+
+/* ---------- SVG bar chart (Figma "Monthly Sales vs Procurement") ---------- */
+function barChart(points, opts = {}) {
+  const W = 760, H = opts.height || 240, padL = 8, padB = 26, padT = 18;
+  const two = points.some((p) => p.b !== undefined);
+  const max = Math.max(1, ...points.map((p) => Math.max(p.a || 0, p.b || 0)));
+  const slot = (W - padL * 2) / Math.max(points.length, 1);
+  const bw = Math.min(two ? 26 : 34, slot / (two ? 2.8 : 1.8));
+  const fmtV = (v) => (opts.money ? pesoShort(v) : num(v));
+  const hOf = (v) => ((v || 0) / max) * (H - padB - padT);
+  let bars = "";
+  points.forEach((p, i) => {
+    const cx = padL + slot * i + slot / 2;
+    const hA = hOf(p.a), xA = two ? cx - bw - 2 : cx - bw / 2;
+    bars += `<rect x="${xA}" y="${H - padB - hA}" width="${bw}" height="${Math.max(hA, 1)}" rx="3" fill="#2e7d32"><title>${esc(p.sub || p.label)}: ${esc(fmtV(p.a))}</title></rect>`;
+    if (two) {
+      const hB = hOf(p.b);
+      bars += `<rect x="${cx + 2}" y="${H - padB - hB}" width="${bw}" height="${Math.max(hB, 1)}" rx="3" fill="#a5d6a7"><title>${esc(p.label)} procurement: ${esc(fmtV(p.b))}</title></rect>`;
+    }
+    if ((p.a || 0) > 0 && points.length <= 8) bars += `<text x="${two ? xA + bw / 2 : cx}" y="${H - padB - hA - 5}" text-anchor="middle" font-size="10" fill="#4b5b4b">${esc(fmtV(p.a))}</text>`;
+    bars += `<text x="${cx}" y="${H - 8}" text-anchor="middle" font-size="11" fill="#6b7a6b">${esc(p.label)}</text>`;
+  });
+  const grid = [0.25, 0.5, 0.75, 1].map((f) => { const y = H - padB - f * (H - padB - padT); return `<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="#eef2ee"/>`; }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || "Bar chart")}">${grid}<line x1="0" x2="${W}" y1="${H - padB}" y2="${H - padB}" stroke="#e3e9e3"/>${bars}</svg>`;
+}
+
+/* =====================================================================
+   DASHBOARD (Figma "Dashboard")
+   ===================================================================== */
+ROUTES.dashboard = async () => {
+  const d = await api("/dashboard");
+  if (d.role === "farmer") return farmerHome(d);
+  if (d.role === "admin") return adminHome(d);
+  const mgr = user.role === "manager";
+  const pending = (d.new_orders || 0) + (d.to_prepare || 0) + (d.ready || 0) + (d.in_transit || 0);
+  const delayedPo = d.open_pos.filter((p) => p.status !== "Draft" && p.eta < todayISO()).length;
+  const pendingOrders = d.recent.filter((o) => !["Completed", "Cancelled"].includes(o.status));
+  const chartLabel = (t) => asDate(t.date).toLocaleDateString("en-PH", { day: "numeric", ...TZ });
+  return head("Supply Chain Dashboard", "Overview of inventory, orders and procurement",
+      mgr ? link("Reports", "/reports", "secondary", "chart") + btn("New purchase order", "po-new", { cls: "primary", icon: "plus" }) : link("Receive deliveries", "/purchase-orders", "primary", "clip")) +
+    stats(
+      stat("Total Products", num(d.listings), "Active in catalog", "box"),
+      stat("Low-Stock Items", num(d.low_stock.length), d.low_stock.length ? "Needs replenishment" : "All products stocked", "alert", d.low_stock.length ? "warn" : ""),
+      stat("Pending Orders", num(pending), `${d.new_orders || 0} new · ${d.in_transit || 0} out for delivery`, "cart", "info"),
+      stat("Open Purchase Orders", num(d.open_pos.length), delayedPo ? `${delayedPo} delayed` : "Awaiting delivery", "clip", delayedPo ? "bad" : "")
+    ) +
+    `<div class="grid2">` +
+    card("Low-Stock Alerts", table(["Product", "Stock", "Reorder level", "Status"], d.low_stock.map((l) => ({ go: "/inventory", cells: [esc(l.name), `${num(l.available)} ${esc(l.unit)}`, `${num(l.threshold)} ${esc(l.unit)}`, stockBadge(l)] })), { empty: "No products below their reorder level." }), link("View inventory", "/inventory", "ghost")) +
+    card("Pending Customer Orders", table(["Order #", "Customer", "Total", "Status"], pendingOrders.map((o) => ({ go: "/orders/" + o.id, cells: [ordNo(o.id), esc(o.farmer_name), peso(o.total), orderBadge(o)] })), { empty: "No pending orders." }), link("All orders", "/orders", "ghost")) +
+    `</div><div class="grid-wide">` +
+    (mgr
+      ? card("Sales, last 14 days", `<div class="chart">${barChart(d.trend.map((t) => ({ label: chartLabel(t), sub: day(t.date), a: t.sales })), { money: true, label: "Daily sales" })}</div>`, `<span class="legend">${peso(d.sales_14d)} total</span>`)
+      : card("Completed orders, last 14 days", `<div class="chart">${barChart(d.trend.map((t) => ({ label: chartLabel(t), sub: day(t.date), a: t.orders })), { label: "Daily orders" })}</div>`)) +
+    card("Open Purchase Orders", d.open_pos.length ? `<div class="list">${d.open_pos.map((p) => `<a class="item" href="#/purchase-orders/${p.id}"><div><div class="t">${poNo(p.id)} · ${esc(p.supplier)}</div><small>Expected ${dayYear(p.eta)} · ${num(p.received)}/${num(p.qty)} received</small></div>${poBadge(p)}</a>`).join("")}</div>` : empty("No open purchase orders.", "clip"), link("View all", "/purchase-orders", "ghost")) +
+    `</div>` +
+    (d.top.length ? card("Top-selling products", table(["Product", "Units sold ", ...(mgr ? ["Sales "] : [])], d.top.map((t) => [esc(t.name), num(t.units), ...(mgr ? [peso(t.sales)] : [])]))) : "");
+};
+
+function farmerHome(d) {
+  return head(`Welcome back, ${user.name.split(" ")[0]}`, "Track your orders and shop supplies from partner stores", link("Shop supplies", "/shop", "primary", "box")) +
+    stats(
+      stat("Active Orders", num(d.active), "Being processed by stores", "cart", "info"),
+      stat("Out for Delivery", num(d.in_transit), "On the way to you", "truck"),
+      stat("Completed Orders", num(d.completed), "Received", "check"),
+      stat("Total Spent", pesoShort(d.spent), `${d.stores} partner stores`, "store")
+    ) +
+    `<div class="grid-wide">` +
+    card("Recent Orders", table(["Order #", "Store", "Date", "Total", "Status"], d.recent.map((o) => ({ go: "/orders/" + o.id, cells: [ordNo(o.id), esc(o.store_name), day(o.created), peso(o.total), orderBadge(o)] })), { empty: "You have no orders yet. Browse supplies to place your first order.", emptyIcon: "cart" }), link("All orders", "/orders", "ghost")) +
+    card("New in stores", d.featured.length ? `<div class="list">${d.featured.map((l) => `<a class="item" href="#/product/${l.id}"><div><div class="t">${esc(l.name)}</div><small>${esc(l.store_name)} · ${esc(l.category)}</small></div><strong>${peso(l.price)}</strong></a>`).join("")}</div>` : empty("No products available right now."), link("Shop", "/shop", "ghost")) +
+    `</div>`;
+}
+
+function adminHome(d) {
+  const users = d.users.reduce((s, r) => s + r.n, 0);
+  const orders = d.orders.reduce((s, r) => s + r.n, 0);
+  const sales = d.stores.reduce((s, r) => s + Number(r.sales || 0), 0);
+  return head("Platform Dashboard", "All stores, users and activity across AgriGrow", link("Stores", "/stores", "secondary", "store") + link("User Management", "/users", "primary", "ucog")) +
+    stats(
+      stat("Stores", num(d.stores.length), `${d.stores.filter((s) => s.active).length} active`, "store"),
+      stat("Active Users", num(users), d.users.map((r) => `${r.n} ${r.role}`).join(" · "), "users"),
+      stat("Orders", num(orders), `${(d.orders.find((r) => r.status === "Submitted") || {}).n || 0} awaiting confirmation`, "cart", "info"),
+      stat("Completed Sales", pesoShort(sales), "All stores", "chart")
+    ) +
+    `<div class="grid-wide">` +
+    card("Stores", table(["Store", "Location", "Products ", "Orders ", "Sales ", "Status"], d.stores.map((s) => ({ go: "/stores", cells: [`<span class="strong">${esc(s.name)}</span>`, esc(s.location), num(s.products), num(s.orders), peso(s.sales), s.active ? badge("Active", "ok") : badge("Disabled", "bad")] })))) +
+    card("Recent activity", d.recent_audit.length ? `<div class="list">${d.recent_audit.map((a) => `<div class="item"><div><div class="t">${esc(a.entity)} ${esc(a.action)}</div><small>${esc(a.actor)} · ${stamp(a.created)}</small></div></div>`).join("")}</div>` : empty("No activity yet.", "list"), link("Activity log", "/activity", "ghost")) +
+    `</div>` + card("Sales across stores, last 14 days", `<div class="chart">${barChart(d.trend.map((t) => ({ label: asDate(t.date).toLocaleDateString("en-PH", { day: "numeric", ...TZ }), sub: day(t.date), a: t.sales })), { money: true, label: "Daily sales" })}</div>`);
+}
+
+/* =====================================================================
+   PRODUCTS (Figma "Products")
+   ===================================================================== */
+ROUTES.products = async () => {
+  const mgr = user.role === "manager";
+  const [items, suppliers] = await Promise.all([api("/inventory"), mgr ? api("/suppliers") : Promise.resolve([])]);
+  view.products = items; view.suppliers = suppliers;
+  const f = view.prodFilter || "";
+  const cats = [...new Set(items.map((x) => x.category))].sort();
+  const shown = items.filter((x) => !f || x.category === f);
+  const supName = Object.fromEntries(suppliers.map((s) => [s.id, s.name]));
+  return head("Product Management", "Record product names, categories, prices and descriptions",
+      btn("Export CSV", "export-products", { icon: "down" }) + (mgr ? btn("Add product", "product-new", { cls: "primary", icon: "plus" }) : "")) +
+    stats(
+      stat("Total Products", num(items.length), `${cats.length} categories`, "box"),
+      stat("Active in Catalog", num(items.filter((x) => x.active).length), `${items.filter((x) => !x.active).length} hidden from farmers`, "check"),
+      stat("Categories", num(cats.length), cats.slice(0, 4).join(", ") || "None yet", "layers", "info"),
+      stat("Suppliers Linked", num(items.filter((x) => x.supplier_id).length), "Preferred supplier per product", "users")
+    ) +
+    card("Product Catalog", `<div class="toolbar"><div class="tabs">${["", ...cats].map((c) => `<button type="button" class="tab ${c === f ? "active" : ""}" data-act="prod-filter" data-arg="${esc(c)}">${esc(c || "All")}<span class="n">${c ? items.filter((x) => x.category === c).length : items.length}</span></button>`).join("")}</div></div>` +
+      table(["SKU", "Product", "Category", "Unit price ", ...(mgr ? ["Supplier"] : []), "Reorder level ", "Status"],
+        shown.map((l) => ({ act: mgr ? "product-edit" : "", id: l.id, cells: [esc(l.sku), `<span class="strong">${esc(l.name)}</span><small>${esc(l.unit)}</small>`, esc(l.category), peso(l.price), ...(mgr ? [esc(supName[l.supplier_id] || "—")] : []), `${num(l.threshold)} ${esc(l.unit)}`, l.active ? (l.available <= l.threshold ? stockBadge(l) : badge("Active", "ok")) : badge("Inactive", "neutral")] })),
+        { empty: "No products yet. Add your first product." }),
+      "", mgr ? "Click a product to edit it" : "");
+};
+function productDialog(l) {
+  const sups = view.suppliers || [];
+  const cats = [...new Set((view.products || []).map((x) => x.category))];
+  const isNew = !l;
+  l = l || { name: "", sku: "", category: "", unit: "", price: 0, threshold: 10, description: "", supplier_id: "", active: 1 };
+  openDialog(isNew ? "Add product" : "Edit product",
+    `<div class="row2">${fld("Product name", "name", l.name, "text", "required")}${fld("SKU", "sku", l.sku, "text", "required")}</div>
+     <div class="row3"><label class="field">Category<input name="category" list="catlist" value="${esc(l.category)}" required><datalist id="catlist">${cats.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>${fld("Unit", "unit", l.unit, "text", 'placeholder="e.g. 50 kg bag" required')}${fld("Unit price (₱)", "price", (l.price / 100).toFixed(2), "number", 'min="0" step="0.01" required')}</div>
+     <div class="row2">${fld("Reorder level", "threshold", l.threshold, "number", 'min="0" step="1" required')}${sel("Preferred supplier", "supplier_id", [["", "— None —"], ...sups.map((s) => [s.id, s.name])], l.supplier_id || "")}</div>
+     ${isNew ? fld("Opening stock", "opening_stock", 0, "number", 'min="0" step="1"') : ""}
+     ${area("Description", "description", l.description)}
+     ${isNew ? "" : `<label class="check"><input type="checkbox" name="active" ${l.active ? "checked" : ""}> Active (visible to farmers)</label>`}`,
+    null, { form: "product", id: isNew ? "" : l.id, wide: true });
+}
+
+/* =====================================================================
+   INVENTORY (Figma "Inventory Management")
+   ===================================================================== */
+ROUTES.inventory = async () => {
+  const [items, mv] = await Promise.all([api("/inventory"), api("/movements?limit=12")]);
+  view.products = items;
+  const active = items.filter((x) => x.active);
+  const isLow = (x) => x.available > 0 && x.available <= x.threshold;
+  const low = active.filter(isLow), out = active.filter((x) => x.available <= 0);
+  const f = view.invFilter || "all";
+  const shown = active.filter((x) => f === "all" || (f === "low" && isLow(x)) || (f === "out" && x.available <= 0));
+  const mgr = user.role === "manager";
+  return head("Inventory Management", "Monitor stock quantities and stock movements",
+      mgr ? btn("Stock adjustment", "adjust", { icon: "move" }) + btn("Record stock movement", "adjust", { cls: "primary", icon: "plus" }) : link("Receive purchase orders", "/purchase-orders", "primary", "clip")) +
+    stats(
+      stat("Total Items", num(active.reduce((s, x) => s + x.on_hand, 0)), `Across ${active.length} products`, "layers"),
+      stat("Low-Stock Items", num(low.length), "Needs replenishment", "alert", low.length ? "warn" : ""),
+      stat("Out of Stock", num(out.length), out.length ? "Restock immediately" : "None", "x", out.length ? "bad" : ""),
+      stat("Movements Today", num(mv.today), "Stock in / stock out", "move", "info")
+    ) +
+    `<div class="grid-main">` +
+    card("Stock Levels", `<div class="toolbar"><div class="tabs">${[["all", "All", active.length], ["low", "Low stock", low.length], ["out", "Out of stock", out.length]].map(([k, t, n]) => `<button type="button" class="tab ${f === k ? "active" : ""}" data-act="inv-filter" data-arg="${k}">${t}<span class="n">${n}</span></button>`).join("")}</div></div>` +
+      table(["Product", "On hand ", "Reserved ", "Available ", "Reorder level ", "Status", ""], shown.map((l) => [
+        `<span class="strong">${esc(l.name)}</span><small>${esc(l.sku)} · ${esc(l.unit)}</small>`, num(l.on_hand), num(l.reserved), `<span class="strong">${num(l.available)}</span>`, num(l.threshold), stockBadge(l),
+        `<div class="rowactions">${btn("History", "ledger", { cls: "ghost sm", id: l.id })}${mgr ? btn("Adjust", "adjust", { cls: "secondary sm", id: l.id }) : ""}</div>`]), { empty: "No products match this filter." })) +
+    card("Recent Movements", mv.items.length ? `<div class="list">${mv.items.map((m) => `<div class="item"><div><div class="t">${esc(m.product)}</div><small>${esc(m.kind)} · ${esc(m.source)} · ${stamp(m.created)}</small></div>${m.delta > 0 ? badge("+" + num(m.delta), "ok") : badge(num(m.delta), "warn")}</div>`).join("")}</div>` : empty("No stock movements yet.", "move")) +
+    `</div>`;
+};
+
+/* =====================================================================
+   SUPPLIERS (Figma "Suppliers")
+   ===================================================================== */
+ROUTES.suppliers = async (parts) => {
+  if (user.role !== "manager") return go("/dashboard");
+  if (parts[0]) return supplierDetail(parts[0]);
+  const list = await api("/suppliers");
+  view.suppliers = list;
+  const active = list.filter((s) => s.active);
+  const avgLead = active.length ? Math.round(active.reduce((s, x) => s + x.lead_days, 0) / active.length) : 0;
+  return head("Supplier Management", "Store supplier contacts, product offerings and delivery records", btn("Add supplier", "supplier-new", { cls: "primary", icon: "plus" })) +
+    stats(
+      stat("Active Suppliers", num(active.length), "Registered suppliers", "users"),
+      stat("Open Purchase Orders", num(list.reduce((s, x) => s + x.open_pos, 0)), "Awaiting delivery", "clip", "info"),
+      stat("Products Supplied", num(list.reduce((s, x) => s + x.products, 0)), "Linked as preferred supplier", "box"),
+      stat("Average Lead Time", avgLead + " days", "From order to delivery", "clock")
+    ) +
+    card("Supplier Directory", table(["Supplier", "Contact person", "Phone", "Email", "Lead time ", "Products ", "Open POs ", "Status"],
+      list.map((s) => ({ go: "/suppliers/" + s.id, cells: [`<span class="strong">${esc(s.name)}</span><small>${esc(s.address || "")}</small>`, esc(s.contact || "—"), esc(s.phone || "—"), esc(s.email || "—"), `${num(s.lead_days)} days`, num(s.products), num(s.open_pos), s.active ? badge("Active", "ok") : badge("Inactive", "neutral")] })),
+      { empty: "No suppliers yet.", emptyIcon: "users" }), "", "Click a supplier to see products, purchase orders and performance");
+};
+async function supplierDetail(id) {
+  const s = await api("/suppliers/" + id);
+  view.supplier = s;
+  return head(s.name, `${s.contact || "No contact person"} · lead time ${s.lead_days} days`,
+      btn("Edit supplier", "supplier-edit", { icon: "gear" }) + btn("New purchase order", "po-new", { cls: "primary", icon: "plus", arg: s.id }),
+      `<a class="crumb" href="#/suppliers">← Suppliers</a>`) +
+    stats(
+      stat("Purchase Orders", num(s.stats.orders), `${s.stats.received} fully received`, "clip"),
+      stat("Total Spend", pesoShort(s.stats.spend), "Approved and received POs", "chart"),
+      stat("Products Supplied", num(s.products.length), "Preferred supplier", "box", "info"),
+      stat("Rejected Units", num(s.stats.rejected), s.stats.rejected ? "Quality issues recorded" : "No rejections", "alert", s.stats.rejected ? "warn" : "")
+    ) +
+    `<div class="grid-main"><div class="stack">` +
+    card("Purchase Order History", table(["PO #", "Items", "Expected", "Total ", "Status"], s.purchase_orders.map((p) => ({ go: "/purchase-orders/" + p.id, cells: [poNo(p.id), esc(p.product), dayYear(p.eta), peso(p.total_cost), poBadge(p)] })), { empty: "No purchase orders with this supplier yet.", emptyIcon: "clip" })) +
+    card("Products Supplied", table(["Product", "SKU", "Available ", "Status"], s.products.map((l) => [esc(l.name), esc(l.sku), `${num(l.available)} ${esc(l.unit)}`, stockBadge(l)]), { empty: "No products link to this supplier yet. Set it as the preferred supplier on a product." })) +
+    `</div>` +
+    card("Contact details", `<div class="cardbody"><dl class="kv"><dt>Contact person</dt><dd>${esc(s.contact || "—")}</dd><dt>Phone</dt><dd>${esc(s.phone || "—")}</dd><dt>Email</dt><dd>${esc(s.email || "—")}</dd><dt>Address</dt><dd>${esc(s.address || "—")}</dd><dt>Lead time</dt><dd>${num(s.lead_days)} days</dd><dt>Status</dt><dd>${s.active ? badge("Active", "ok") : badge("Inactive", "neutral")}</dd></dl></div>`) +
+    `</div>`;
+}
+function supplierDialog(s) {
+  const isNew = !s;
+  s = s || { name: "", contact: "", phone: "", email: "", address: "", lead_days: 5, active: 1 };
+  openDialog(isNew ? "Add supplier" : "Edit supplier",
+    `${fld("Supplier name", "name", s.name, "text", "required")}
+     <div class="row2">${fld("Contact person", "contact", s.contact || "")}${fld("Phone", "phone", s.phone)}</div>
+     <div class="row2">${fld("Email", "email", s.email, "email")}${fld("Lead time (days)", "lead_days", s.lead_days, "number", 'min="0" step="1" required')}</div>
+     ${fld("Address", "address", s.address)}
+     ${isNew ? "" : `<label class="check"><input type="checkbox" name="active" ${s.active ? "checked" : ""}> Active supplier</label>`}`,
+    null, { form: "supplier", id: isNew ? "" : s.id });
+}
+
+/* =====================================================================
+   PURCHASE ORDERS (Figma "Purchase Orders")
+   ===================================================================== */
+ROUTES["purchase-orders"] = async (parts) => {
+  if (parts[0]) return poDetail(parts[0]);
+  const list = await api("/purchase-orders");
+  const mgr = user.role === "manager";
+  const isOpen = (p) => ["Approved", "Partial"].includes(p.status);
+  const open = list.filter(isOpen);
+  const delayed = open.filter((p) => p.eta < todayISO());
+  const month = todayISO().slice(0, 7);
+  const f = view.poFilter || "all";
+  const shown = list.filter((p) => f === "all" || (f === "open" && isOpen(p)) || p.status === f);
+  return head("Purchase Orders", "Create purchase orders and monitor purchasing status", mgr ? btn("Create purchase order", "po-new", { cls: "primary", icon: "plus" }) : "") +
+    stats(
+      stat("Open Purchase Orders", num(open.length), delayed.length ? `${delayed.length} delayed` : "Awaiting delivery", "clip", delayed.length ? "bad" : ""),
+      stat("Pending Approval", num(list.filter((p) => p.status === "Draft").length), "Drafts to review", "list", "warn"),
+      stat("Received This Month", num(list.filter((p) => p.status === "Received" && (p.eta || "").slice(0, 7) === month).length), "All items verified", "check"),
+      mgr ? stat("Open Order Value", pesoShort(open.reduce((s, p) => s + p.total_cost, 0)), "Still to be delivered", "chart", "info") : stat("Lines to Receive", num(open.reduce((s, p) => s + p.lines.filter((l) => l.outstanding > 0).length, 0)), "Across open orders", "box", "info")
+    ) +
+    card("Purchase Orders", `<div class="toolbar"><div class="tabs">${[["all", "All"], ["Draft", "Drafts"], ["open", "Open"], ["Received", "Received"]].map(([k, t]) => `<button type="button" class="tab ${f === k ? "active" : ""}" data-act="po-filter" data-arg="${k}">${t}</button>`).join("")}</div></div>` +
+      table(["PO #", "Supplier", "Items", "Ordered", "Expected", ...(mgr ? ["Total "] : []), "Received ", "Status"],
+        shown.map((p) => ({ go: "/purchase-orders/" + p.id, cells: [`<span class="strong">${poNo(p.id)}</span>`, esc(p.supplier), esc(p.product), day(p.created), dayYear(p.eta), ...(mgr ? [peso(p.total_cost)] : []), `${num(p.received)}/${num(p.qty)}`, poBadge(p)] })),
+        { empty: "No purchase orders here.", emptyIcon: "clip" }));
+};
+async function poDetail(id) {
+  const p = await api("/purchase-orders/" + id);
+  view.po = p;
+  const mgr = user.role === "manager";
+  const canReceive = ["Approved", "Partial"].includes(p.status);
+  const late = canReceive && p.eta < todayISO();
+  const actions = (mgr && p.status === "Draft" ? btn("Delete draft", "po-delete", { cls: "danger", id: p.id }) + btn("Approve & send", "po-approve", { cls: "primary", id: p.id, icon: "check" }) : "") +
+    (canReceive ? btn("Receive delivery", "po-receive", { cls: "primary", id: p.id, icon: "truck" }) : "");
+  return head(`${poNo(p.id)} · ${p.supplier}`, `Created ${dayYear(p.created)} · expected ${dayYear(p.eta)}`, actions, `<a class="crumb" href="#/purchase-orders">← Purchase orders</a>`) +
+    stats(
+      stat("Status", { Approved: "Ordered", Partial: "Partially received" }[p.status] || p.status, late ? "Past expected date" : p.status === "Draft" ? "Needs approval" : p.status === "Received" ? "Complete" : "Supplier notified", "clip", late ? "bad" : ""),
+      stat("Units Received", `${num(p.received)}/${num(p.qty)}`, `${num(p.outstanding)} outstanding`, "box"),
+      stat("Rejected Units", num(p.rejected_total), p.rejected_total ? "Recorded on receipt" : "None", "alert", p.rejected_total ? "warn" : ""),
+      mgr ? stat("Order Total", peso(p.total_cost), `${p.lines.length} line${p.lines.length > 1 ? "s" : ""}`, "chart", "info") : stat("Lines", num(p.lines.length), "On this order", "list", "info")
+    ) +
+    `<div class="grid-main"><div class="stack">` +
+    card("Order lines", table(["Product", "Ordered ", ...(mgr ? ["Unit cost ", "Line total "] : []), "Received ", "Outstanding ", ""], p.lines.map((l) => [
+      `<span class="strong">${esc(l.product)}</span><small>${esc(l.sku)} · ${esc(l.unit)}</small>`, num(l.qty), ...(mgr ? [peso(l.cost), peso(l.cost * l.qty)] : []), num(l.received), num(l.outstanding),
+      l.outstanding === 0 ? badge("Complete", "ok") : l.received ? badge("Partial", "warn") : badge("Waiting", "info")]))) +
+    card("Receiving history", table(["Date", "Product", "Accepted ", "Rejected ", "Lot", "Notes"], p.receipt_history.map((r) => [stamp(r.created), esc(r.product || "—"), num(r.accepted), num(r.rejected), esc(r.lot || "—"), esc(r.reason || "")]), { empty: "Nothing received yet.", emptyIcon: "truck" })) +
+    `</div>` + card("Details", `<div class="cardbody"><dl class="kv"><dt>Supplier</dt><dd>${mgr ? `<a href="#/suppliers/${p.supplier_id}">${esc(p.supplier)}</a>` : esc(p.supplier)}</dd><dt>Created</dt><dd>${stamp(p.created)}</dd><dt>Expected</dt><dd>${dayYear(p.eta)}</dd><dt>Notes</dt><dd>${esc(p.notes || "—")}</dd></dl></div>`) + `</div>`;
+}
+async function poDialog(opts = {}) {
+  const [suppliers, items] = await Promise.all([api("/suppliers"), api("/inventory")]);
+  view.suppliers = suppliers; view.products = items;
+  const act = suppliers.filter((s) => s.active);
+  if (!act.length) return toast("Add a supplier first.", true);
+  const supplierId = Number(opts.supplier) || act[0].id;
+  const lines = opts.lines && opts.lines.length ? opts.lines : [{ listing_id: (items.find((i) => i.supplier_id === supplierId && i.active) || items.find((i) => i.active) || {}).id, qty: 10 }];
+  const lead = (act.find((s) => s.id === supplierId) || act[0]).lead_days || 5;
+  openDialog("Create purchase order",
+    `<div class="row2">${sel("Supplier", "supplier_id", act.map((s) => [s.id, s.name]), supplierId, "required")}${fld("Expected delivery", "eta", addDays(lead), "date", "required")}</div>
+     <div class="field">Items · quantity · unit cost (₱)<div class="lines" id="polines">${lines.map((l) => poLine(items, l)).join("")}</div></div>
+     <div>${btn("Add item", "po-addline", { cls: "ghost sm", icon: "plus" })}</div>
+     ${area("Notes for the supplier", "notes", opts.notes || "", 'placeholder="Optional"')}
+     <div class="note-box" id="pototal"></div>`,
+    null, { form: "po", wide: true, submit: "Save as draft", sub: "Saved as a draft. Approve it to send it to the supplier." });
+  updatePoTotal();
+}
+function poLine(items, l = {}) {
+  const act = items.filter((x) => x.active);
+  const it = act.find((x) => x.id === l.listing_id) || act[0] || { price: 0 };
+  const cost = l.cost !== undefined ? l.cost : Math.round(it.price * 0.8);
+  return `<div class="lineform"><select name="listing_id" aria-label="Product">${act.map((x) => `<option value="${x.id}" data-price="${x.price}"${x.id === it.id ? " selected" : ""}>${esc(x.name)} (${num(x.available)} ${esc(x.unit)} left)</option>`).join("")}</select>
+    <input name="qty" type="number" min="1" step="1" value="${esc(l.qty || 10)}" aria-label="Quantity">
+    <input name="cost" type="number" min="0" step="0.01" value="${(cost / 100).toFixed(2)}" aria-label="Unit cost in pesos">
+    <button type="button" class="iconbtn" data-act="po-rmline" aria-label="Remove item">${icon("x")}</button></div>`;
+}
+function updatePoTotal() {
+  const box = document.querySelector("#pototal"); if (!box) return;
+  let total = 0;
+  document.querySelectorAll("#polines .lineform").forEach((r) => { total += (parseInt(r.querySelector("[name=qty]").value) || 0) * (toCents(r.querySelector("[name=cost]").value) || 0); });
+  box.textContent = `Order total: ${peso(total)}`;
+}
+function receiveDialog(p) {
+  const open = p.lines.filter((l) => l.outstanding > 0);
+  openDialog(`Receive ${poNo(p.id)}`,
+    `<p class="note-box">Enter what arrived. Accepted units go into stock. Rejected units need a reason.</p>
+     <div class="lineform receive" style="font-size:10px;font-weight:700;color:var(--muted);letter-spacing:.05em"><span>PRODUCT</span><span>ACCEPTED</span><span>REJECTED</span><span>REASON / NOTES</span></div>
+     <div class="lines">${open.map((l) => `<div class="lineform receive" data-line="${l.id}"><div><strong>${esc(l.product)}</strong><br><small class="fineprint">${num(l.outstanding)} ${esc(l.unit)} outstanding</small></div>
+       <input name="accepted_${l.id}" type="number" min="0" max="${l.outstanding}" step="1" value="${l.outstanding}" aria-label="Accepted">
+       <input name="rejected_${l.id}" type="number" min="0" step="1" value="0" aria-label="Rejected">
+       <input name="reason_${l.id}" type="text" placeholder="e.g. torn bags" aria-label="Reason"></div>`).join("")}</div>
+     <div class="row2">${fld("Lot / batch reference", "lot", "")}${fld("Expiry date", "expiry", "", "date")}</div>`,
+    null, { form: "receive", id: p.id, wide: true, submit: "Post receipt" });
+}
+
+/* =====================================================================
+   CUSTOMER ORDERS (Figma "Customer Orders & Tracking")
+   ===================================================================== */
+ROUTES.orders = async (parts) => {
+  const list = await api("/orders");
+  view.orders = list;
+  const farmer = user.role === "farmer";
+  if (parts[0]) view.orderSel = Number(parts[0]);
+  if (!list.some((o) => o.id === view.orderSel)) view.orderSel = (list.find((o) => !["Completed", "Cancelled"].includes(o.status)) || list[0] || {}).id;
+  const selected = list.find((o) => o.id === view.orderSel);
+  const f = view.orderFilter || "all";
+  const groups = { all: () => true, pending: (o) => o.status === "Submitted", processing: (o) => ["Confirmed", "Ready"].includes(o.status), transit: (o) => o.status === "Dispatched", done: (o) => o.status === "Completed", cancelled: (o) => o.status === "Cancelled" };
+  const shown = list.filter(groups[f]);
+  const month = todayISO().slice(0, 7);
+  const cnt = (k) => list.filter(groups[k]).length;
+  return head(farmer ? "My Orders" : "Customer Orders", farmer ? "Track your orders from processing to delivery" : "Process orders and track status from processing to delivery",
+      farmer ? link("New order", "/shop", "primary", "plus") : btn("Export CSV", "export-orders", { icon: "down" }) + link("Delivery board", "/delivery", "primary", "truck")) +
+    stats(
+      stat(farmer ? "Pending" : "New Orders", num(cnt("pending")), farmer ? "Waiting for the store" : "Waiting for confirmation", "cart", "warn"),
+      stat("Processing", num(cnt("processing")), "Being prepared", "box", "info"),
+      stat("Out for Delivery", num(cnt("transit")), "With delivery staff", "truck"),
+      stat(farmer ? "Completed" : "Completed This Month", num(farmer ? cnt("done") : list.filter((o) => o.status === "Completed" && (o.completed_at || "").slice(0, 7) === month).length), farmer ? "Received" : "Picked up or delivered", "check")
+    ) +
+    `<div class="grid-main">` +
+    card(farmer ? "Order History" : "Customer Orders", `<div class="toolbar"><div class="tabs">${[["all", "All"], ["pending", "Pending"], ["processing", "Processing"], ["transit", "Out for delivery"], ["done", "Completed"], ["cancelled", "Cancelled"]].map(([k, t]) => `<button type="button" class="tab ${f === k ? "active" : ""}" data-act="order-filter" data-arg="${k}">${t}<span class="n">${cnt(k)}</span></button>`).join("")}</div></div>` +
+      table(["Order #", farmer ? "Store" : "Customer", "Date", "Total ", "Type", "Status"], shown.map((o) => ({ act: "order-select", id: o.id, sel: o.id === view.orderSel, cells: [`<span class="strong">${ordNo(o.id)}</span>`, esc(farmer ? o.store_name : o.farmer_name), day(o.created), peso(o.total), esc(o.fulfillment), orderBadge(o)] })), { empty: "No orders here.", emptyIcon: "cart" })) +
+    (selected ? trackingCard(selected) : card("Order Tracking", empty("Select an order to see its progress.", "truck"))) + `</div>`;
+};
+function flowFor(o) {
+  const d = o.fulfillment === "Delivery";
+  return [["Submitted", "Order placed"], ["Confirmed", "Processing"], ["Ready", d ? "Picked & packed" : "Ready for pickup"], ...(d ? [["Dispatched", "Out for delivery"]] : []), ["Completed", d ? "Delivered" : "Picked up"]];
+}
+function trackingCard(o) {
+  const ev = {}; (o.events || []).forEach((e) => { if (!ev[e.status]) ev[e.status] = e; });
+  const flow = flowFor(o);
+  const idx = flow.findIndex(([s]) => s === o.status);
+  let steps = flow.map(([s, label], i) => {
+    const done = o.status !== "Cancelled" ? i <= idx : !!ev[s];
+    const e = ev[s];
+    const cls = done ? (i === idx && o.status !== "Completed" ? "done current" : "done") : "pending";
+    const extra = s === "Dispatched" && o.courier ? ` · ${esc(o.courier)}` : "";
+    return `<div class="step ${cls}"><span class="b">${done ? icon("check") : ""}</span><div><strong>${esc(label)}</strong><span>${e ? stamp(e.created) + extra : "Pending"}</span></div></div>`;
+  }).join("");
+  if (o.status === "Cancelled") { const c = ev.Cancelled || {}; steps += `<div class="step cancel done"><span class="b">${icon("x")}</span><div><strong>Cancelled</strong><span>${stamp(c.created)} · ${esc(c.note || "")}</span></div></div>`; }
+  const farmer = user.role === "farmer", mgr = user.role === "manager";
+  const a = [];
+  if (!farmer) {
+    if (o.status === "Submitted") a.push(btn("Confirm order", "order-do", { cls: "primary", id: o.id, arg: "confirm" }));
+    if (o.status === "Confirmed") a.push(btn(o.fulfillment === "Delivery" ? "Mark packed" : "Mark ready for pickup", "order-do", { cls: "primary", id: o.id, arg: "prepare" }));
+    if (o.status === "Ready" && o.fulfillment === "Delivery") a.push(btn("Record dispatch", "order-dispatch", { cls: "primary", id: o.id, icon: "truck" }));
+    if (o.status === "Ready" && o.fulfillment === "Pickup") a.push(btn("Hand over to customer", "order-handover", { cls: "primary", id: o.id }));
+    if (o.status === "Dispatched") a.push(btn("Confirm delivered", "order-handover", { cls: "primary", id: o.id, icon: "check" }));
+    if (o.status !== "Cancelled") a.push(btn(o.payment_status === "Paid" ? "Mark unpaid" : "Mark paid", "order-pay", { id: o.id, arg: o.payment_status === "Paid" ? "Unpaid" : "Paid" }));
+    if (mgr && o.status === "Completed" && o.lines.some((l) => l.qty > l.returned)) a.push(btn("Record return", "order-return", { id: o.id }));
+  }
+  if (["Submitted", "Confirmed", "Ready", "Dispatched"].includes(o.status) && (!farmer || o.status === "Submitted")) a.push(btn("Cancel order", "order-cancel", { cls: "danger", id: o.id }));
+  const lines = o.lines.map((l) => `<div><span>${num(l.qty)} × ${esc(l.name)}${l.returned ? ` (${num(l.returned)} returned)` : ""}</span><span>${peso(l.qty * l.price)}</span></div>`).join("");
+  return `<section class="card"><div class="cardhead"><div><h2>Order Tracking</h2><p>${ordNo(o.id)} · ${esc(farmer ? o.store_name : o.farmer_name)}</p></div>${orderBadge(o)}</div>
+    <div class="track">${steps}</div>
+    <div class="mini-lines">${lines}<div class="total"><span>Total · ${esc(o.payment_method)} · ${esc(o.payment_status)}</span><span>${peso(o.total)}</span></div></div>
+    <div class="cardbody"><dl class="kv"><dt>Fulfillment</dt><dd>${esc(o.fulfillment)}${o.delivery_eta ? " · due " + dayYear(o.delivery_eta) : ""}</dd><dt>Contact</dt><dd>${esc(o.contact)}</dd>${o.address ? `<dt>Address</dt><dd>${esc(o.address)}</dd>` : ""}${o.vehicle ? `<dt>Vehicle</dt><dd>${esc(o.vehicle)}</dd>` : ""}${o.notes ? `<dt>Notes</dt><dd>${esc(o.notes)}</dd>` : ""}</dl></div>
+    ${a.length ? `<div class="track-actions">${a.join("")}</div>` : ""}</section>`;
+}
+
+/* =====================================================================
+   DELIVERY (Figma "Delivery")
+   ===================================================================== */
+ROUTES.delivery = async () => {
+  if (user.role === "farmer" || user.role === "admin") return go("/dashboard");
+  const list = await api("/deliveries");
+  view.orders = list;
+  const today = todayISO(), month = today.slice(0, 7);
+  const ready = list.filter((o) => o.status === "Ready");
+  const out = list.filter((o) => o.status === "Dispatched");
+  const delayed = out.filter((o) => o.delivery_eta && o.delivery_eta < today);
+  const delivered = list.filter((o) => o.status === "Completed" && (o.completed_at || "").slice(0, 7) === month);
+  const statusOf = (o) => o.status === "Completed" ? badge("Delivered", "ok") : o.status === "Dispatched" ? (o.delivery_eta && o.delivery_eta < today ? badge("Delayed", "bad") : badge("In transit", "info")) : o.status === "Ready" ? badge("For dispatch", "warn") : badge(o.status === "Confirmed" ? "Processing" : "Pending", "neutral");
+  return head("Delivery Management", "Record dispatch details and delivery progress", link("Customer orders", "/orders", "secondary", "cart") + btn("Record dispatch", "dispatch-pick", { cls: "primary", icon: "truck", disabled: !ready.length })) +
+    stats(
+      stat("For Dispatch", num(ready.length), "Packed and ready", "box", "warn"),
+      stat("Out for Delivery", num(out.length), "With delivery staff", "truck", "info"),
+      stat("Delivered", num(delivered.length), "This month", "check"),
+      stat("Delayed Deliveries", num(delayed.length), delayed.length ? "Past expected date" : "None", "alert", delayed.length ? "bad" : "")
+    ) +
+    card("Deliveries", table(["Delivery #", "Order #", "Customer", "Address", "Delivery staff", "Dispatched", "Status", ""], list.map((o) => [
+      `<span class="strong">${dlvNo(o.id)}</span>`, `<a href="#/orders/${o.id}">${ordNo(o.id)}</a>`, esc(o.farmer_name), esc(o.address || "—"), o.courier ? esc(o.courier) + (o.vehicle ? `<small>${esc(o.vehicle)}</small>` : "") : `<span style="color:var(--faint)">Unassigned</span>`,
+      o.dispatched_at ? stamp(o.dispatched_at) : "—", statusOf(o),
+      `<div class="rowactions">${o.status === "Ready" ? btn("Dispatch", "order-dispatch", { cls: "primary sm", id: o.id }) : o.status === "Dispatched" ? btn("Delivered", "order-handover", { cls: "secondary sm", id: o.id }) : ""}</div>`]),
+      { empty: "No delivery orders yet.", emptyIcon: "truck" }));
+};
+function dispatchDialog(o, readyList) {
+  openDialog("Record dispatch", `${readyList ? sel("Order", "order_id", readyList.map((r) => [r.id, `${ordNo(r.id)} · ${r.farmer_name} · ${r.address}`])) : `<p class="note-box">${ordNo(o.id)} · ${esc(o.farmer_name)} · ${esc(o.address)}</p>`}
+    <div class="row2">${fld("Delivery staff / courier", "courier", "", "text", 'required placeholder="e.g. M. Flores"')}${fld("Vehicle / plate", "vehicle", "", "text", 'placeholder="Optional"')}</div>
+    ${fld("Expected delivery date", "delivery_eta", todayISO(), "date")}`, null, { form: "dispatch", id: o ? o.id : "", submit: "Dispatch order" });
+}
+
+/* =====================================================================
+   DEMAND FORECAST (Figma "Demand Forecast")
+   ===================================================================== */
+ROUTES.forecast = async () => {
+  if (user.role === "farmer" || user.role === "admin") return go("/dashboard");
+  const f = await api("/forecast");
+  view.forecast = f;
+  const mgr = user.role === "manager";
+  return head("Demand Forecasting", "Analyze sales history and seasonal product demand",
+      btn("Export forecast", "export-forecast", { icon: "down" }) + (mgr ? btn("Generate purchase order", "forecast-po", { cls: "primary", icon: "clip", disabled: !f.stats.suggested }) : "")) +
+    stats(
+      stat("Products Analyzed", num(f.stats.analyzed), "Using the last 90 days of sales", "box"),
+      stat("High-Demand Items", num(f.stats.high), "Stock will not cover next month", "trend", f.stats.high ? "bad" : ""),
+      stat("Suggested Orders", num(f.stats.suggested), "Ready for procurement", "clip", "info"),
+      stat("Overstock Risk", num(f.stats.overstock), "Slow-moving products", "layers", f.stats.overstock ? "warn" : "")
+    ) +
+    `<div class="grid-wide">` +
+    card("Demand Forecast & Procurement Recommendations", table(["Product", "Category", "Avg monthly sales ", "Forecast (next month) ", "Current stock ", "On order ", "Suggested order ", "Demand"], f.items.map((x) => [
+      `<span class="strong">${esc(x.name)}</span><small>${esc(x.supplier || "No supplier")}</small>`, esc(x.category), `${num(x.avg_monthly)} ${esc(x.unit)}`, `${num(x.forecast)} ${esc(x.unit)}`, num(x.available), num(x.incoming),
+      x.suggested ? `<span class="strong">${num(x.suggested)} ${esc(x.unit)}</span>` : "None", demandBadge(x.demand)]))) +
+    card("Seasonal Demand Outlook", `<div class="list outlook">${f.categories.map((c) => `<div class="item"><div><div class="t">${esc(c.category)}</div><small>${num(c.last30)} sold in the last 30 days · forecast ${num(c.forecast)}</small></div>${badge(c.trend, c.trend === "Rising" ? "bad" : c.trend === "Falling" ? "info" : "ok")}</div>`).join("")}</div><div class="cardbody"><p class="fineprint">${esc(f.method)}</p></div>`, "", "Based on sales history by category") +
+    `</div>`;
+};
+
+/* =====================================================================
+   REPORTS (Figma "Reports & Analytics")
+   ===================================================================== */
+ROUTES.reports = async () => {
+  if (!["manager", "admin"].includes(user.role)) return go("/dashboard");
+  const r0 = view.report || { start: addDays(-89), end: todayISO(), category: "" };
+  view.report = r0;
+  const q = `?start=${r0.start}&end=${r0.end}&category=${encodeURIComponent(r0.category)}`;
+  const [r, fc] = await Promise.all([api("/reports" + q), user.role === "manager" ? api("/forecast").catch(() => null) : Promise.resolve(null)]);
+  const procured = r.procurement.reduce((s, x) => s + x.value, 0);
+  const received = r.procurement.find((x) => x.status === "Received");
+  const orders = r.orders.reduce((s, x) => s + x.count, 0);
+  const completed = (r.orders.find((x) => x.status === "Completed") || {}).count || 0;
+  const statusLabel = { Submitted: "Pending", Confirmed: "Processing", Ready: "Ready", Dispatched: "Out for delivery", Completed: "Completed", Cancelled: "Cancelled" };
+  return head("Reports & Analytics", "Inventory, sales, procurement and supplier reports", btn("Export report", "export-report", { cls: "primary", icon: "down" })) +
+    `<section class="card"><form class="toolbar" data-form="report" style="padding-top:16px;align-items:end">${fld("From", "start", r0.start, "date")}${fld("To", "end", r0.end, "date")}${sel("Category", "category", [["", "All categories"], ...r.categories.map((c) => [c, c])], r0.category)}<button class="btn secondary" type="submit">${icon("filter")}Apply</button></form></section>` +
+    stats(
+      stat("Sales Report", pesoShort(r.sales), `${dayYear(r.start)} – ${dayYear(r.end)}`, "chart"),
+      stat("Procurement Report", pesoShort(procured), `${received ? received.count : 0} POs received`, "clip", "info"),
+      stat("Inventory Report", `${num(r.inventory.length)} items`, `${pesoShort(r.stock_value)} stock value`, "layers"),
+      stat("Order Fulfilment", orders ? Math.round((completed / orders) * 100) + "%" : "—", `${num(completed)} of ${num(orders)} orders completed`, "truck")
+    ) +
+    `<div class="grid-wide">` +
+    card("Monthly Sales vs Procurement", `<div class="chart">${barChart(r.monthly.map((m) => ({ label: m.label, a: m.sales, b: m.procurement })), { money: true, height: 300, label: "Monthly sales and procurement" })}</div>`, `<span class="legend"><span><i style="background:#2e7d32"></i>Sales</span><span><i style="background:#a5d6a7"></i>Procurement</span></span>`, "Last 6 months, all categories") +
+    (fc ? card("Seasonal Demand Outlook", `<div class="list outlook">${fc.items.slice(0, 7).map((x) => `<div class="item"><div class="t">${esc(x.name)}</div>${demandBadge(x.demand)}</div>`).join("")}</div>`, link("Forecast", "/forecast", "ghost"), "Based on sales history and planting season")
+      : card("Sales by category", r.by_category.length ? `<div class="list">${r.by_category.map((c) => `<div class="item"><div><div class="t">${esc(c.category)}</div><small>${num(c.units)} units</small></div><strong>${peso(c.sales)}</strong></div>`).join("")}</div>` : empty("No sales in this range."))) +
+    `</div><div class="grid2">` +
+    card("Top products", table(["Product", "Category", "Units ", "Sales "], r.top_products.map((t) => [esc(t.name), esc(t.category), num(t.units), peso(t.sales)]), { empty: "No completed sales in this range." })) +
+    card("Procurement by status", table(["Status", "POs ", "Ordered ", "Received ", "Value "], r.procurement.map((p) => [poBadge({ status: p.status }), num(p.count), num(p.ordered), num(p.received), peso(p.value)]), { empty: "No purchase orders in this range." })) +
+    `</div><div class="grid2">` +
+    card("Orders by status", table(["Status", "Orders "], r.orders.map((o) => [esc(statusLabel[o.status] || o.status), num(o.count)]), { empty: "No orders in this range." })) +
+    card("Sales by category", table(["Category", "Units ", "Sales "], r.by_category.map((c) => [esc(c.category), num(c.units), peso(c.sales)]), { empty: "No sales in this range." })) +
+    `</div>` +
+    card("Inventory report", table(["Product", "SKU", "Category", "On hand ", "Available ", "Reorder level ", "Stock value ", "Status"], r.inventory.map((l) => [esc(l.name), esc(l.sku), esc(l.category), num(l.on_hand), num(l.available), num(l.threshold), peso(l.on_hand * l.price), stockBadge(l)])));
+};
+
+/* =====================================================================
+   USER MANAGEMENT (Figma "User Management")
+   ===================================================================== */
+ROUTES.users = async () => {
+  const admin = user.role === "admin";
+  if (!admin && user.role !== "manager") return go("/dashboard");
+  const [list, stores] = await Promise.all([api(admin ? "/admin/users" : "/staff"), admin ? api("/admin/stores") : Promise.resolve([])]);
+  view.stores = stores;
+  const storeName = Object.fromEntries(stores.map((s) => [s.id, s.name]));
+  const roles = [...new Set(list.map((u) => u.role))];
+  return head("User Management", admin ? "Manage accounts, roles and access permissions across all stores" : "Manage staff accounts, roles and access permissions", btn("Add user", "user-new", { cls: "primary", icon: "plus" })) +
+    stats(
+      stat("Total Users", num(list.length), admin ? "Registered accounts" : "Accounts at your store", "users"),
+      stat("Active Users", num(list.filter((u) => u.active).length), "Currently enabled", "check"),
+      stat("Disabled Accounts", num(list.filter((u) => !u.active).length), "Access removed", "x", list.some((u) => !u.active) ? "bad" : ""),
+      stat("Roles", num(roles.length), "Role-based access", "ucog", "info")
+    ) +
+    `<div class="grid-main">` +
+    card("Accounts", table(["Name", "Email", "Role", ...(admin ? ["Store"] : []), "Status", ""], list.map((u) => [
+      `<span class="strong">${esc(u.name)}</span>`, esc(u.email), esc(ROLE[u.role] || u.role), ...(admin ? [esc(storeName[u.store_id] || "—")] : []), u.active ? badge("Active", "ok") : badge("Disabled", "bad"),
+      `<div class="rowactions">${u.id !== user.id && (admin || u.role === "staff") ? btn(u.active ? "Disable" : "Enable", "user-toggle", { cls: u.active ? "danger sm" : "secondary sm", id: u.id, arg: u.active ? 0 : 1 }) : ""}</div>`]))) +
+    card("Role permissions", `<div class="list">${[
+      ["Platform admin", "Stores, all user accounts, platform reports and activity log"],
+      ["Store manager", "Products, stock adjustments, suppliers, purchase orders, orders, delivery, forecast, reports and staff"],
+      ["Store staff", "Process orders and deliveries, receive purchase orders, view stock and forecast"],
+      ["Farmer", "Browse store catalogs, place and cancel orders, track deliveries"]].map(([r, d]) => `<div class="item"><div><div class="t">${r}</div><small>${d}</small></div></div>`).join("")}</div>`) +
+    `</div>`;
+};
+function userDialog() {
+  const admin = user.role === "admin";
+  const stores = (view.stores || []).filter((s) => s.active);
+  openDialog("Add user", `${fld("Full name", "name", "", "text", "required")}${fld("Email", "email", "", "email", "required")}
+    ${fld("Temporary password", "password", "", "password", 'minlength="12" required placeholder="At least 12 characters"')}
+    ${admin ? `<div class="row2">${sel("Role", "role", [["staff", "Store staff"], ["manager", "Store manager"], ["farmer", "Farmer"], ["admin", "Platform admin"]], "staff")}${sel("Store (staff and managers)", "store_id", [["", "— No store —"], ...stores.map((s) => [s.id, s.name])], (stores[0] || {}).id || "")}</div>` : `<p class="note-box">The account is created as store staff at ${esc(user.store_name || "your store")}.</p>`}`,
+    null, { form: "user", submit: "Create account" });
+}
+
+/* =====================================================================
+   STORES (farmer directory / admin management / manager settings)
+   ===================================================================== */
+ROUTES.stores = async () => {
+  if (user.role === "admin") {
+    const list = await api("/admin/stores");
+    view.stores = list;
+    return head("Stores", "Agricultural stores on the platform", btn("Add store", "store-new", { cls: "primary", icon: "plus" })) +
+      card("All stores", table(["Store", "Location", "Contact", "Hours", "Status", ""], list.map((s) => [`<span class="strong">${esc(s.name)}</span>`, esc(s.location), esc(s.contact || "—"), esc(s.hours || "—"), s.active ? badge("Active", "ok") : badge("Disabled", "bad"),
+        `<div class="rowactions">${btn("Edit", "store-edit", { cls: "ghost sm", id: s.id })}${btn(s.active ? "Disable" : "Enable", "store-toggle", { cls: s.active ? "danger sm" : "secondary sm", id: s.id, arg: s.active ? 0 : 1 })}</div>`])));
+  }
+  const list = await api("/stores");
+  return head("Partner Stores", "Agricultural stores you can order from") +
+    `<div class="storecards">${list.map((s) => `<section class="card pad"><div style="display:flex;gap:12px;align-items:center"><span class="logo-mark">${icon("store")}</span><div><h2>${esc(s.name)}</h2><small class="fineprint">${num(s.products)} products</small></div></div>
+      <dl class="kv" style="margin:14px 0"><dt>Location</dt><dd>${esc(s.location)}</dd><dt>Contact</dt><dd>${esc(s.contact || "—")}</dd><dt>Hours</dt><dd>${esc(s.hours || "—")}</dd></dl>${user.role === "farmer" ? link("Shop this store", "/shop?store=" + s.id, "primary block") : ""}</section>`).join("")}</div>`;
+};
+function storeDialog(s) {
+  const isNew = !s; s = s || { name: "", location: "", contact: "", hours: "" };
+  openDialog(isNew ? "Add store" : "Edit store", `${fld("Store name", "name", s.name, "text", "required")}${fld("Location", "location", s.location, "text", "required")}<div class="row2">${fld("Contact number", "contact", s.contact)}${fld("Opening hours", "hours", s.hours)}</div>`, null, { form: "store-admin", id: isNew ? "" : s.id });
+}
+ROUTES.store = async () => {
+  if (user.role !== "manager") return go("/dashboard");
+  const s = await api("/store");
+  return head("Store Settings", "Your store's details as farmers see them") +
+    `<section class="card pad" style="max-width:720px"><form class="form" data-form="store-self" novalidate>${fld("Store name", "name", s.name, "text", "required")}${fld("Location", "location", s.location, "text", "required")}<div class="row2">${fld("Contact number", "contact", s.contact)}${fld("Opening hours", "hours", s.hours)}</div><p class="error" data-error></p><div><button class="btn primary" type="submit">Save changes</button></div></form></section>`;
+};
+
+/* =====================================================================
+   SHOP, PRODUCT, CART (farmer)
+   ===================================================================== */
+ROUTES.shop = async (parts, q) => {
+  const storeId = q.get("store") || "", cat = q.get("cat") || "", term = q.get("q") || "";
+  const base = `/listings?store_id=${encodeURIComponent(storeId || 0)}`;
+  const [items, all, stores] = await Promise.all([api(`${base}&category=${encodeURIComponent(cat)}&q=${encodeURIComponent(term)}`), api(base), api("/stores")]);
+  const cats = [...new Set(all.map((x) => x.category))].sort();
+  const qs = (o) => "/shop?" + new URLSearchParams(Object.entries({ store: storeId, cat, q: term, ...o }).filter(([, v]) => v)).toString();
+  return head("Shop Supplies", "Seeds, fertilizers, tools and crop protection from partner stores", user.role === "farmer" ? link(`Cart (${cart.reduce((s, x) => s + x.qty, 0)})`, "/cart", "primary", "cart") : "") +
+    `<section class="card"><div class="toolbar" style="padding-top:16px">${sel("Store", "store", [["", "All stores"], ...stores.map((s) => [s.id, s.name])], storeId, 'data-shop="store"')}
+      <label class="field">Search<input type="search" name="q" value="${esc(term)}" placeholder="Product name or SKU" data-shop="q"></label></div>
+      <div class="toolbar"><div class="tabs">${["", ...cats].map((c) => `<a class="tab ${c === cat ? "active" : ""}" href="#${esc(qs({ cat: c }))}">${esc(c || "All")}</a>`).join("")}</div></div></section>` +
+    (items.length ? `<div class="shopgrid">${items.map(productCard).join("")}</div>` : `<section class="card">${empty("No products match your search.")}</section>`);
+};
+function productCard(l) {
+  const out = l.available <= 0;
+  return `<article class="pcard"><div class="art" data-go="/product/${l.id}">${icon(catIcon(l.category))}</div><div class="body">
+    <div class="meta">${esc(l.category)} · ${esc(l.store_name)}</div><h3 data-go="/product/${l.id}">${esc(l.name)}</h3>
+    <div class="price">${peso(l.price)} <small>/ ${esc(l.unit)}</small></div>
+    <div class="foot">${out ? badge("Out of stock", "bad") : l.available <= 5 ? badge(`Only ${num(l.available)} left`, "warn") : badge(`${num(l.available)} available`, "ok")}
+    ${user.role === "farmer" ? btn("Add", "cart-add", { cls: "primary sm", id: l.id, icon: "plus", disabled: out }) : ""}</div></div></article>`;
+}
+ROUTES.product = async (parts) => {
+  const l = await api("/listings/" + parts[0]);
+  view.listing = l;
+  const farmer = user.role === "farmer";
+  return head(l.name, `${l.category} · ${l.store_name}`, link("Back to shop", "/shop?store=" + l.store_id, "secondary"), `<a class="crumb" href="#/shop">← Shop</a>`) +
+    `<div class="grid-main"><section class="card pad"><div class="grid2"><div class="detail-art">${icon(catIcon(l.category))}</div><div class="form">
+      <div style="font-size:28px;font-weight:700;color:var(--g800)">${peso(l.price)} <small class="fineprint">per ${esc(l.unit)}</small></div>
+      <div>${l.available > 0 ? badge(`${num(l.available)} available`, "ok") : badge("Out of stock", "bad")} <span class="fineprint">SKU ${esc(l.sku)}</span></div>
+      <p style="color:var(--text2)">${esc(l.description || "No description yet.")}</p>
+      ${farmer ? `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span class="qty"><button type="button" data-act="qty" data-arg="-1" aria-label="Less">−</button><input id="pqty" type="number" min="1" max="${l.available}" value="1" aria-label="Quantity"><button type="button" data-act="qty" data-arg="1" aria-label="More">+</button></span>
+      ${btn("Add to cart", "cart-add", { cls: "primary", id: l.id, icon: "cart", disabled: l.available <= 0 })}</div>` : ""}</div></div></section>
+      ${card("Sold by", `<div class="cardbody"><dl class="kv"><dt>Store</dt><dd>${esc(l.store_name)}</dd><dt>Location</dt><dd>${esc(l.store_location)}</dd><dt>Contact</dt><dd>${esc(l.store_contact || "—")}</dd><dt>Hours</dt><dd>${esc(l.store_hours || "—")}</dd></dl></div>`)}</div>` +
+    (l.related.length ? card("More in " + l.category, table(["Product", "Price ", "Available "], l.related.map((r) => ({ go: "/product/" + r.id, cells: [esc(r.name), peso(r.price) + " / " + esc(r.unit), num(r.available)] })))) : "");
+};
+async function addToCart(id, qty) {
+  const l = view.listing && view.listing.id === id ? view.listing : await api("/listings/" + id);
+  if (cart.length && cart[0].store_id !== l.store_id) {
+    if (!confirm(`Your cart has items from ${cart[0].store_name}. Each order comes from one store. Clear the cart and add this item?`)) return;
+    cart = [];
+  }
+  const line = cart.find((x) => x.id === id);
+  const want = (line ? line.qty : 0) + qty;
+  if (want > l.available) return toast(`Only ${l.available} ${l.unit} available.`, true);
+  if (line) line.qty = want; else cart.push({ id: l.id, name: l.name, price: l.price, unit: l.unit, qty, store_id: l.store_id, store_name: l.store_name });
+  saveCart(); toast(`Added ${qty} × ${l.name} to your cart.`);
+  render();
+}
+ROUTES.cart = async () => {
+  if (user.role !== "farmer") return go("/dashboard");
+  const total = cart.reduce((s, x) => s + x.price * x.qty, 0);
+  if (!cart.length) return head("My Cart", "Items you are about to order") + `<section class="card">${empty("Your cart is empty.", "cart")}<div style="text-align:center;padding-bottom:28px">${link("Shop supplies", "/shop", "primary")}</div></section>`;
+  return head("My Cart", `Ordering from ${cart[0].store_name}`, link("Continue shopping", "/shop?store=" + cart[0].store_id, "secondary")) +
+    `<div class="grid-main">` +
+    card("Items", table(["Product", "Price ", "Quantity", "Subtotal ", ""], cart.map((x) => [`<span class="strong">${esc(x.name)}</span><small>${esc(x.unit)}</small>`, peso(x.price),
+      `<span class="qty"><button type="button" data-act="cart-qty" data-id="${x.id}" data-arg="-1" aria-label="Less">−</button><input type="number" value="${x.qty}" readonly aria-label="Quantity"><button type="button" data-act="cart-qty" data-id="${x.id}" data-arg="1" aria-label="More">+</button></span>`,
+      peso(x.price * x.qty), btn("Remove", "cart-rm", { cls: "ghost sm", id: x.id })]))) +
+    `<section class="card"><div class="cardhead"><h2>Checkout</h2><strong>${peso(total)}</strong></div><form class="cardbody form" data-form="checkout" novalidate>
+      ${sel("Fulfillment", "fulfillment", [["Pickup", "Pick up at the store"], ["Delivery", "Deliver to my farm"]], "Pickup")}
+      ${sel("Payment", "payment_method", [["Cash", "Cash on pickup / delivery"], ["Bank transfer", "Bank transfer"]], "Cash")}
+      ${fld("Contact number", "contact", user.phone || "", "tel", "required")}
+      ${area("Delivery address", "address", user.address || "", 'placeholder="Needed for delivery"')}
+      ${area("Notes for the store", "notes", "", 'placeholder="Optional"')}
+      <p class="error" data-error></p><button class="btn primary block" type="submit">Place order · ${peso(total)}</button>
+      <p class="fineprint">Payment is settled with the store. Stock is reserved when you place the order.</p></form></section></div>`;
+};
+
+/* =====================================================================
+   NOTIFICATIONS, PROFILE, ACTIVITY
+   ===================================================================== */
+ROUTES.notifications = async () => {
+  const list = await api("/notifications");
+  return head("Notifications", `${list.filter((n) => !n.read).length} unread`, list.some((n) => !n.read) ? btn("Mark all as read", "notes-read", { icon: "check" }) : "") +
+    `<section class="card">${list.length ? `<div class="list">${list.map((n) => `<div class="item ${n.read ? "" : "unread"}"><div><div class="t">${esc(n.message)}</div><small>${stamp(n.created)}</small></div>${n.read ? "" : badge("New", "ok")}</div>`).join("")}</div>` : empty("No notifications yet.", "bell")}</section>`;
+};
+ROUTES.profile = async () =>
+  head("My Profile", `${ROLE[user.role]}${user.store_name ? " · " + user.store_name : ""}`) +
+  `<div class="grid2"><section class="card pad"><h2 style="margin-bottom:14px">Personal details</h2><form class="form" data-form="profile" novalidate>${fld("Full name", "name", user.name, "text", "required")}${fld("Email", "email_display", user.email, "email", "disabled")}${fld("Phone", "phone", user.phone || "")}${area("Address", "address", user.address || "")}<p class="error" data-error></p><div><button class="btn primary" type="submit">Save profile</button></div></form></section>
+   <section class="card pad"><h2 style="margin-bottom:14px">Change password</h2><form class="form" data-form="password" novalidate>${fld("Current password", "current_password", "", "password", 'autocomplete="current-password" required')}${fld("New password", "new_password", "", "password", 'autocomplete="new-password" minlength="12" required placeholder="At least 12 characters"')}<p class="error" data-error></p><div><button class="btn secondary" type="submit">Update password</button></div><p class="fineprint">You will be signed out and asked to sign in with the new password.</p></form></section></div>`;
+ROUTES.activity = async () => {
+  if (!["manager", "admin"].includes(user.role)) return go("/dashboard");
+  const list = await api("/audit");
+  return head("Activity Log", "Every change recorded in the system, newest first") +
+    card("Recent activity", table(["When", "Who", "Record", "Action", "Details"], list.map((a) => [stamp(a.created), esc(a.actor), `${esc(a.entity)} #${esc(a.ref)}`, esc(a.action), esc(a.reason || "")]), { empty: "No activity yet.", emptyIcon: "list" }));
+};
+
+/* ---------- search: filters rows and cards on the current page ---------- */
+function applySearch(v) {
+  const t = v.trim().toLowerCase();
+  document.querySelectorAll(".main tbody tr, .main .pcard, .main .storecards > .card, .main .list > .item").forEach((el) => { el.hidden = !!t && !el.textContent.toLowerCase().includes(t); });
+}
+
+/* =====================================================================
+   ACTIONS (buttons) and FORMS (submits)
+   ===================================================================== */
+const toCsvBlob = (rows) => new Blob([csv(rows)], { type: "text/csv" });
+const ACTIONS = {
+  close: () => closeDialog(),
+  menu: () => { document.querySelector("#sidebar")?.classList.toggle("open"); document.querySelector(".scrim")?.classList.toggle("open"); },
+  signout: async () => { try { await api("/auth/sign-out", "POST"); } catch { /* already signed out */ } signOutLocal(); cart = []; saveCart(); go("/"); },
+  scroll: (el) => document.getElementById(el.dataset.arg)?.scrollIntoView({ behavior: "smooth" }),
+  demo: async (el) => { const r = await api("/auth/demo-sign-in", "POST", { role: el.dataset.arg }); await startSession(r.token); },
+  "prod-filter": (el) => { view.prodFilter = el.dataset.arg; render(); },
+  "inv-filter": (el) => { view.invFilter = el.dataset.arg; render(); },
+  "po-filter": (el) => { view.poFilter = el.dataset.arg; render(); },
+  "order-filter": (el) => { view.orderFilter = el.dataset.arg; render(); },
+  "order-select": (el) => { view.orderSel = Number(el.dataset.id); if (location.hash !== "#/orders") go("/orders"); else render(); },
+  "product-new": () => productDialog(null),
+  "product-edit": (el) => productDialog(view.products.find((x) => x.id === Number(el.dataset.id))),
+  "export-products": () => saveBlob(toCsvBlob([["SKU", "Product", "Category", "Unit", "Unit price PHP", "On hand", "Available", "Reorder level", "Active"], ...view.products.map((l) => [l.sku, l.name, l.category, l.unit, (l.price / 100).toFixed(2), l.on_hand, l.available, l.threshold, l.active ? "Yes" : "No"])]), "agrigrow-products.csv"),
+  "export-orders": () => saveBlob(toCsvBlob([["Order", "Customer", "Store", "Created", "Status", "Fulfillment", "Payment", "Total PHP"], ...view.orders.map((o) => [ordNo(o.id), o.farmer_name, o.store_name, o.created, o.status, o.fulfillment, o.payment_status, (o.total / 100).toFixed(2)])]), "agrigrow-orders.csv"),
+  "export-forecast": () => saveBlob(toCsvBlob([["Product", "SKU", "Category", "Avg monthly sales", "Forecast next month", "Available", "On order", "Suggested order", "Demand", "Supplier"], ...view.forecast.items.map((x) => [x.name, x.sku, x.category, x.avg_monthly, x.forecast, x.available, x.incoming, x.suggested, x.demand, x.supplier || ""])]), "agrigrow-forecast.csv"),
+  "export-report": async () => { const r = view.report; await download(`/reports/export?start=${r.start}&end=${r.end}&category=${encodeURIComponent(r.category)}`, "agrigrow-sales.csv"); },
+  adjust: async (el) => {
+    if (!view.products || !view.products.length) view.products = await api("/inventory");
+    const id = el.dataset.id;
+    openDialog("Record stock movement", `${sel("Product", id ? "listing_display" : "listing", view.products.map((l) => [l.id, `${l.name} — ${l.available} ${l.unit} available`]), id || "", id ? "disabled" : "")}${id ? `<input type="hidden" name="listing" value="${esc(id)}">` : ""}
+      <div class="row2">${sel("Movement", "direction", [["in", "Stock in (+)"], ["out", "Stock out (−)"]], "in")}${fld("Quantity", "qty", 1, "number", 'min="1" step="1" required')}</div>
+      ${sel("Reason", "reason_kind", ["Stock count correction", "Damaged or spoiled", "Returned to supplier", "Found stock", "Transfer between stores", "Other"], "Stock count correction")}
+      ${fld("Details", "reason", "", "text", 'placeholder="Optional details"')}`, null, { form: "adjust", submit: "Record movement" });
+  },
+  ledger: async (el) => {
+    const l = view.products.find((x) => x.id === Number(el.dataset.id));
+    const rows = await api(`/inventory/${el.dataset.id}/movements`);
+    openDialog(`Stock history · ${l.name}`, table(["When", "Change ", "Type", "Source", "By", "Reason"], rows.map((m) => [stamp(m.created), m.delta > 0 ? "+" + num(m.delta) : num(m.delta), esc(m.kind), esc(m.source), esc(m.actor), esc(m.reason || "")]), { empty: "No movements yet." }),
+      `<button type="button" class="btn secondary" data-act="close">Close</button>`, { wide: true });
+  },
+  "supplier-new": () => supplierDialog(null),
+  "supplier-edit": () => supplierDialog(view.supplier),
+  "po-new": (el) => poDialog({ supplier: el.dataset.arg }),
+  "po-addline": () => {
+    const used = new Set([...document.querySelectorAll("#polines [name=listing_id]")].map((s) => Number(s.value)));
+    const sup = Number(document.querySelector("#modalbody [name=supplier_id]")?.value);
+    const free = view.products.filter((x) => x.active && !used.has(x.id));
+    if (!free.length) return toast("Every product is already on this order.", true);
+    const next = free.find((x) => x.supplier_id === sup) || free[0];
+    document.querySelector("#polines").insertAdjacentHTML("beforeend", poLine(view.products, { listing_id: next.id }));
+    updatePoTotal();
+  },
+  "po-rmline": (el) => { if (document.querySelectorAll("#polines .lineform").length > 1) el.closest(".lineform").remove(); updatePoTotal(); },
+  "po-approve": async (el) => { await api(`/purchase-orders/${el.dataset.id}/approve`, "POST"); toast("Purchase order approved and sent."); render(); },
+  "po-delete": async (el) => { if (!confirm("Delete this draft purchase order?")) return; await api(`/purchase-orders/${el.dataset.id}/cancel`, "POST"); toast("Draft deleted."); go("/purchase-orders"); },
+  "po-receive": () => receiveDialog(view.po),
+  "forecast-po": () => {
+    const sugg = view.forecast.items.filter((x) => x.suggested > 0 && x.supplier_id);
+    if (!sugg.length) return toast("No suggested order has a preferred supplier. Set one on the product first.", true);
+    const sup = sugg[0].supplier_id;
+    return poDialog({ supplier: sup, lines: sugg.filter((x) => x.supplier_id === sup).map((x) => ({ listing_id: x.id, qty: x.suggested, cost: Math.round(x.price * 0.8) })), notes: "Created from the demand forecast." });
+  },
+  "order-do": async (el) => { await api(`/orders/${el.dataset.id}/${el.dataset.arg}`, "POST", {}, idemKey()); toast("Order updated."); render(); },
+  "order-pay": async (el) => { await api(`/orders/${el.dataset.id}/payment`, "POST", { payment_status: el.dataset.arg }, idemKey()); toast(`Marked ${el.dataset.arg.toLowerCase()}.`); render(); },
+  "order-dispatch": (el) => dispatchDialog(view.orders.find((o) => o.id === Number(el.dataset.id))),
+  "dispatch-pick": () => dispatchDialog(null, view.orders.filter((o) => o.status === "Ready")),
+  "order-handover": (el) => { const o = view.orders.find((x) => x.id === Number(el.dataset.id)); openDialog(o.fulfillment === "Delivery" ? "Confirm delivery" : "Hand over order", `<p class="note-box">${ordNo(o.id)} · ${esc(o.farmer_name)} · ${peso(o.total)}. Stock is issued when you confirm.</p>${fld("Notes", "notes", "", "text", 'placeholder="e.g. received by Juan"')}`, null, { form: "handover", id: o.id, submit: "Confirm" }); },
+  "order-cancel": (el) => openDialog("Cancel order", `<p class="note-box">Reserved stock is released back to inventory.</p>${fld("Reason", "reason", "", "text", "required")}`, null, { form: "cancel", id: el.dataset.id, submit: "Cancel order" }),
+  "order-return": (el) => { const o = view.orders.find((x) => x.id === Number(el.dataset.id)); openDialog("Record return", `${sel("Item", "line_id", o.lines.filter((l) => l.qty > l.returned).map((l) => [l.id, `${l.name} (${l.qty - l.returned} returnable)`]))}${fld("Quantity accepted back", "qty", 1, "number", 'min="1" step="1" required')}${fld("Reason", "reason", "", "text", "required")}`, null, { form: "return", id: o.id, submit: "Record return" }); },
+  "user-new": () => userDialog(),
+  "user-toggle": async (el) => { const admin = user.role === "admin"; await api(admin ? `/admin/users/${el.dataset.id}` : `/staff/${el.dataset.id}`, "PATCH", { active: Number(el.dataset.arg) }); toast(el.dataset.arg === "1" ? "Account enabled." : "Account disabled."); render(); },
+  "store-new": () => storeDialog(null),
+  "store-edit": (el) => storeDialog(view.stores.find((s) => s.id === Number(el.dataset.id))),
+  "store-toggle": async (el) => { if (el.dataset.arg === "0" && !confirm("Disable this store? Its staff are signed out and farmers can no longer order from it.")) return; await api(`/admin/stores/${el.dataset.id}`, "PATCH", { active: Number(el.dataset.arg) }); toast("Store updated."); render(); },
+  "cart-add": (el) => addToCart(Number(el.dataset.id), Math.max(1, parseInt(document.querySelector("#pqty")?.value) || 1)),
+  "cart-qty": (el) => { const x = cart.find((c) => c.id === Number(el.dataset.id)); x.qty = Math.max(1, x.qty + Number(el.dataset.arg)); saveCart(); render(); },
+  "cart-rm": (el) => { cart = cart.filter((c) => c.id !== Number(el.dataset.id)); saveCart(); render(); },
+  qty: (el) => { const i = document.querySelector("#pqty"); i.value = Math.max(1, Math.min(Number(i.max) || 999, (parseInt(i.value) || 1) + Number(el.dataset.arg))); },
+  "notes-read": async () => { await api("/notifications/read", "POST"); render(); },
+};
+
+const FORMS = {
+  login: async (d) => { const r = await api("/auth/sign-in", "POST", { email: d.email, password: d.password }); await startSession(r.token); return "nav"; },
+  product: async (d, f) => {
+    const body = { name: d.name, sku: d.sku, category: d.category, unit: d.unit, price: toCents(d.price), threshold: parseInt(d.threshold), description: d.description || "", supplier_id: d.supplier_id ? Number(d.supplier_id) : null };
+    if (isNaN(body.price) || isNaN(body.threshold)) throw new Error("Enter a valid price and reorder level.");
+    if (f.dataset.id) { body.active = f.querySelector("[name=active]").checked ? 1 : 0; await api("/listings/" + f.dataset.id, "PATCH", body); toast("Product updated."); }
+    else { body.opening_stock = parseInt(d.opening_stock) || 0; await api("/listings", "POST", body); toast("Product added."); }
+  },
+  supplier: async (d, f) => {
+    const body = { name: d.name, contact: d.contact || "", phone: d.phone || "", email: d.email || "", address: d.address || "", lead_days: parseInt(d.lead_days) };
+    if (isNaN(body.lead_days)) throw new Error("Enter the lead time in days.");
+    if (f.dataset.id) { body.active = f.querySelector("[name=active]").checked ? 1 : 0; await api("/suppliers/" + f.dataset.id, "PATCH", body); toast("Supplier updated."); return; }
+    const r = await api("/suppliers", "POST", body); toast("Supplier added."); closeDialog(); go("/suppliers/" + r.id); return "nav";
+  },
+  po: async (d, f) => {
+    const lines = [...f.querySelectorAll("#polines .lineform")].map((r) => ({ listing_id: Number(r.querySelector("[name=listing_id]").value), qty: parseInt(r.querySelector("[name=qty]").value), cost: toCents(r.querySelector("[name=cost]").value) }));
+    if (lines.some((l) => !(l.qty > 0) || isNaN(l.cost))) throw new Error("Each item needs a quantity and unit cost.");
+    const p = await api("/purchase-orders", "POST", { supplier_id: Number(d.supplier_id), eta: d.eta, notes: d.notes || "", lines });
+    toast(`${poNo(p.id)} saved as a draft.`); closeDialog(); go("/purchase-orders/" + p.id); return "nav";
+  },
+  receive: async (d, f) => {
+    const lines = [...f.querySelectorAll("[data-line]")].map((r) => { const id = r.dataset.line; return { line_id: Number(id), accepted: parseInt(d["accepted_" + id]) || 0, rejected: parseInt(d["rejected_" + id]) || 0, reason: d["reason_" + id] || "" }; }).filter((l) => l.accepted + l.rejected > 0);
+    if (!lines.length) throw new Error("Enter at least one received quantity.");
+    if (lines.some((l) => l.rejected && !l.reason.trim())) throw new Error("Give a reason for rejected units.");
+    await api(`/purchase-orders/${f.dataset.id}/receipts`, "POST", { lines, lot: d.lot || "", expiry: d.expiry || "" }, idemKey());
+    toast("Receipt posted and stock updated.");
+  },
+  adjust: async (d) => {
+    const qty = parseInt(d.qty);
+    if (!(qty > 0)) throw new Error("Enter a quantity of at least 1.");
+    await api(`/inventory/${d.listing}/adjust`, "POST", { delta: d.direction === "out" ? -qty : qty, reason: d.reason_kind + (d.reason ? ": " + d.reason : "") }, idemKey());
+    toast("Stock movement recorded.");
+  },
+  dispatch: async (d, f) => {
+    const id = f.dataset.id || d.order_id;
+    await api(`/orders/${id}/dispatch`, "POST", { courier: d.courier, vehicle: d.vehicle || "", delivery_eta: d.delivery_eta || "" }, idemKey());
+    toast(`${ordNo(id)} is out for delivery.`);
+  },
+  handover: async (d, f) => { await api(`/orders/${f.dataset.id}/handover`, "POST", { notes: d.notes || "" }, idemKey()); toast("Order completed and stock issued."); },
+  cancel: async (d, f) => { await api(`/orders/${f.dataset.id}/cancel`, "POST", { reason: d.reason }, idemKey()); toast("Order cancelled."); },
+  return: async (d, f) => { await api(`/orders/${f.dataset.id}/return`, "POST", { line_id: Number(d.line_id), qty: parseInt(d.qty), reason: d.reason }, idemKey()); toast("Return recorded and stock updated."); },
+  user: async (d) => {
+    const admin = user.role === "admin";
+    const body = { name: d.name, email: d.email, password: d.password };
+    if (admin) { body.role = d.role; body.store_id = ["manager", "staff"].includes(d.role) ? Number(d.store_id) || null : null; }
+    await api(admin ? "/admin/users" : "/staff", "POST", body); toast("Account created.");
+  },
+  "store-admin": async (d, f) => { const body = { name: d.name, location: d.location, contact: d.contact || "", hours: d.hours || "" }; if (f.dataset.id) await api("/admin/stores/" + f.dataset.id, "PATCH", body); else await api("/admin/stores", "POST", body); toast("Store saved."); },
+  "store-self": async (d) => { await api("/store", "PATCH", { name: d.name, location: d.location, contact: d.contact || "", hours: d.hours || "" }); toast("Store details saved."); },
+  profile: async (d) => { await api("/me", "PATCH", { name: d.name, phone: d.phone || "", address: d.address || "" }); user = await api("/me"); toast("Profile saved."); },
+  password: async (d) => { await api("/auth/change-password", "POST", { current_password: d.current_password, new_password: d.new_password }); signOutLocal(); toast("Password changed. Please sign in again."); go("/login"); return "nav"; },
+  report: async (d) => { view.report = { start: d.start, end: d.end, category: d.category || "" }; },
+  checkout: async (d) => {
+    if (!cart.length) throw new Error("Your cart is empty.");
+    if (d.fulfillment === "Delivery" && !d.address.trim()) throw new Error("Enter a delivery address.");
+    const o = await api("/orders", "POST", { store_id: cart[0].store_id, fulfillment: d.fulfillment, payment_method: d.payment_method, contact: d.contact, address: d.address || "", notes: d.notes || "", lines: cart.map((x) => ({ listing_id: x.id, quantity: x.qty, expected_unit_price: x.price })) }, idemKey());
+    cart = []; saveCart(); toast(`${ordNo(o.id)} placed. The store will confirm it soon.`); go("/orders/" + o.id); return "nav";
+  },
+};
+
+/* ---------- event wiring ---------- */
+document.addEventListener("click", async (ev) => {
+  const actEl = ev.target.closest("[data-act]");
+  const goEl = ev.target.closest("[data-go]");
+  if (actEl && ACTIONS[actEl.dataset.act]) {
+    ev.preventDefault();
+    if (actEl.disabled) return;
+    const lock = actEl.tagName === "BUTTON" && !["close", "menu", "qty", "scroll"].includes(actEl.dataset.act);
+    if (lock) actEl.disabled = true;
+    try { await ACTIONS[actEl.dataset.act](actEl); }
+    catch (err) { toast(err.message, true); }
+    finally { if (lock && actEl.isConnected) actEl.disabled = false; }
+    return;
+  }
+  if (goEl && !ev.target.closest("a")) { ev.preventDefault(); go(goEl.dataset.go); return; }
+  if (ev.target.closest(".nav a") && window.innerWidth <= 900) { document.querySelector("#sidebar")?.classList.remove("open"); document.querySelector(".scrim")?.classList.remove("open"); }
+});
+document.addEventListener("submit", async (ev) => {
+  const f = ev.target.closest("form[data-form]");
+  if (!f || !FORMS[f.dataset.form]) return;
+  ev.preventDefault();
+  const err = f.querySelector("[data-error]"); if (err) err.textContent = "";
+  const invalid = [...f.querySelectorAll("input,select,textarea")].find((i) => !i.disabled && !i.checkValidity());
+  if (invalid) {
+    const label = invalid.closest("label")?.firstChild?.textContent?.trim() || invalid.getAttribute("aria-label") || invalid.name;
+    if (err) err.textContent = `Check “${label}”: ${invalid.validationMessage}`;
+    invalid.focus(); return;
+  }
+  const submit = f.querySelector("[type=submit]"); if (submit) submit.disabled = true;
+  try {
+    const r = await FORMS[f.dataset.form](formData(f), f);
+    if (r !== "nav") { if (dlg.open && dlg.contains(f)) closeDialog(); render(); }
+  } catch (e2) { if (err) err.textContent = e2.message; else toast(e2.message, true); }
+  finally { if (submit && submit.isConnected) submit.disabled = false; }
+});
+document.addEventListener("input", (ev) => {
+  if (ev.target.id === "search") { applySearch(ev.target.value); return; }
+  if (ev.target.closest("#polines")) updatePoTotal();
+});
+document.addEventListener("change", (ev) => {
+  const s = ev.target.dataset && ev.target.dataset.shop;
+  if (s) {
+    const q = new URLSearchParams(location.hash.split("?")[1] || "");
+    if (ev.target.value) q.set(s, ev.target.value); else q.delete(s);
+    if (s === "store") q.delete("cat");
+    go("/shop?" + q.toString());
+    return;
+  }
+  if (ev.target.closest("#polines") && ev.target.name === "listing_id") {
+    const o = ev.target.selectedOptions[0];
+    ev.target.closest(".lineform").querySelector("[name=cost]").value = ((Number(o.dataset.price) * 0.8) / 100).toFixed(2);
+    updatePoTotal();
+  }
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && ev.target.dataset && ev.target.dataset.shop === "q") { ev.preventDefault(); ev.target.dispatchEvent(new Event("change", { bubbles: true })); }
+  if ((ev.key === "Enter" || ev.key === " ") && ev.target.tagName === "TR" && ev.target.classList.contains("clickable")) { ev.preventDefault(); ev.target.click(); }
+});
+
+render();

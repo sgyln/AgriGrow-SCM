@@ -32,9 +32,9 @@ def one(c,q,args=()):
     return dict(r)
 def audit(c,u,scope,entity,ref,action,reason=""):
     c.execute("INSERT INTO audit(store_id,actor,entity,ref,action,reason,created) VALUES(?,?,?,?,?,?,?)",(scope,u["name"],entity,ref,action,reason,now()))
-def move(c,u,l,delta,kind,source,reason=""):
+def move(c,u,l,delta,kind,source,reason="",at=None):
     c.execute("UPDATE listings SET on_hand=on_hand+? WHERE id=?",(delta,l["id"]))
-    c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(l["id"],delta,kind,source,u["name"],reason,now()))
+    c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(l["id"],delta,kind,source,u["name"],reason,at or now()))
 def notify(c,uid,msg): c.execute("INSERT INTO notifications(user_id,message,created) VALUES(?,?,?)",(uid,msg,now()))
 SQLITE_SCHEMA="""
 CREATE TABLE IF NOT EXISTS stores(id INTEGER PRIMARY KEY,name TEXT NOT NULL,location TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,contact TEXT NOT NULL DEFAULT '',hours TEXT NOT NULL DEFAULT '');
@@ -85,22 +85,22 @@ def seed(c):
         (s1,"Negros Seed Cooperative","Elena Gomez",7,"coop@negrosseed.example","034 709 2211","Talisay City"),
         (s2,"Visayas Farm Inputs","Carlo Tan",4,"hello@vfi.example","034 495 3300","Silay City"),
         (s1,"AgriTools Visayas","Paolo Lim",10,"sales@agritools.example","032 255 8800","Mandaue City, Cebu")]]
-    products=[(s1,"SD-001","Hybrid corn seeds","Seeds","bag",75000,120,20,"High-yield yellow hybrid corn, 18 kg bag. Suited for wet and dry season planting.",0),
-        (s1,"FT-002","Complete fertilizer 14-14-14","Fertilizers","50 kg bag",185000,45,15,"Balanced NPK fertilizer for basal application on rice, corn and vegetables.",0),
+    products=[(s1,"SD-001","Hybrid corn seeds","Seeds","bag",75000,34,20,"High-yield yellow hybrid corn, 18 kg bag. Suited for wet and dry season planting.",0),
+        (s1,"FT-002","Complete fertilizer 14-14-14","Fertilizers","50 kg bag",185000,24,15,"Balanced NPK fertilizer for basal application on rice, corn and vegetables.",0),
         (s1,"SD-003","Certified rice seeds","Seeds","20 kg bag",145000,8,15,"PSB-certified inbred rice seeds with 85% minimum germination.",1),
-        (s1,"TL-004","Garden hand sprayer","Tools","piece",42500,35,10,"16-liter knapsack sprayer with adjustable brass nozzle.",3),
+        (s1,"TL-004","Garden hand sprayer","Tools","piece",42500,14,6,"16-liter knapsack sprayer with adjustable brass nozzle.",3),
         (s1,"FT-005","Organic compost","Fertilizers","25 kg bag",35000,6,10,"Vermicompost-based soil conditioner for organic farms.",0),
-        (s1,"IR-006","Drip irrigation kit","Equipment","set",125000,22,5,"Drip line kit covering 500 sq m with filter and connectors.",3),
+        (s1,"IR-006","Drip irrigation kit","Equipment","set",125000,7,3,"Drip line kit covering 500 sq m with filter and connectors.",3),
         (s2,"SG-001","Vegetable seed mix","Seeds","pack",9500,100,10,"Assorted pechay, okra, eggplant and tomato seeds.",2),
         (s2,"FT-007","Organic fertilizer","Fertilizers","bag",55000,30,10,"Chicken-manure based organic fertilizer, 40 kg.",2),
-        (s1,"FT-008","Urea 46-0-0","Fertilizers","50 kg bag",160000,60,20,"Nitrogen top-dress fertilizer for leafy growth.",0),
+        (s1,"FT-008","Urea 46-0-0","Fertilizers","50 kg bag",160000,22,20,"Nitrogen top-dress fertilizer for leafy growth.",0),
         (s1,"CP-009","Herbicide 1 L","Crop protection","bottle",68000,0,8,"Pre-emergence herbicide for rice and corn. Follow label directions.",0),
         (s2,"TL-010","Bolo knife","Tools","piece",38000,14,5,"Hand-forged carbon steel bolo with wooden handle.",2)]
     lids=[]
     for sid,sku,name,cat,unit,price,qty,thr,desc,sup in products:
         lid=insert_id(c,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold,description,supplier_id) VALUES(?,?,?,?,?,?,?,?,?,?)",(sid,sku,name,cat,unit,price,qty,thr,desc,suppliers[sup]))
         lids.append(lid)
-        if qty: c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(lid,qty,"Opening","Opening balance","System","Sample data",stamp(30)))
+        if qty: c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(lid,qty,"Opening","Opening balance","System","Sample data",stamp(200)))
     # Purchase orders: one open with two lines, one received earlier, one draft.
     def make_po(sid,sup,lines,status,eta,days,received=False):
         qty=sum(q for _,q,_ in lines)
@@ -109,9 +109,10 @@ def seed(c):
             line=insert_id(c,"INSERT INTO po_lines(po_id,listing_id,qty,cost,received) VALUES(?,?,?,?,?)",(pid,lid,q,cost,q if received else 0))
             if received:
                 rid=insert_id(c,"INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created,line_id) VALUES(?,?,?,?,?,?,?,?)",(pid,q,0,"LOT-"+str(pid*100+line),"","",stamp(days-3),line))
-                move(c,{"name":"Alex Cruz"},{"id":lid},q,"Receipt",f"REC-{rid}")
+                move(c,{"name":"Alex Cruz"},{"id":lid},q,"Receipt",f"REC-{rid}",at=stamp(days-3))
         return pid
     today=datetime.date.today()
+    stamp_date=lambda d:str(today-datetime.timedelta(days=d))
     make_po(s1,suppliers[1],[(lids[2],50,110000),(lids[0],40,58000)],"Approved",str(today+datetime.timedelta(days=4)),2)
     make_po(s1,suppliers[0],[(lids[1],20,150000),(lids[8],30,130000)],"Received",str(today-datetime.timedelta(days=6)),12,True)
     make_po(s1,suppliers[0],[(lids[4],40,25000)],"Draft",str(today+datetime.timedelta(days=7)),0)
@@ -128,13 +129,36 @@ def seed(c):
         for i,q in items:
             p=products[i]
             c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",(oid,lids[i],p[2],p[1],p[4],q,p[5]))
-            if status=="Completed": move(c,{"name":"Alex Cruz"},{"id":lids[i]},-q,"Issue",f"ORD-{oid}","Handover")
+            if status=="Completed": move(c,{"name":"Alex Cruz"},{"id":lids[i]},-q,"Issue",f"ORD-{oid}","Handover",at=done)
             elif status!="Cancelled": c.execute("UPDATE listings SET reserved=reserved+? WHERE id=?",(q,lids[i]))
         flow=["Submitted","Confirmed","Ready"]+(["Dispatched"] if fulfillment=="Delivery" else [])+["Completed"]
         steps=flow[:flow.index(status)+1] if status in flow else ["Submitted",status]
         for n,st in enumerate(steps):
             c.execute("INSERT INTO order_events(order_id,status,note,actor,created) VALUES(?,?,?,?,?)",(oid,st,"","System",stamp(days,max(0,4-n))))
         return oid
+    # Six months of older sales, each month restocked by a received purchase order,
+    # so reports and the demand forecast have history to work from.
+    import random
+    rng=random.Random(7)
+    sellable=[0,1,2,3,4,5,8]
+    for bucket in range(5,-1,-1):
+        days_in=[d for d in range(15,180,3) if (d-15)//28==bucket]
+        if not days_in: continue
+        season=1.6 if bucket<=1 else 1.0
+        batch=[]
+        for d in days_in:
+            k=rng.choice([1,1,2])
+            picks=rng.sample(sellable,k)
+            items=[(i,max(1,int(rng.choice([1,1,2,2,3,4])*(season if i in (0,1,2,8) else 1)))) for i in picks]
+            batch.append((d,rng.choice([users["farmer"],users["farmer2"]]),items,rng.choice(["Pickup","Pickup","Delivery"])))
+        need={}
+        for _,_,items,_ in batch:
+            for i,q in items: need[i]=need.get(i,0)+q
+        by_supplier={}
+        for i,q in need.items(): by_supplier.setdefault(products[i][9],[]).append((lids[i],q,products[i][5]*8//10))
+        for sup,lines in by_supplier.items():
+            make_po(s1,suppliers[sup],lines,"Received",stamp_date(max(days_in)+1),max(days_in)+5,True)
+        for d,fid,items,ful in batch: make_order(fid,items,ful,"Completed",d,paid=True)
     for days,fid,items,ful in history: make_order(fid,items,ful,"Completed",days,paid=True)
     make_order(users["farmer"],[(1,1)],"Pickup","Submitted",0)
     make_order(users["farmer2"],[(0,2),(8,1)],"Delivery","Confirmed",0)
@@ -875,7 +899,8 @@ def report(c,u,start,end,category):
         record["sales"]=int(record["sales"]); record["units"]=int(record["units"])
     for record in procurement:
         record["ordered"]=int(record["ordered"]); record["received"]=int(record["received"]); record["value"]=int(record["value"] or 0)
-    return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category,"by_category":by_category,"top_products":top,"categories":categories,"stock_value":sum(r["on_hand"]*r["price"] for r in inv)}
+    monthly=monthly_series(c,sid)
+    return {"monthly":monthly,"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category,"by_category":by_category,"top_products":top,"categories":categories,"stock_value":sum(r["on_hand"]*r["price"] for r in inv)}
 @app.get("/api/v1/reports")
 def reports(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends(auth)):
     with authorized_db(u) as c: return report(c,u,start,end,category)
@@ -885,3 +910,68 @@ def export(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends
     stream=io.StringIO(); writer=csv.writer(stream); writer.writerow(["Date","Net sales PHP","Units"])
     for x in r["trend"]:writer.writerow([x["date"],f'{x["sales"]/100:.2f}',x["units"]])
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-sales.csv"})
+
+def month_starts(n=6):
+    today=datetime.date.today(); y,m=today.year,today.month; out=[]
+    for _ in range(n):
+        out.append(datetime.date(y,m,1)); m-=1
+        if m==0: y,m=y-1,12
+    return list(reversed(out))
+def monthly_series(c,sid):
+    """Sales (completed orders) and procurement (accepted receipts at PO cost) per month, last 6 months."""
+    months=month_starts(); first=str(months[0])
+    sales=rows(c,"SELECT substr(o.completed_at,1,7) AS m,SUM((ol.qty-ol.returned)*ol.price) AS v FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND (CAST(? AS BIGINT) IS NULL OR o.store_id=?) AND substr(o.completed_at,1,10)>=? GROUP BY substr(o.completed_at,1,7)",(sid,sid,first))
+    proc=rows(c,"SELECT substr(r.created,1,7) AS m,SUM(r.accepted*pl.cost) AS v FROM receipts r JOIN po_lines pl ON pl.id=r.line_id JOIN pos p ON p.id=r.po_id WHERE (CAST(? AS BIGINT) IS NULL OR p.store_id=?) AND substr(r.created,1,10)>=? GROUP BY substr(r.created,1,7)",(sid,sid,first))
+    s={r["m"]:int(r["v"] or 0) for r in sales}; pr={r["m"]:int(r["v"] or 0) for r in proc}
+    return [{"month":str(m)[:7],"label":m.strftime("%b"),"sales":s.get(str(m)[:7],0),"procurement":pr.get(str(m)[:7],0)} for m in months]
+
+@app.get("/api/v1/movements")
+def store_movements(limit:int=50,u=Depends(auth)):
+    sid=store(u)
+    with authorized_db(u) as c:
+        today=datetime.date.today().isoformat()
+        items=rows(c,"SELECT m.*,l.name AS product,l.sku,l.unit FROM movements m JOIN listings l ON l.id=m.listing_id WHERE l.store_id=? ORDER BY m.id DESC LIMIT ?",(sid,max(1,min(limit,300))))
+        count=c.execute("SELECT COUNT(*) AS n FROM movements m JOIN listings l ON l.id=m.listing_id WHERE l.store_id=? AND substr(m.created,1,10)=?",(sid,today)).fetchone()["n"]
+        return {"items":items,"today":count}
+
+def forecast_rows(c,sid):
+    """Demand forecast per product from the last 90 days of completed sales.
+
+    avg_monthly is the 90-day average per 30 days. The next-month forecast weights the
+    latest 30 days at 50% and the 90-day average at 50%, so a rising season shows up.
+    suggested = forecast + reorder level - available - quantity already on open POs."""
+    today=datetime.date.today()
+    d30=str(today-datetime.timedelta(days=30)); d90=str(today-datetime.timedelta(days=90))
+    sold=rows(c,"SELECT ol.listing_id,SUM(CASE WHEN substr(o.completed_at,1,10)>=? THEN ol.qty-ol.returned ELSE 0 END) AS last30,SUM(ol.qty-ol.returned) AS last90 FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND o.store_id=? AND substr(o.completed_at,1,10)>=? GROUP BY ol.listing_id",(d30,sid,d90))
+    by={r["listing_id"]:r for r in sold}
+    incoming={r["listing_id"]:int(r["n"] or 0) for r in rows(c,"SELECT pl.listing_id,SUM(pl.qty-pl.received) AS n FROM po_lines pl JOIN pos p ON p.id=pl.po_id WHERE p.store_id=? AND p.status IN ('Draft','Approved','Partial') GROUP BY pl.listing_id",(sid,))}
+    out=[]
+    for l in rows(c,"SELECT l.id,l.name,l.sku,l.category,l.unit,l.price,l.threshold,l.on_hand-l.reserved AS available,l.supplier_id,s.name AS supplier FROM listings l LEFT JOIN suppliers s ON s.id=l.supplier_id WHERE l.store_id=? AND l.active=1 ORDER BY l.name",(sid,)):
+        r=by.get(l["id"],{}); last30=int(r.get("last30") or 0); last90=int(r.get("last90") or 0)
+        avg=round(last90/3); fc=round(0.5*last30+0.5*avg)
+        inc=incoming.get(l["id"],0)
+        suggested=max(0,fc+l["threshold"]-l["available"]-inc)
+        if fc==0 and l["available"]>0: level="Low"
+        elif l["available"]+inc<fc: level="High"
+        elif l["available"]>3*max(fc,1) and l["available"]>l["threshold"]*2: level="Overstock risk"
+        elif l["available"]+inc<fc+l["threshold"]: level="Medium"
+        else: level="Low"
+        out.append({**l,"last30":last30,"avg_monthly":avg,"forecast":fc,"incoming":inc,"suggested":suggested,"demand":level})
+    order={"High":0,"Medium":1,"Low":2,"Overstock risk":3}
+    out.sort(key=lambda x:(order[x["demand"]],-x["forecast"]))
+    return out
+
+@app.get("/api/v1/forecast")
+def forecast(u=Depends(auth)):
+    sid=store(u)
+    with authorized_db(u) as c:
+        items=forecast_rows(c,sid)
+        cats={}
+        for x in items:
+            k=cats.setdefault(x["category"],{"category":x["category"],"forecast":0,"last30":0,"avg":0})
+            k["forecast"]+=x["forecast"]; k["last30"]+=x["last30"]; k["avg"]+=x["avg_monthly"]
+        for k in cats.values():
+            k["trend"]="Rising" if k["last30"]>k["avg"]*1.15 else "Falling" if k["last30"]<k["avg"]*0.85 else "Steady"
+        return {"items":items,"categories":sorted(cats.values(),key=lambda k:-k["forecast"]),
+            "stats":{"analyzed":len(items),"high":sum(x["demand"]=="High" for x in items),"suggested":sum(x["suggested"]>0 for x in items),"overstock":sum(x["demand"]=="Overstock risk" for x in items)},
+            "method":"Next month = 50% last 30 days + 50% average month over the last 90 days of completed sales."}
