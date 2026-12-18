@@ -183,17 +183,57 @@ function biReportView(r,f,stores){
   `<div class="bi-page">${biReportHeader(r,f,stores)}<p id="biExportStatus" class="bi-note" role="status">${e(biExportBusy()?"A CSV request is finishing. Exports are available when it completes.":biExportNote)}</p>${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
   <p class="bi-note">Stock accuracy, historical stockout rates, delivery service levels, supplier lead-time performance and forecasts require additional verified records. These metrics are not calculated here.</p></div>`;
 }
+// The manager task queue uses the authorized store order endpoint, not the
+// report's period aggregates. Reject unexpected shapes/scopes rather than
+// presenting a failed or malformed response as an empty queue.
+const biPendingStatuses=["Submitted","Confirmed","Ready"];
+function biManagerOrders(rows){
+ return Array.isArray(rows)&&rows.every(o=>o&&Number.isSafeInteger(o.id)&&o.id>0&&o.store_id===user.store_id&&[...biPendingStatuses,"Completed","Cancelled"].includes(o.status)&&["Unpaid","Paid"].includes(o.payment_status)&&typeof o.created==="string"&&!Number.isNaN(Date.parse(o.created))&&Number.isSafeInteger(o.total)&&o.total>=0)?rows:null;
+}
+function biManagerStock(rows){
+ return Array.isArray(rows)&&rows.every(x=>x&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.name==="string"&&typeof x.unit==="string"&&Number.isSafeInteger(x.available)&&x.available>=0&&Number.isSafeInteger(x.threshold)&&x.threshold>=0)?rows:null;
+}
+function biManagerOpenPO(rows){
+ return Array.isArray(rows)&&rows.every(x=>x&&["Draft","Approved","Partial","Received"].includes(x.status)&&Number.isSafeInteger(x.count)&&x.count>=0)?biSum(rows.filter(x=>["Approved","Partial"].includes(x.status)),"count"):null;
+}
+function biTaskMetric(heading,value,description,target,label){
+ return `<article class="card bi-metric"><p class="bi-metric-label">${e(heading)}</p><strong>${value===null?"Unavailable":fmt(value)}</strong><p class="bi-muted">${e(description)}</p>${btn(label,target,"bi-metric-link")}</article>`;
+}
+function biManagerOverview(r,f,orders){
+ const inventory=biManagerStock(r.inventory);
+ const risks=inventory===null?null:inventory.filter(x=>x.available<=x.threshold).sort((a,b)=>a.available-b.available||a.name.localeCompare(b.name)||a.id-b.id);
+ const queue=biManagerOrders(orders);
+ const pending=queue===null?null:queue.filter(x=>biPendingStatuses.includes(x.status)).sort((a,b)=>b.id-a.id);
+ const open=biManagerOpenPO(r.procurement);
+ const stockPanel=`<section class="card">${biHead("Stock risks","Current available quantity at or below the reorder threshold.",btn("View stock alerts","nav:Stock alerts","secondary"))}
+  ${risks===null?biEmpty("Stock data unavailable","Refresh the overview to try again."):risks.length?`<p class="bi-note">Showing ${fmt(Math.min(5,risks.length))} of ${fmt(risks.length)} stock alerts · lowest availability first</p>${table(["Product","Available","Threshold","Status","Action"],risks.slice(0,5).map(x=>[e(x.name),fmt(x.available)+" "+e(x.unit),fmt(x.threshold)+" "+e(x.unit),pill(biStockStatus(x)),btn("Details","mg-stock:"+x.id,"secondary","Details for "+x.name)]))}`:biEmpty("No stock alerts",inventory.length?"All active listings in scope are above threshold.":"No active listings in this store.")}</section>`;
+ const queuePanel=`<section class="card">${biHead("Store order queue","Current pending orders, regardless of report period.",btn("Open orders","nav:Orders","secondary"))}
+  ${pending===null?biEmpty("Order queue unavailable","Refresh the overview to try again."):pending.length?`<div class="bi-mini-metrics"><div><span>New orders</span><strong>${fmt(pending.filter(x=>x.status==="Submitted").length)}</strong></div><div><span>To prepare</span><strong>${fmt(pending.filter(x=>x.status==="Confirmed").length)}</strong></div><div><span>Ready for handover</span><strong>${fmt(pending.filter(x=>x.status==="Ready").length)}</strong></div></div><p class="bi-note">Showing ${fmt(Math.min(5,pending.length))} of ${fmt(pending.length)} pending orders · most recent references first</p>${table(["Reference","Created","Status","Payment","Total","Action"],pending.slice(0,5).map(x=>[e(orderRef(x.id)),date(x.created),pill(x.status),pill(x.payment_status),money(x.total),btn("View","order:"+x.id,"secondary","View "+orderRef(x.id))]))}`:biEmpty("No pending orders","No orders are currently submitted, confirmed or ready for handover.")}</section>`;
+ const actions='<div class="actions">'+btn("Explore reports","bi-open:sales","secondary")+(state.procurementDraftNotice?"":btn("Create purchase order","newpo"))+'</div>';
+ return title("Store overview","Monitor daily operations and supply chain performance.",actions)+
+  `<div class="bi-page"><div class="bi-scope-bar"><div><strong>${e(biScope(f))}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Report refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>
+  <div class="bi-grid-metrics bi-task-metrics">
+   ${biTaskMetric("Active listings",inventory===null?null:inventory.length,"Current active listing records","nav:Inventory","Open inventory")}
+   ${biTaskMetric("Low-stock listings",risks===null?null:risks.length,"At/below threshold, including zero stock","nav:Stock alerts","View stock alerts")}
+   ${biTaskMetric("Pending orders",pending===null?null:pending.length,"Submitted, confirmed or ready","nav:Orders","Open orders")}
+   ${biTaskMetric("Open purchase orders",open,"Approved or partial · all recorded dates","nav:Purchase orders","Open purchase orders")}
+  </div>
+  <div class="bi-grid-panels bi-task-panels">${stockPanel}${queuePanel}</div>
+  <div class="bi-grid-metrics bi-overview-report-metrics">${biMetric("Net sales",money(r.sales),"Completed line sales less accepted returns","sales")}${biMetric("Orders created",fmt(biSum(r.orders,"count")),"All current statuses of orders created in this period","orders")}</div>
+  <div class="bi-grid-panels"><section class="card">${biHead("Net sales trend","Daily net sales by UTC completion date.",btn("View sales report","bi-open:sales","secondary"))}${biSalesBars(r,8)}</section>${biOrderPanel(r,true)}</div>
+  ${biPurchasePanel(r,true)}
+  ${biMovementPanel(r,true)}
+  <p class="bi-note">Inventory and order queue are current snapshots. Report and queue data are loaded separately and may refresh at different moments. No forecasts or unsupported service-level estimates are shown.</p></div>`;
+}
 function biOverviewView(r,f,orders,stores){
+ if(user.role==="manager")return biManagerOverview(r,f,orders);
  const admin=user.role==="admin", total=biSum(r.orders,"count");
  let blocks="";
  if(admin){
   blocks=stores===null?`<section class="card">${biHead("Store administration","Store status could not be loaded.",btn("Open stores","nav:Stores","secondary"))}${biEmpty("Store information unavailable","Refresh the overview to try again.")}</section>`:`<section class="card">${biHead("Store administration","Current onboarding and activation status.",btn("Open stores","nav:Stores","secondary"))}
     <div class="bi-mini-metrics"><div><span>Registered stores</span><strong>${fmt(stores.length)}</strong></div><div><span>Active</span><strong>${fmt(stores.filter(x=>x.active).length)}</strong></div><div><span>Inactive</span><strong>${fmt(stores.filter(x=>!x.active).length)}</strong></div></div>
     ${stores.length?"":biEmpty("No registered stores","Onboard a store from the Stores workspace.")}</section>`;
- }else{
-  blocks=`<section class="card">${biHead("Store order queue","Current store orders, regardless of overview date range.",btn("Open orders","nav:Orders","secondary"))}
-   ${orders===null?biEmpty("Order queue unavailable","Refresh the overview to try again."):orders.length?`<div class="bi-mini-metrics"><div><span>New orders</span><strong>${fmt(orders.filter(x=>x.status==="Submitted").length)}</strong></div><div><span>To prepare</span><strong>${fmt(orders.filter(x=>x.status==="Confirmed").length)}</strong></div><div><span>Ready for handover</span><strong>${fmt(orders.filter(x=>x.status==="Ready").length)}</strong></div></div>
-   ${table(["Reference","Created","Status","Payment","Total","Action"],orders.slice(0,5).map(x=>[e(orderRef(x.id)),date(x.created),pill(x.status),pill(x.payment_status),money(x.total),btn("View","order:"+x.id,"secondary","View "+orderRef(x.id))]))}`:biEmpty("No store orders","New farmer orders will appear here when placed.")}</section>`;
+
  }
  return title(admin?"Platform overview":"Store overview",admin?"Aggregate performance across the supply chain.":"Monitor daily operations and supply chain performance.",btn("Explore reports","bi-open:sales","secondary"))+
   `<div class="bi-page"><div class="bi-scope-bar"><div><strong>${e(biScope(f,stores))}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>
@@ -214,7 +254,7 @@ async function biScreen(){
  if(currentPage==="Overview"){
   // The aggregate report is essential; store queue or store administration
   // is supplemental, so an independent failure is not represented as zero.
-  const [report,extra]=await Promise.all([api(query),api(user.role==="manager"?"/orders":"/admin/stores").then(biArray).catch(()=>null)]);
+  const [report,extra]=await Promise.all([api(query),api(currentUser.role==="manager"?"/orders":"/admin/stores").then(rows=>currentUser.role==="manager"?rows:biArray(rows)).catch(()=>null)]);
   if(!current())return "";
   if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
   state.biOverviewFilters=filters;

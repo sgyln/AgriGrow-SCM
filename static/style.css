@@ -134,3 +134,6 @@ button:disabled:hover{filter:none}
  .shell .topbar .avatar{display:none}
  .shell .topbar .right button{padding:10px}
 }
+
+/* Reuse the original local AgriGrow sign-in mark across role workspaces. */
+.brand-mark img{display:block;width:29px;height:auto;max-width:100%}

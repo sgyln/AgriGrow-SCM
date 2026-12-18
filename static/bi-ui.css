@@ -54,3 +54,14 @@
 @media(max-width:1250px){.bi-grid-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:1050px){.bi-grid-panels{grid-template-columns:1fr}.bi-filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:460px){.bi-grid-metrics{gap:8px}.bi-page{gap:14px}.bi-metric{padding:13px 10px 8px;gap:7px}.bi-metric strong{font-size:21px}.bi-metric-label,.bi-metric .bi-metric-link{font-size:12px}.bi-metric .bi-muted{font-size:11px}.bi-mini-metrics{gap:6px}.bi-mini-metrics>div{padding:7px}.bi-mini-metrics strong{font-size:17px}.bi-mini-metrics span{font-size:11px}.bi-range-buttons button{flex:1}.bi-filters{grid-template-columns:1fr}.bi-bar-row{grid-template-columns:70px minmax(22px,1fr) 85px;gap:6px}.bi-bar-row strong,.bi-bar-label{font-size:11px}.bi-scope-bar{padding:12px}.bi-section-head button{font-size:13px}}
+
+/* Dashboard task cards and actionable tables precede analytical breakdowns. */
+.bi-task-metrics .bi-metric strong{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.bi-task-panels{grid-template-columns:repeat(2,minmax(0,1fr))}
+.bi-task-panels .tablebox{margin-top:10px}
+.bi-task-panels .tablebox table{min-width:0}
+.bi-task-panels td:first-child{overflow-wrap:anywhere;min-width:92px}
+.bi-task-panels td button{min-height:44px}
+.bi-overview-report-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:1100px){.bi-task-panels{grid-template-columns:1fr}}
+@media(max-width:460px){.bi-task-metrics .bi-metric strong{font-size:20px}}
