@@ -203,3 +203,29 @@ test("uncertain stock adjustment is recoverable from inventory detail",async()=>
  assert.match(markup,/Retry same adjustment/);
  assert.match(markup,/QA correction/);
 });
+
+test("mobile drawer makes background inert and restores its keyboard trigger",async()=>{
+ const h=await harness("staff");
+ const nodes=new Map(), make=()=>{
+   const n=node(),attrs=new Map();n.setAttribute=(k,v)=>attrs.set(k,v);
+   n.removeAttribute=k=>attrs.delete(k);n.attrs=attrs;n.focus=()=>{n.focused=true};return n;
+ };
+ for(const name of ["#sidebar",'[data-act="menu"]',".nav-scrim",".content",".shell .skip-link"])nodes.set(name,make());
+ const sidebar=nodes.get("#sidebar"),close=make(),toggle=nodes.get('[data-act="menu"]');
+ sidebar.querySelector=()=>close;
+ h.context.document.querySelector=s=>nodes.get(s)||null;
+ h.run("setDrawer(true)");
+ assert.equal(sidebar.attrs.get("role"),"dialog");
+ assert.equal(sidebar.attrs.get("aria-modal"),"true");
+ assert.equal(nodes.get(".content").inert,true);
+ assert.equal(nodes.get(".shell .skip-link").inert,true);
+ assert.equal(nodes.get(".nav-scrim").hidden,false);
+ assert.equal(close.focused,true);
+ h.run("setDrawer(false)");
+ assert.equal(sidebar.attrs.has("role"),false);
+ assert.equal(sidebar.attrs.has("aria-modal"),false);
+ assert.equal(nodes.get(".content").inert,false);
+ assert.equal(nodes.get(".shell .skip-link").inert,false);
+ assert.equal(nodes.get(".nav-scrim").hidden,true);
+ assert.equal(toggle.focused,true);
+});
