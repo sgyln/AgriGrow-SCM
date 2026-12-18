@@ -141,11 +141,85 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(page, ref)
         page.reload()
         self.ready(page, ref)
+        page.get_by_role("button", name="Cancel order", exact=True).click()
+        self.ready(page, "Cancel order")
+        page.get_by_label("Reason for cancellation").fill("Synthetic cancellation")
+        page.locator('#ou-operation-form button[type="submit"]').click()
+        self.ready(page, ref)
+        self.expect(page.locator(".ou-detail-top .pill")).to_have_text("Cancelled")
         for name in ("Orders", "Notifications", "Account", "Browse"):
             self.go(page, name, 360)
         page.set_viewport_size({"width": 1440, "height": 900})
         self.expect(page.locator(".farmer-desktop-nav")).to_be_visible()
         self.no_page_overflow(page)
+
+    def test_manager_fulfillment_and_uncertain_return_recovery(self):
+        page = self.start_role("manager", 1024)
+        self.go(page, "Orders", 1024)
+        page.get_by_label("Search orders").fill("ORD-0004")
+        page.get_by_role("button", name="View ORD-0004", exact=True).click()
+        self.ready(page, "ORD-0004")
+
+        def perform(button, heading, notes=None):
+            page.get_by_role("button", name=button, exact=True).click()
+            self.ready(page, heading)
+            if notes is not None:
+                page.locator('[name="notes"]').fill(notes)
+            page.locator('#ou-operation-form button[type="submit"]').click()
+            self.ready(page, "ORD-0004")
+
+        status = page.locator(".ou-detail-top .pill")
+        perform("Confirm order", "Confirm order")
+        self.expect(status).to_have_text("Confirmed")
+        perform("Record payment", "Record payment")
+        self.expect(status).to_have_text("Confirmed")
+        self.expect(page.locator(".ou-detail-right").get_by_text("Paid", exact=True)).to_be_visible()
+        perform("Mark ready", "Prepare order")
+        self.expect(status).to_have_text("Ready")
+        perform("Complete handover", "Complete handover", "Synthetic pickup")
+        self.expect(status).to_have_text("Completed")
+        self.expect(page.locator("#main")).to_contain_text("Synthetic pickup")
+
+        # Let the server commit a real return, then simulate a lost response.
+        # Recovery must remain available even though no units remain eligible.
+        pattern = "**/api/v1/orders/4/return"
+        attempts, first_response = [], []
+        def lose_first_response(route):
+            request = route.request
+            attempts.append((request.headers.get("idempotency-key"), request.post_data))
+            if len(attempts) == 1:
+                first_response.append(route.fetch().status)
+                route.abort()
+            else:
+                route.continue_()
+        page.route(pattern, lose_first_response)
+        page.get_by_role("button", name="Record return for Complete fertilizer 14-14-14").click()
+        self.ready(page, "Record accepted return")
+        page.get_by_label("Accepted quantity").fill("1")
+        page.locator('[name="reason"]').fill("Synthetic inspection")
+        page.locator('#ou-operation-form button[type="submit"]').click()
+        self.ready(page, "ORD-0004")
+        self.expect(page.locator(".ou-recovery")).to_contain_text("Unconfirmed order request")
+        self.expect(page.locator(".ou-returns")).to_have_count(0)
+        self.assertEqual(first_response, [200])
+        page.get_by_role("button", name="Recover record accepted return", exact=True).click()
+        self.ready(page, "Recover record accepted return")
+        self.expect(page.locator(".ou-recovery")).to_contain_text("Synthetic inspection")
+        self.expect(page.locator('[name="reason"]')).to_have_count(0)
+        page.get_by_role("button", name="Retry same request", exact=True).click()
+        self.ready(page, "ORD-0004")
+        self.expect(page.locator(".ou-recovery")).to_have_count(0)
+        self.expect(page.locator(".ou-returns")).to_have_count(0)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(attempts[0][0])
+        self.assertEqual(attempts[0], attempts[1])
+        page.unroute(pattern, lose_first_response)
+        self.go(page, "Inventory", 1024)
+        page.locator('[data-act="mg-stock:2"]').click()
+        self.ready(page, "Complete fertilizer 14-14-14")
+        rows = page.locator("#main tbody tr").filter(has_text="ORD-4")
+        self.expect(rows.filter(has_text="Issue")).to_have_count(1)
+        self.expect(rows.filter(has_text="Return")).to_have_count(1)
 
     def test_manager_workspace_navigation_and_reports(self):
         page = self.start_role("manager", 1440)

@@ -229,3 +229,26 @@ test("mobile drawer makes background inert and restores its keyboard trigger",as
  assert.equal(nodes.get(".nav-scrim").hidden,true);
  assert.equal(toggle.focused,true);
 });
+
+test("order recovery survives status changes without editing the saved payload",async()=>{
+ const h=await harness("manager");
+ h.run('orderUIState().pending["202:handover:"]={orderId:202,operation:"handover",lineId:null,payload:{notes:"QA <unsafe>"},key:"fixture-key"}');
+ const detail=await h.action("order:202");
+ assert.match(detail,/Unconfirmed order request/);
+ assert.match(detail,/Recover complete handover/);
+ assert.doesNotMatch(detail,/data-act="return:/);
+ const recovery=await h.action("transition:202:handover");
+ assert.match(recovery,/Retry same request/);
+ assert.match(recovery,/QA &lt;unsafe&gt;/);
+ assert.doesNotMatch(recovery,/<textarea/);
+ assert.match(await h.action("return:202:501"),/Resolve prior request/);
+ // A fully returned line is still eligible for recovery of its old request.
+ h.run('orderUIState().pending={"202:return:501":{orderId:202,operation:"return",lineId:501,payload:{line_id:501,qty:2,reason:"QA inspection"},key:"fixture-key"}};state.orders.find(o=>o.id===202).lines[0].returned=2;');
+ const returned=h.run('state.orders.find(o=>o.id===202)');
+ h.context.returnedOrder=returned;
+ assert.match(h.run('orderUIDetail(returnedOrder)'),/Recover record accepted return/);
+ assert.match(h.run('orderUIActionScreen(returnedOrder,"return",501)'),/QA inspection/);
+ h.run('user={...user,role:"staff"}');
+ assert.doesNotMatch(h.run('orderUIDetail(returnedOrder)'),/Recover record accepted return/);
+ assert.match(h.run('orderUIActionScreen(returnedOrder,"return",501)'),/Action no longer available/);
+});
