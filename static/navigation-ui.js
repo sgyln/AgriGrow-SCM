@@ -22,7 +22,7 @@ function routePath(){
  else if(["Order detail","Order action"].includes(page))id=state.orderWorkspace?.orderId;
  else if(page==="Order confirmation")id=state.farmer?.confirmation?.id;
  else if(["Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page))id=state.procurementId;
- else if(["Inventory detail","Stock adjustment","Listing detail","Listing form","Supplier detail","Store detail","Store status","Account detail","Account status","Audit detail"].includes(page))id=state.management?.selected;
+ else if(["Inventory detail","Stock adjustment","Listing detail","Listing form","Supplier detail","Supplier form","Store detail","Store status","Account detail","Account status","Audit detail"].includes(page))id=state.management?.selected;
  return "#/"+routeSlug(page)+(Number.isSafeInteger(Number(id))&&Number(id)>0?"/"+Number(id):"");
 }
 function applyRoute(hash){
@@ -45,7 +45,7 @@ function applyRoute(hash){
   if(manager()){
    if(["listing-detail","listing-form"].includes(slug)){if(valid){managementState().selected=id;page="Listing detail";return true}if(slug==="listing-form"){managementState().selected=null;page="Listing form";return true}}
    if(slug==="supplier-detail"&&valid){managementState().selected=id;page="Supplier detail";return true}
-   if(slug==="supplier-form"){managementState().selected=null;page="Supplier form";return true}
+   if(slug==="supplier-form"){managementState().selected=valid?id:null;page=valid?"Supplier detail":"Supplier form";return true}
   }
  }
  if(user.role==="admin"&&slug==="store-form"){page="Stores";return true}

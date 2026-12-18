@@ -5,6 +5,7 @@ const managementPages = new Set(["Inventory","Catalog","Stock alerts","Inventory
 const managementState=()=>state.management||(state.management={filters:{},selected:null,origin:"Inventory"});
 const mgAdjustmentPending=id=>user?.role==="manager"?managementState().adjustments?.[id]:null;
 const mgListingPending=()=>user?.role==="manager"?managementState().listingWrite:null;
+const mgSupplierPending=()=>user?.role==="manager"?managementState().supplierWrite:null;
 const mgWriteDefinitive=err=>Number.isInteger(err.status)&&err.status>=400&&err.status<500&&![408,429].includes(err.status);
 function mgReadCurrent(){
  const captured=state,actor=user,view=page,version=renderId;
@@ -120,25 +121,44 @@ async function mgSettings(){
 }
 const mgSupplierRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["name","contact"])&&(!f.status||String(x.active)===f.status));
 const mgSupplierTable=rows=>table(["Supplier","Contact","Lead time","Status","Action"],rows.map(x=>[e(x.name),e(x.contact||"—"),fmt(x.lead_days)+" days",pill(x.active?"Active":"Inactive"),btn("Details","mg-supplier:"+x.id,"secondary","Details for "+x.name)]));
+const mgSupplierSnapshot=x=>({name:x.name,contact:x.contact??"",lead_days:x.lead_days,active:x.active});
+function mgSupplierWarning(rows){
+ const r=mgSupplierPending();if(!r)return "";
+ const matches=rows.filter(x=>r.id===null?x.name.trim().toLowerCase()===r.payload.name.trim().toLowerCase():x.id===r.id);
+ return `<section class="card fields mg-write-warning"><h2>${r.inFlight?"Supplier submission in progress":r.conflict?"Supplier changed since editing":"Supplier change not confirmed"}</h2>
+ <p role="status">${r.inFlight?"Wait for the server response before making another supplier change.":r.conflict?"Review the current supplier record and reopen the edit form before saving again. Your attempted change was not applied.":"Review current supplier records before another change. Matching values alone do not prove that this request succeeded. Do not automatically resubmit."}</p>
+ ${mgDetails([["Submitted name",e(r.payload.name)],["Submitted contact",e(r.payload.contact||"—")],["Submitted lead time",fmt(r.payload.lead_days)+" days"],["Submitted status",e(r.payload.active===0?"Inactive":"Active")]])}
+ <h3>Current matching records</h3>${matches.length?table(["Supplier","Contact","Lead time","Status"],matches.map(x=>[e(x.name),e(x.contact||"—"),fmt(x.lead_days)+" days",pill(x.active?"Active":"Inactive")])):'<p class="muted">No matching record found.</p>'}
+ ${r.inFlight?"":btn("I reviewed supplier records","mg-supplier-reviewed","secondary")}</section>`;
+}
 async function mgSuppliers(){
  if(!manager())throw Error("Supplier records are available to the store manager.");
- state.suppliers=await api("/suppliers");const rows=state.suppliers,f=mgFilter("suppliers"),visible=mgSupplierRows(rows,f);
- return title("Suppliers","Manage purchasing partners, contacts and lead times.",btn("Add supplier","newsupplier"))+
+ const current=mgReadCurrent(),rows=await api("/suppliers");if(!current())return null;
+ state.suppliers=rows;const f=mgFilter("suppliers"),visible=mgSupplierRows(rows,f);
+ return title("Suppliers","Manage purchasing partners, contacts and lead times.",mgSupplierPending()?"":btn("Add supplier","newsupplier"))+mgSupplierWarning(rows)+
  `<section class="card mg-page">${mgFilterBox("suppliers",mgSearch("Search supplier or contact","q",f.q)+select("Status","status",[["","All statuses"],["1","Active"],["0","Inactive"]],f.status))}${mgTableBox("suppliers",mgSupplierTable(visible),visible.length)}</section>`;
 }
 async function mgSupplierDetail(){
  if(!manager())throw Error("Supplier records are available to the store manager.");
- const m=managementState();state.suppliers=await api("/suppliers");const x=mgId(state.suppliers,m.selected);
+ const current=mgReadCurrent(),selected=managementState().selected,rows=await api("/suppliers");if(!current())return null;
+ state.suppliers=rows;const x=mgId(rows,selected);
  if(!x)throw Error("Supplier not found.");
- state.pos=await api("/purchase-orders");const orders=state.pos.filter(p=>String(p.supplier_id)===String(x.id));
- return mgBack("Suppliers","Suppliers")+title(x.name,"Supplier details",btn("Purchase orders","nav:Purchase orders","secondary"))+
- `<section class="card mg-page"><div class="sectionhead"><h2>Supplier information</h2>${pill(x.active?"Active":"Inactive")}</div>${mgDetails([["Supplier",e(x.name)],["Contact",e(x.contact||"—")],["Lead time",fmt(x.lead_days)+" days"]])}${mgNotice("Editing existing supplier records is not yet supported by the API.")}</section>
+ const purchases=await api("/purchase-orders");if(!current())return null;
+ state.pos=purchases;const orders=purchases.filter(p=>String(p.supplier_id)===String(x.id));
+ const actions=`<div class="actions">${mgSupplierPending()?"":btn("Edit supplier","editsupplier:"+x.id)}${btn("Purchase orders","nav:Purchase orders","secondary")}</div>`;
+ return mgBack("Suppliers","Suppliers")+title(x.name,"Supplier details",actions)+mgSupplierWarning(rows)+
+ `<section class="card mg-page"><div class="sectionhead"><h2>Supplier information</h2>${pill(x.active?"Active":"Inactive")}</div>${mgDetails([["Supplier",e(x.name)],["Contact",e(x.contact||"—")],["Lead time",fmt(x.lead_days)+" days"]])}${mgNotice("Inactive suppliers cannot be selected for new purchase orders. Existing orders retain the supplier reference and show its current name; receiving remains available.")}</section>
  <section class="card mg-page"><h2>Related purchase orders</h2>${table(["PO reference","Product","Expected","Outstanding","Status","Action"],orders.map(p=>[e(poRef(p.id)),e(p.product),e(p.eta),fmt(p.qty-p.received),pill(p.status),btn("Details","po:"+p.id,"secondary")]))}</section>`;
 }
-function mgSupplierForm(){
+async function mgSupplierForm(){
  if(!manager())throw Error("Supplier records are available to the store manager.");
- return mgBack("Suppliers","Suppliers")+title("New supplier","Add a purchasing partner to your store.")+
- `<form class="card mg-page mg-editor" id="mg-supplier-form"><h2>Supplier information</h2>${field("Supplier name","name","text","","required maxlength=500")}${field("Contact details","contact","text","","maxlength=500")}${field("Lead time (days)","lead_days","number","5","required min=0 max=2147483647 step=1")}<div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">Create supplier</button>${mgBack("Cancel","Suppliers")}</div></form>`;
+ if(mgSupplierPending())return title("Review supplier changes","Review supplier records before another submission.",btn("View suppliers","nav:Suppliers","secondary"));
+ const current=mgReadCurrent(),m=managementState(),id=m.selected,edit=id!==null;
+ let x=null;
+ if(edit){const rows=await api("/suppliers");if(!current())return null;state.suppliers=rows;x=mgId(rows,id);if(!x)throw Error("Supplier not found.");}
+ m.supplierExpected=x?mgSupplierSnapshot(x):null;
+ return mgBack("Suppliers","Suppliers")+title(edit?"Edit supplier":"New supplier",edit?"Update the supplier record for your store.":"Add a purchasing partner to your store.")+
+ `<form class="card mg-page mg-editor" id="mg-supplier-form"><h2>Supplier information</h2>${field("Supplier name","name","text",x?.name||"","required maxlength=500")}${field("Contact details","contact","text",x?.contact||"","maxlength=500")}${field("Lead time (days)","lead_days","number",x?.lead_days??5,"required min=0 max=2147483647 step=1")}${edit?select("Supplier status","active",[[1,"Active"],[0,"Inactive"]],x.active)+mgNotice("Setting a supplier inactive prevents new purchase orders; existing orders remain available and display the current supplier name."):""}<div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">${edit?"Save changes":"Create supplier"}</button>${mgBack("Cancel",edit?"Supplier detail":"Suppliers")}</div></form>`;
 }
 const mgStoreRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["name","location","id"])&&(!f.status||String(x.active)===f.status));
 const mgStoreStatus=x=>mgAdminPending("store")?btn("Review earlier change","nav:Stores","secondary"):btn(x.active?"Deactivate":"Activate","storestatus:"+x.id,x.active?"danger":"secondary",(x.active?"Deactivate ":"Activate ")+x.name);
@@ -318,7 +338,11 @@ function mgRefresh(kind){
 }
 async function managementAction(op,val,other){
  if(await mgAdminAction(op,val))return true;
- const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form"};
+ const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form","editsupplier":"Supplier form"};
+ if(op==="mg-supplier-reviewed"){
+  if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierPending()||mgSupplierPending().inFlight)throw Error("Review supplier records first.");
+  delete managementState().supplierWrite;await render(true);return true;
+ }
  if(op==="mg-listing-reviewed"){
   if(!manager()||!["Catalog","Listing detail"].includes(page)||!mgListingPending()||mgListingPending().inFlight)throw Error("Review the catalog first.");
   delete managementState().listingWrite;await render(true);return true;
@@ -334,7 +358,7 @@ async function managementAction(op,val,other){
  }
  if(!(op in moves))return false;
  if(["mg-stock","mg-listing","ledger"].includes(op)&&!mgIsStore())throw Error("Store access is required.");
- if(["edit","newlisting","adjust","newsupplier","mg-supplier"].includes(op)&&!manager())throw Error("Store manager access is required.");
+ if(["edit","newlisting","adjust","newsupplier","editsupplier","mg-supplier"].includes(op)&&!manager())throw Error("Store manager access is required.");
  if(op==="mg-store"&&user.role!=="admin")throw Error("Platform administrator access is required.");
  if(op==="mg-account"&&!["manager","admin"].includes(user.role))throw Error("Account management access is required.");
  if(op==="mg-audit"&&!["manager","admin"].includes(user.role))throw Error("Audit access is required.");
@@ -388,10 +412,32 @@ function managementBind(){
   }
  });
  const supplierForm=main.querySelector("#mg-supplier-form");
- mgForm(supplierForm,async(v,current)=>{
-  const m=managementState(),result=await api("/suppliers","POST",{name:v.name,contact:v.contact,lead_days:Number(v.lead_days)});
-  if(current()){m.selected=result.id;page="Supplier detail";toast("Supplier created");await render(true);}
- });
+ if(supplierForm){
+  const m=managementState(),id=m.selected,edit=id!==null,expected=m.supplierExpected,captured=state,actor=user;
+  supplierForm.addEventListener("submit",async ev=>{
+   ev.preventDefault();const b=supplierForm.querySelector('button[type="submit"]'),err=supplierForm.querySelector("[data-mg-error]");
+   const same=()=>state===captured&&user===actor&&manager();
+   if(!same()||!supplierForm.isConnected||page!=="Supplier form"||m.selected!==id||b.disabled||mgSupplierPending()||!supplierForm.reportValidity()||(edit&&!expected))return;
+   const v=Object.fromEntries(new FormData(supplierForm)),lead_days=Number(v.lead_days),name=v.name.trim(),contact=v.contact.trim(),active=Number(v.active);
+   if(!name||name.length>500||contact.length>500||!Number.isSafeInteger(lead_days)||lead_days<0||lead_days>2147483647||(edit&&![0,1].includes(active))){err.textContent="Enter valid supplier details and a whole non-negative lead time.";return;}
+   const payload=edit?{name,contact,lead_days,active,expected}:{name,contact,lead_days};
+   const r={id,payload,inFlight:true};m.supplierWrite=r;
+   const controls=[...supplierForm.elements];controls.forEach(c=>c.disabled=true);err.textContent="";
+   try{
+    const result=await api(edit?"/suppliers/"+id:"/suppliers",edit?"PATCH":"POST",payload);if(!same())return;
+    if(!Number.isSafeInteger(result?.id)||result.id<=0||(edit&&result.id!==id))throw Error("Supplier response could not be confirmed.");
+    delete m.supplierWrite;toast(edit?"Supplier updated":"Supplier created");
+    if(supplierForm.isConnected&&page==="Supplier form"&&m.selected===id){m.selected=result.id;page="Supplier detail";await render(true);}
+    else if(["Suppliers","Supplier detail","Supplier form"].includes(page))await render(true);
+   }catch(ex){
+    if(!same())return;r.inFlight=false;
+    if(mgWriteDefinitive(ex)&&ex.status!==409){delete m.supplierWrite;if(supplierForm.isConnected){err.textContent=ex.message;controls.forEach(c=>c.disabled=false);}else if(["Suppliers","Supplier detail","Supplier form"].includes(page))await render(true);return;}
+    r.conflict=edit&&ex.status===409;
+    toast(r.conflict?"Supplier changed. Review the current supplier record.":"Supplier change not confirmed. Review supplier records.");
+    if(page==="Supplier form"){page="Suppliers";await render(true);}else if(["Suppliers","Supplier detail"].includes(page))await render(true);
+   }
+  });
+ }
  const f=main.querySelector("#mg-adjust-form");if(!f)return;
  const m=managementState(),x=mgId(state.inventory,m.selected);
  const preview=f.querySelector("#mg-adjust-preview");
