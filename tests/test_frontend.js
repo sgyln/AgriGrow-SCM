@@ -21,6 +21,7 @@ const completed={...order,id:202,status:"Completed",completed_at:date,payment_st
 const store={id:1,name:"QA Store",location:"Bacolod",active:1};
 const account={id:3,name:"QA Staff",email:"staff@example.invalid",role:"staff",store_id:1,active:1};
 const audit={id:701,entity:"Inventory",ref:101,actor:"QA manager",created:date,action:"Adjusted",reason:"QA reason",store_id:1};
+const movementRows=[{category:"Seeds",unit:"bag",kind:"Receipt",count:2,inbound:7,outbound:0,net:7},{category:"Seeds",unit:"bag",kind:"Issue",count:1,inbound:0,outbound:3,net:-3},{category:"Historic <unsafe>",unit:"pack <unsafe>",kind:"Adjustment",count:2,inbound:2,outbound:2,net:0}];
 const report={sales:25000,trend:[{date:"2026-12-17",sales:25000,units:2}],inventory:[product],orders:[{status:"Ready",count:1},{status:"Completed",count:1}],procurement:[{status:"Partial",count:1,ordered:5,received:2}],low_stock:1,refreshed_at:date};
 function node(){
  const classes=new Set();
@@ -35,7 +36,7 @@ function response(value,status=200){return {ok:status>=200&&status<300,status,js
 async function harness(role){
  const elements=new Map(),storage=new Map(),requests=[];
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
- const fixture={timeoutCheckout:false,suppliers:[{...supplier}],stores:[store],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
+ const fixture={timeoutCheckout:false,movements:movementRows,suppliers:[{...supplier}],stores:[store],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
  async function fetch(url,opts={}){
   const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0],query=Object.fromEntries(new URLSearchParams(String(url).split("?")[1]||""));
   const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body,query});
@@ -63,13 +64,13 @@ async function harness(role){
    return response({...order,id:203,status:"Submitted"});
   }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
-  if(endpoint==="/reports/export"){
+  if(["/reports/export","/reports/export/movements"].includes(endpoint)){
    const result={ok:true,status:200,headers:{get:()=>fixture.invalidCsv?"application/json":"text/csv; charset=utf-8"},blob:async()=>({fixture:true})};
    if(fixture.holdExport){fixture.holdExport=false;return await new Promise(resolve=>fixture.releaseExport=()=>resolve(result));}
    return result;
   }
   if(endpoint==="/reports"){
-   const result=response({...report,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
+   const result=response({...report,movements:fixture.movementMissing?undefined:fixture.movements,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
    if(fixture.holdReport){fixture.holdReport=false;return await new Promise(resolve=>fixture.releaseReport=()=>resolve(result));}
    return result;
   }
@@ -607,4 +608,86 @@ test("supplier uncertain or stale change requires current record review; inactiv
  assert.doesNotMatch(draft,/Supply &lt;unsafe&gt;/);assert.match(draft,/Active vendor/);
  const detail=await h.action("mg-supplier:301");assert.match(detail,/PO-0401/);
  assert.match(detail,/Inactive/);
+});
+
+test("stock movement report preserves grouped units, history labels and verified no-data states",async()=>{
+ const h=await harness("manager");
+ const overview=await h.render("Overview");
+ assert.match(overview,/View movement report/);
+ await h.action("bi-open:movements");
+ assert.equal(h.run("page"),"Reports");
+ let panel=h.context.lastMarkup;
+ assert.match(panel,/Stock movements/);
+ assert.match(panel,/Posted stock ledger entries within the selected UTC dates/);
+ assert.match(panel,/<th scope="col">Entries<\/th>/);
+ assert.match(panel,/<td>Seeds<\/td><td>bag<\/td><td>Issue<\/td><td>1<\/td><td>0<\/td><td>3<\/td><td class="last">-3<\/td>/);
+ assert.match(panel,/Historic &lt;unsafe&gt;/);
+ assert.match(panel,/pack &lt;unsafe&gt;/);
+ assert.match(panel,/Unlike units are not added or converted/);
+ assert.match(panel,/history from inactive listings/);
+ assert.match(panel,/Export movements CSV/);
+ assert.match(panel,/Export sales CSV/);
+ // Historical categories absent from the current inventory can be selected.
+ assert.match(panel,/<option value="Historic &lt;unsafe&gt;"/);
+ h.fixture.movements=[];panel=await h.render("Reports");
+ assert.match(panel,/No matching stock movements/);
+ assert.match(panel,/Export movements CSV/);
+ h.fixture.movementMissing=true;panel=await h.render("Reports");
+ assert.match(panel,/Movement data unavailable/);
+ assert.doesNotMatch(panel,/No matching stock movements|Export movements CSV/);
+ await assert.rejects(h.run('biExport("movements")'),/valid movement data/);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports/export/movements").length,0);
+ h.fixture.movementMissing=false;h.fixture.movements=[{...movementRows[0],net:999}];
+ assert.match(await h.render("Reports"),/Movement data unavailable/);
+ await assert.rejects(h.run('biExport("movements")'),/valid movement data/);
+});
+
+test("movement CSV shares one export lock, uses applied filters, and discards obsolete scope",async()=>{
+ const h=await harness("admin");
+ h.fixture.stores=[store,{id:2,name:"Second store",active:1}];
+ h.run('state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:2};state.biTab="movements"');
+ await h.render("Reports");
+ h.run('document.querySelector("#biReportFilters [name=store_id]").value="1";document.querySelector("#biReportFilters [name=category]").value="Tools"');
+ h.fixture.holdExport=true;
+ const first=h.run('biExport("movements")');await new Promise(setImmediate);
+ assert.equal(h.run("biExportBusy()"),true);
+ assert.equal(h.run(`document.querySelector('[data-act="export"]').disabled`),true);
+ assert.equal(h.run(`document.querySelector('[data-act="bi-movements-export"]').disabled`),true);
+ await h.run("biExport()");
+ await h.run('biExport("movements")');
+ const sent=h.requests.filter(r=>r.endpoint.startsWith("/reports/export"));
+ assert.equal(sent.length,1);
+ assert.equal(sent[0].endpoint,"/reports/export/movements");
+ assert.deepEqual(sent[0].query,{start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:"2"});
+ await h.action("bi-tab:sales");
+ await h.action("bi-tab:movements");
+ assert.match(h.run('document.querySelector("#biBreakdown").innerHTML'),/data-act="bi-movements-export" disabled/);
+ await h.run('biExport("movements")');
+ assert.equal(h.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,1);
+ h.fixture.releaseExport();await first;
+ assert.deepEqual(h.downloads,["agrigrow-movements.csv"]);
+ assert.equal(h.run("biExportBusy()"),false);
+ h.fixture.holdExport=true;
+ const obsolete=h.run("biExport()");await new Promise(setImmediate);
+ h.run('state.biRequestedFilters={...biDefaultFilters(),store_id:1};state.biTab="movements"');
+ const changed=await h.render("Reports");
+ assert.match(changed,/data-act="export" disabled/);
+ assert.match(changed,/data-act="bi-movements-export" disabled/);
+ await h.run('biExport("movements")');
+ assert.equal(h.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,2);
+ h.fixture.releaseExport();await obsolete;
+ assert.deepEqual(h.downloads,["agrigrow-movements.csv"]);
+ assert.equal(h.run("biExportBusy()"),false);
+ assert.equal(h.run(`document.querySelector('[data-act="bi-movements-export"]').disabled`),false);
+ h.fixture.invalidCsv=true;await h.run('biExport("movements")');
+ assert.deepEqual(h.downloads,["agrigrow-movements.csv"]);
+ h.fixture.invalidCsv=false;await h.run('biExport("movements")');
+ assert.deepEqual(h.downloads,["agrigrow-movements.csv","agrigrow-movements.csv"]);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports/export/movements").at(-1).query.store_id,"1");
+ const manager=await harness("manager");
+ await manager.render("Reports");await manager.run('biExport("movements")');
+ assert.equal(Object.hasOwn(manager.requests.find(r=>r.endpoint==="/reports/export/movements").query,"store_id"),false);
+ const staff=await harness("staff");
+ await assert.rejects(staff.action("bi-movements-export"),/unavailable for your role/);
+ assert.equal(staff.requests.filter(r=>r.endpoint==="/reports/export/movements").length,0);
 });

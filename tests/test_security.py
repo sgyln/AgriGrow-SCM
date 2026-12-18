@@ -1,4 +1,6 @@
 """Security and negative-path regression tests. No external database is contacted."""
+import csv
+import io
 import os
 import tempfile
 import unittest
@@ -363,6 +365,111 @@ class SecurityRegressions(unittest.TestCase):
                 with self.subTest(path=path, invalid=invalid):
                     self.assertEqual(self.get(path, "admin", params={"store_id": invalid}).status_code, 422)
             self.assertEqual(self.get(path, "admin", params=[("store_id", stores[0]), ("store_id", stores[1])]).status_code, 422)
+
+    def test_movement_bi_is_scoped_grouped_and_csv_safe(self):
+        # Dedicated synthetic date/category; never mix quantities of unlike
+        # recorded units or expose private ledger source/actor/reason fields.
+        category = "QA stock movement report"
+        day = "2042-05-02"
+        early, late = day + "T00:00:00+00:00", day + "T23:59:59+00:00"
+        before, after = "2042-05-01T23:59:59+00:00", "2042-05-03T00:00:00+00:00"
+        marker = "private movement fixture marker"
+        formula_category, formula_unit = "=QA formula", "@QA unit"
+        with app.db(True) as c:
+            inactive_store = app.insert_id(c, "INSERT INTO stores(name,location,active) VALUES(?,?,0)",
+                                           ("QA historical movements", "Synthetic"))
+
+            def listing(sid, sku, unit, active, events, group=category):
+                lid = app.insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,active) VALUES(?,?,?,?,?,?,?,?)",
+                                    (sid, sku, "QA movement listing", group, unit, 100,
+                                     sum(delta for _, delta, _ in events), active))
+                for kind, delta, timestamp in events:
+                    c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",
+                              (lid, delta, kind, marker, marker, marker, timestamp))
+
+            listing(1, "QA-MOVE-BAG-1", "bag", 1, [
+                ("Adjustment", 5, early), ("Adjustment", -3, late),
+                ("Receipt", 4, early), ("Issue", -2, late), ("Return", 1, early),
+                ("Opening", 100, before), ("Opening", 101, after)])
+            listing(2, "QA-MOVE-BAG-2", "bag", 0, [
+                ("Opening", 20, before), ("Adjustment", 7, early), ("Adjustment", -4, late), ("Issue", -5, late)])
+            listing(2, "QA-MOVE-PACK-2", "pack", 1, [
+                ("Receipt", 11, early), ("Issue", -2, late)])
+            listing(inactive_store, "QA-MOVE-HIST", "bag", 1, [("Opening", 9, early)])
+            listing(1, "QA-MOVE-FORMULA", formula_unit, 1, [("Receipt", 3, early)], formula_category)
+
+        def group(unit, kind, count, inbound, outbound, cat=category):
+            return dict(category=cat, unit=unit, kind=kind, count=count,
+                        inbound=inbound, outbound=outbound, net=inbound-outbound)
+
+        store1 = [
+            group("bag", "Adjustment", 2, 5, 3),
+            group("bag", "Issue", 1, 0, 2),
+            group("bag", "Receipt", 1, 4, 0),
+            group("bag", "Return", 1, 1, 0),
+        ]
+        store2 = [
+            group("bag", "Adjustment", 2, 7, 4),
+            group("bag", "Issue", 1, 0, 5),
+            group("pack", "Issue", 1, 0, 2),
+            group("pack", "Receipt", 1, 11, 0),
+        ]
+        historical = [group("bag", "Opening", 1, 9, 0)]
+        aggregate = [
+            group("bag", "Adjustment", 4, 12, 7),
+            group("bag", "Issue", 2, 0, 7),
+            group("bag", "Opening", 1, 9, 0),
+            group("bag", "Receipt", 1, 4, 0),
+            group("bag", "Return", 1, 1, 0),
+            group("pack", "Issue", 1, 0, 2),
+            group("pack", "Receipt", 1, 11, 0),
+        ]
+        params = {"start": day, "end": day, "category": category}
+        csv_path = "/reports/export/movements"
+        header = ["Category", "Unit", "Movement type", "Entries", "Inbound units", "Outbound units", "Net change"]
+
+        def expect_report(role, query, expected, neutralize=False):
+            response = self.get("/reports", role, params=query)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["movements"], expected)
+            self.assertNotIn(marker, response.text)
+            exported = self.get(csv_path, role, params=query)
+            self.assertEqual(exported.status_code, 200, exported.text)
+            self.assertIn("text/csv", exported.headers["content-type"])
+            self.assertIn("agrigrow-movements.csv", exported.headers["content-disposition"])
+            expected_csv = [header]
+            for row in expected:
+                labels = [row[k] for k in ("category", "unit", "kind")]
+                if neutralize:
+                    labels[:2] = ["'" + value for value in labels[:2]]
+                expected_csv.append(labels + [str(row[k]) for k in ("count", "inbound", "outbound", "net")])
+            self.assertEqual(list(csv.reader(io.StringIO(exported.text))), expected_csv)
+            self.assertNotIn(marker, exported.text)
+
+        expect_report("manager", params, store1)
+        expect_report("manager2", params, store2)
+        expect_report("admin", params, aggregate)
+        for sid, expected in ((1, store1), (2, store2), (inactive_store, historical)):
+            expect_report("admin", {**params, "store_id": sid}, expected)
+        expect_report("admin", {**params, "start": "2042-05-03", "end": "2042-05-03"},
+                      [group("bag", "Opening", 1, 101, 0)])
+        expect_report("admin", {**params, "start": "2042-05-04", "end": "2042-05-04"}, [])
+        expect_report("admin", {**params, "category": "No such movement category"}, [])
+        expect_report("manager", {**params, "category": formula_category},
+                      [group(formula_unit, "Receipt", 1, 3, 0, cat=formula_category)], neutralize=True)
+        for endpoint in ("/reports", csv_path):
+            for role in ("farmer", "farmer2", "staff"):
+                self.assertEqual(self.get(endpoint, role, params=params).status_code, 403)
+            self.assertEqual(self.get(endpoint, None, params=params).status_code, 401)
+            for role in ("manager", "manager2"):
+                for sid in (1, 2, inactive_store):
+                    self.assertEqual(self.get(endpoint, role, params={**params, "store_id": sid}).status_code, 403)
+            self.assertEqual(self.get(endpoint, "admin", params={**params, "store_id": 999999}).status_code, 404)
+            for invalid in ("", "0", "-1", "+1", "01", "1.5", "1 OR 1=1", str(2**31)):
+                self.assertEqual(self.get(endpoint, "admin", params={**params, "store_id": invalid}).status_code, 422)
+            self.assertEqual(self.get(endpoint, "admin", params=[*params.items(), ("store_id", 1), ("store_id", 2)]).status_code, 422)
+            for invalid_range in ({"start": "2042-05-03", "end": day}, {"start": "2042-W18-5"}):
+                self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
     def test_bound_parameters_not_sql_interpolation(self):
         result = self.get("/listings", "farmer", params={"q": "' OR 1=1 --"})

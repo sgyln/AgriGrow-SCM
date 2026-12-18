@@ -718,15 +718,57 @@ class BrowserAcceptance(unittest.TestCase):
         start, end = min(day1, day2), max(day1, day2)
         manager_cents = (one["lines"][0]["qty"]-one["lines"][0]["returned"])*one["lines"][0]["price"]
         second_cents = two["lines"][0]["qty"]*two["lines"][0]["price"]
-        call(manager, "/purchase-orders/1/receipts", "POST",
-             {"accepted": 2, "rejected": 0, "lot": "QA-BI", "reason": "Synthetic BI receipt"})
+        receipt_one = call(manager, "/purchase-orders/1/receipts", "POST",
+                           {"accepted": 2, "rejected": 0, "lot": "QA-BI", "reason": "Synthetic BI receipt"})
         second_po = call(admin, "/purchase-orders", "POST",
                          {"supplier_id": 3, "listing_id": vegetable["id"], "qty": 9,
                           "cost": 5000, "eta": "2027-02-10"}, token=second_token)
         call(admin, f"/purchase-orders/{second_po['id']}/approve", "POST", {}, token=second_token)
-        call(admin, f"/purchase-orders/{second_po['id']}/receipts", "POST",
-             {"accepted": 3, "rejected": 1, "lot": "QA-BI-2", "reason": "Synthetic BI rejected unit"},
-             token=second_token)
+        receipt_two = call(admin, f"/purchase-orders/{second_po['id']}/receipts", "POST",
+                           {"accepted": 3, "rejected": 1, "lot": "QA-BI-2", "reason": "Synthetic BI rejected unit"},
+                           token=second_token)
+
+        # Compute expected movement summaries independently of the reports
+        # endpoint, from the existing scoped stock ledger APIs. This includes
+        # real opening/issue/return/receipt movements, uses their own UTC dates,
+        # and keeps unlike recorded units in separate groups.
+        movement_header = ["Category", "Unit", "Movement type", "Entries",
+                           "Inbound units", "Outbound units", "Net change"]
+        def movement_ledger(p, token=None):
+            entries = []
+            for listing in call(p, "/inventory", token=token):
+                for movement in call(p, f"/inventory/{listing['id']}/movements", token=token):
+                    entries.append((listing, movement))
+            return entries
+
+        first_ledger = movement_ledger(manager)
+        second_ledger = movement_ledger(admin, second_token)
+        for ledger, source, kind, delta in (
+            (first_ledger, f"ORD-{one['id']}", "Issue", -2),
+            (first_ledger, f"ORD-{one['id']}", "Return", 1),
+            (first_ledger, f"REC-{receipt_one['receipt_id']}", "Receipt", 2),
+            (second_ledger, f"ORD-{two['id']}", "Issue", -3),
+            (second_ledger, f"REC-{receipt_two['receipt_id']}", "Receipt", 3),
+        ):
+            self.assertEqual([m["delta"] for _, m in ledger if m["source"] == source and m["kind"] == kind], [delta])
+
+        def movement_rows(entries, begin=start, finish=end, category="Seeds"):
+            groups = {}
+            for listing, movement in entries:
+                if not (begin <= movement["created"][:10] <= finish) or (category and listing["category"] != category):
+                    continue
+                key = (listing["category"], listing["unit"], movement["kind"])
+                count, inbound, outbound, net = groups.get(key, (0, 0, 0, 0))
+                delta = movement["delta"]
+                groups[key] = (count+1, inbound+max(0, delta), outbound+max(0, -delta), net+delta)
+            return [list(key)+[str(n) for n in values] for key, values in sorted(groups.items())]
+
+        first_movements = movement_rows(first_ledger)
+        second_movements = movement_rows(second_ledger)
+        aggregate_movements = movement_rows(first_ledger+second_ledger)
+        self.assertTrue(first_movements and second_movements)
+        self.assertEqual({row[1] for row in movement_rows(first_ledger+second_ledger, "2000-01-01", "2099-12-31")},
+                         {corn["unit"], vegetable["unit"], "20 kg bag"})
 
         def set_filters(p, width, begin, finish, category="Seeds"):
             self.go(p, "Reports", width)
@@ -752,6 +794,31 @@ class BrowserAcceptance(unittest.TestCase):
             with open(download.path(), newline="", encoding="utf-8") as source:
                 return list(csv.reader(source))
 
+        def assert_movements(p, expected):
+            tab(p, "Movements")
+            table_rows = p.locator("#biBreakdown tbody tr")
+            self.expect(p.locator("#biBreakdown")).to_contain_text("Stock movements")
+            if expected:
+                self.expect(table_rows).to_have_count(len(expected))
+                rendered = []
+                for row in table_rows.all():
+                    cells = row.locator("td").all_inner_texts()
+                    self.assertEqual(len(cells), 7)
+                    rendered.append(cells[:3]+[str(int(n.strip().replace(",", "").replace("−", "-"))) for n in cells[3:]])
+                self.assertEqual(rendered, expected)
+            else:
+                self.expect(p.locator("#biBreakdown")).to_contain_text("No matching stock movements")
+            # Aggregate views must not expose source IDs or ledger reasons.
+            self.expect(p.locator("#biBreakdown")).not_to_contain_text("Synthetic BI")
+            button = p.get_by_role("button", name="Export movements CSV", exact=True)
+            self.expect(button).to_be_enabled()
+            with p.expect_download() as info:
+                button.click()
+            download = info.value
+            self.assertEqual(download.suggested_filename, "agrigrow-movements.csv")
+            with open(download.path(), newline="", encoding="utf-8") as source:
+                self.assertEqual(list(csv.reader(source)), [movement_header]+expected)
+
         set_filters(manager, 1024, start, end)
         self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Your store")
         self.expect(manager.locator('#biReportFilters select[name="store_id"]')).to_have_count(0)
@@ -769,6 +836,8 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Seeds")
         self.expect(manager.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
         self.assertEqual(export(manager), expected_manager_csv)
+        assert_movements(manager, first_movements)
+        self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
         manager.locator('#biReportFilters select[name="category"]').select_option(value="Seeds")
 
         tab(manager, "Inventory")
@@ -810,6 +879,7 @@ class BrowserAcceptance(unittest.TestCase):
         # Selecting another store is only a draft filter until Apply. Both tab
         # changes and CSV must continue using the last applied scope.
         store_filter.select_option(value="1")
+        assert_movements(admin, aggregate_movements)
         tab(admin, "Sales")
         self.expect(store_filter).to_have_value("1")
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
@@ -829,8 +899,10 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Seeds", "2", "1", "0"])
         tab(admin, "Purchasing")
         self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Partial", "1", "50", "2", "48"])
+        assert_movements(admin, first_movements)
 
         store_filter.select_option(value="2")
+        assert_movements(admin, first_movements)
         tab(admin, "Orders")
         self.expect(store_filter).to_have_value("2")
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text(store_names["1"])
@@ -847,6 +919,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Seeds", "1", "0", "0"])
         tab(admin, "Purchasing")
         self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Partial", "1", "9", "3", "6"])
+        assert_movements(admin, second_movements)
         # Quick date presets preserve store/category. All dates on this second
         # store still reconcile to the only completed sales fixture there.
         admin.get_by_role("button", name="All dates", exact=True).click()
@@ -857,6 +930,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text("Seeds")
         sales_total(admin, second_cents)
         self.assertEqual(export(admin), expected_second_csv)
+        assert_movements(admin, movement_rows(second_ledger, "2000-01-01", "2099-12-31"))
 
         # A deliberately invalid range does not replace the applied report.
         manager.locator('#biReportFilters input[name="start"]').fill("2099-12-31")
@@ -868,6 +942,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator("#biBreakdown")).to_contain_text("No completed sales data")
         sales_total(manager, 0)
         self.assertEqual(export(manager), [["Date", "Net sales PHP", "Units"]])
+        assert_movements(manager, [])
         tab(manager, "Inventory")
         self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(2)
 
@@ -879,6 +954,8 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.get_by_role("button", name="Export sales CSV", exact=True)).to_be_enabled()
         manager.unroute("**/api/v1/reports/export?*", fail_export)
         self.assertEqual(export(manager), [["Date", "Net sales PHP", "Units"]])
+        set_filters(manager, 1024, start, end, "Tools")
+        assert_movements(manager, movement_rows(first_ledger, category="Tools"))
         self.no_page_overflow(manager)
 
     def test_shared_account_recovery_and_private_notifications(self):

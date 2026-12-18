@@ -1,4 +1,6 @@
 """Real PostgreSQL integration gate. Only runs with a dedicated disposable CI database."""
+import csv
+import io
 import os
 import hashlib
 import unittest
@@ -295,6 +297,101 @@ class PostgresIntegration(unittest.TestCase):
                     for invalid in ("","0","-1","+1","01"," 1","1 ","１","1.5","1 OR 1=1","a",str(2**31),str(2**63)):
                         self.assertEqual(client.get(endpoint,headers=ah,params={"store_id":invalid}).status_code,422)
                     self.assertEqual(client.get(endpoint,headers=ah,params=[("store_id",report_stores[0]),("store_id",report_stores[1])]).status_code,422)
+                # Movement reporting uses the same authorized read-only scope
+                # under the restricted runtime role, including inactive history.
+                movement_category="CI stock movement report"
+                movement_day="2042-05-02"
+                early,late=movement_day+"T00:00:00+00:00",movement_day+"T23:59:59+00:00"
+                previous,next_day="2042-05-01T23:59:59+00:00","2042-05-03T00:00:00+00:00"
+                marker="private CI movement fixture marker"
+                formula_category,formula_unit="=CI formula","@CI unit"
+                with transaction(app.DB,True) as db:
+                    app.insert_id(db,"INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",
+                                  ("CI Movement Manager","ci-movement-manager@test.invalid",
+                                   app.password("CI-movement-manager-test-password"),"manager",report_stores[1]))
+                    app.insert_id(db,"INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",
+                                  ("CI Movement Staff","ci-movement-staff@test.invalid",
+                                   app.password("CI-movement-staff-test-password"),"staff",store))
+
+                    def move_listing(sid,sku,unit,active,events,category=movement_category):
+                        lid=app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,active) VALUES(?,?,?,?,?,?,?,?)",
+                                          (sid,sku,"CI movement listing",category,unit,100,
+                                           sum(delta for _,delta,_ in events),active))
+                        for kind,delta,timestamp in events:
+                            db.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",
+                                       (lid,delta,kind,marker,marker,marker,timestamp))
+
+                    move_listing(store,"CI-MOVE-BAG-1","bag",1,[
+                        ("Opening",100,previous),("Adjustment",5,early),("Adjustment",-3,late),
+                        ("Receipt",4,early),("Issue",-2,late),("Return",1,early),("Opening",101,next_day)])
+                    move_listing(report_stores[1],"CI-MOVE-BAG-2","bag",0,[
+                        ("Opening",20,previous),("Adjustment",7,early),("Adjustment",-4,late),("Issue",-5,late)])
+                    move_listing(report_stores[1],"CI-MOVE-PACK-2","pack",1,[
+                        ("Receipt",11,early),("Issue",-2,late)])
+                    move_listing(report_stores[0],"CI-MOVE-HIST","bag",1,[("Opening",9,early)])
+                    move_listing(store,"CI-MOVE-FORMULA",formula_unit,0,[("Receipt",3,early)],formula_category)
+                mh2=auth("ci-movement-manager@test.invalid","CI-movement-manager-test-password")
+                sh=auth("ci-movement-staff@test.invalid","CI-movement-staff-test-password")
+
+                def group(unit,kind,count,inbound,outbound,category=movement_category):
+                    return dict(category=category,unit=unit,kind=kind,count=count,
+                                inbound=inbound,outbound=outbound,net=inbound-outbound)
+
+                store1=[group("bag","Adjustment",2,5,3),group("bag","Issue",1,0,2),
+                        group("bag","Receipt",1,4,0),group("bag","Return",1,1,0)]
+                store2=[group("bag","Adjustment",2,7,4),group("bag","Issue",1,0,5),
+                        group("pack","Issue",1,0,2),group("pack","Receipt",1,11,0)]
+                historical=[group("bag","Opening",1,9,0)]
+                all_stores=[group("bag","Adjustment",4,12,7),group("bag","Issue",2,0,7),
+                            group("bag","Opening",1,9,0),group("bag","Receipt",1,4,0),
+                            group("bag","Return",1,1,0),group("pack","Issue",1,0,2),
+                            group("pack","Receipt",1,11,0)]
+                movement_filters={"start":movement_day,"end":movement_day,"category":movement_category}
+                movement_csv="/api/v1/reports/export/movements"
+                movement_header=["Category","Unit","Movement type","Entries","Inbound units","Outbound units","Net change"]
+
+                def assert_movement_report(headers,query,expected,neutralize=False):
+                    r=client.get("/api/v1/reports",headers=headers,params=query)
+                    self.assertEqual(r.status_code,200,r.text)
+                    self.assertEqual(r.json()["movements"],expected)
+                    self.assertNotIn(marker,r.text)
+                    exported=client.get(movement_csv,headers=headers,params=query)
+                    self.assertEqual(exported.status_code,200,exported.text)
+                    self.assertIn("text/csv",exported.headers["content-type"])
+                    self.assertIn("agrigrow-movements.csv",exported.headers["content-disposition"])
+                    expected_csv=[movement_header]
+                    for row in expected:
+                        labels=[row[k] for k in ("category","unit","kind")]
+                        if neutralize:
+                            labels[:2]=["'"+v for v in labels[:2]]
+                        expected_csv.append(labels+[str(row[k]) for k in ("count","inbound","outbound","net")])
+                    self.assertEqual(list(csv.reader(io.StringIO(exported.text))),expected_csv)
+                    self.assertNotIn(marker,exported.text)
+
+                assert_movement_report(active_mh,movement_filters,store1)
+                assert_movement_report(mh2,movement_filters,store2)
+                assert_movement_report(ah,movement_filters,all_stores)
+                for sid,expected in ((store,store1),(report_stores[1],store2),(report_stores[0],historical)):
+                    assert_movement_report(ah,{**movement_filters,"store_id":sid},expected)
+                assert_movement_report(ah,{**movement_filters,"start":"2042-05-03","end":"2042-05-03"},
+                                       [group("bag","Opening",1,101,0)])
+                assert_movement_report(ah,{**movement_filters,"start":"2042-05-04","end":"2042-05-04"},[])
+                assert_movement_report(ah,{**movement_filters,"category":"No such movement category"},[])
+                assert_movement_report(active_mh,{**movement_filters,"category":formula_category},
+                                       [group(formula_unit,"Receipt",1,3,0,formula_category)],neutralize=True)
+                for endpoint in ("/api/v1/reports",movement_csv):
+                    self.assertEqual(client.get(endpoint,params=movement_filters).status_code,401)
+                    for headers in (fh,sh):
+                        self.assertEqual(client.get(endpoint,headers=headers,params=movement_filters).status_code,403)
+                    for headers in (active_mh,mh2):
+                        for sid in (store,report_stores[0],report_stores[1]):
+                            self.assertEqual(client.get(endpoint,headers=headers,params={**movement_filters,"store_id":sid}).status_code,403)
+                    self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"store_id":999999}).status_code,404)
+                    for invalid in ("","0","-1","+1","01","1.5","1 OR 1=1",str(2**31)):
+                        self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"store_id":invalid}).status_code,422)
+                    self.assertEqual(client.get(endpoint,headers=ah,params=[*movement_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
+                    self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-05-03"}).status_code,422)
+                    self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-W18-5"}).status_code,422)
                 # Password rotation uses the existing least-privilege grants:
                 # verify current credentials, update only the actor, revoke sessions.
                 fh2=auth("ci-farmer@test.invalid","CI-farmer-test-password")
