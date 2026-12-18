@@ -75,8 +75,9 @@ function shell(){
  const farmer=user.role==="farmer", active=navParent(), count=cart.reduce((n,x)=>n+Number(x.qty||0),0);
  const navButton=x=>`<button type="button" class="nav ${active===x?'active':''}" data-act="nav:${e(x)}" ${active===x?'aria-current="page"':''}><i aria-hidden="true">${icons[x]||"•"}</i><span>${e(x)}${x==="Cart"&&count?" ("+count+")":""}</span></button>`;
  const brand='<div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div>';
+ const scope=user.store_id?(user.store_name||"Store "+user.store_id):user.role==="admin"?"Platform":"";
  if(farmer)return `<div class="farmer-shell"><a class="skip-link" href="#main">Skip to content</a><header class="farmer-topbar">${brand}<nav aria-label="Farmer navigation" class="farmer-desktop-nav">${["Browse","Orders","Cart","Notifications","Account"].map(navButton).join("")}</nav><div class="farmer-user"><div class="avatar" aria-hidden="true">${e(user.name.split(/\s+/).map(x=>x[0]||"").slice(0,2).join(""))}</div><strong>${e(user.name)}</strong></div></header>${config.demo===true?'<div class="demo-label">Local demo environment</div>':""}<main class="main farmer-main" id="main" tabindex="-1" aria-busy="true"><p class="muted" role="status">Loading…</p></main><nav class="farmer-bottom-nav" aria-label="Mobile farmer navigation">${["Browse","Cart","Orders","Notifications","Account"].map(navButton).join("")}</nav></div>`;
- return `<div class="shell"><a class="skip-link" href="#main">Skip to content</a><button type="button" class="nav-scrim" data-act="menuclose" aria-label="Close navigation" tabindex="-1" hidden></button><aside class="sidebar" id="sidebar"><button type="button" class="drawer-close mobile" data-act="menuclose">Close navigation <span aria-hidden="true">×</span></button>${brand}<div class="workspace"><small>Workspace</small><strong>${e(roleName())}${user.store_id?' · '+e(user.store_name||user.store_id):""}</strong></div><nav class="navgroup" aria-label="Workspace navigation">${navs().map(([n,items])=>`<div class="nav-label">${e(n)}</div>${items.map(navButton).join("")}`).join("")}</nav><div class="bottom">${config.demo===true?'<small>Local demo environment</small>':""}${btn("Sign out","logout","secondary")}</div></aside><div class="content"><header class="topbar"><button type="button" class="mobile secondary" data-act="menu" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">☰</button><strong>${e(page)}</strong><div class="right"><button class="secondary" data-act="nav:Notifications" aria-label="Notifications">◉ Alerts</button><div class="avatar" aria-hidden="true">${e(user.name.split(/\s+/).map(x=>x[0]||"").slice(0,2).join(""))}</div><div class="usertext"><strong>${e(user.name)}</strong><div class="muted">${e(roleName())}</div></div></div></header><main class="main" id="main" tabindex="-1" aria-busy="true"><p class="muted" role="status">Loading…</p></main></div></div>`
+ return `<div class="shell"><a class="skip-link" href="#main">Skip to content</a><button type="button" class="nav-scrim" data-act="menuclose" aria-label="Close navigation" tabindex="-1" hidden></button><aside class="sidebar" id="sidebar"><button type="button" class="drawer-close mobile" data-act="menuclose">Close navigation <span aria-hidden="true">×</span></button>${brand}<div class="workspace"><small>Workspace</small><strong>${e(roleName())}${user.store_id?' · '+e(user.store_name||user.store_id):""}</strong></div><nav class="navgroup" aria-label="Workspace navigation">${navs().map(([n,items])=>`<div class="nav-label">${e(n)}</div>${items.map(navButton).join("")}`).join("")}</nav><div class="bottom">${config.demo===true?'<small>Local demo environment</small>':""}${btn("Sign out","logout","secondary")}</div></aside><div class="content"><header class="topbar"><button type="button" class="mobile secondary" data-act="menu" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">☰</button><div class="page-context"><strong>${e(page)}</strong>${scope?'<small class="scope-label">'+e(scope)+'</small>':""}</div><div class="right"><button class="secondary" data-act="nav:Notifications" aria-label="Notifications">◉ Alerts</button><div class="avatar" aria-hidden="true">${e(user.name.split(/\s+/).map(x=>x[0]||"").slice(0,2).join(""))}</div><div class="usertext"><strong>${e(user.name)}</strong><div class="muted">${e(roleName())}</div></div></div></header><main class="main" id="main" tabindex="-1" aria-busy="true"><p class="muted" role="status">Loading…</p></main></div></div>`
 }
 const card=(heading,value,sub,icon)=>`<div class="card kpi"><div class="labelrow"><span class="label">${heading}</span><span class="icon" aria-hidden="true">${icon}</span></div><div class="value">${value}</div><small>${sub}</small></div>`;
 function chart(r){const max=Math.max(1,...r.trend.map(x=>x.sales));return r.trend.length?`<div class="chart" role="img" aria-label="Net sales by date">${r.trend.map(x=>`<div class="barcell"><strong>${money(x.sales)}</strong><div class="bar" style="height:${Math.max(2,x.sales/max*75)}%"></div><span>${e(x.date.slice(5))}</span></div>`).join("")}</div>`:'<div class="empty">No completed sales for this period.</div>'}
@@ -89,7 +90,38 @@ function setDrawer(open,restoreFocus=true){
  else if(restoreFocus){toggle.focus();}
 }
 const mobileLayout=matchMedia("(max-width: 850px)");
-mobileLayout.addEventListener("change",()=>setDrawer(false,false));
+// CSS can hide and blur a navigation control before the media-query event.
+// Remember only a connected navigation focus target, never account data.
+let lastNavFocus=null;
+const navFocusTarget=el=>el?.closest?.('.farmer-desktop-nav, .farmer-bottom-nav, #sidebar, [data-act="menu"]')?el:null;
+document.addEventListener("focusin",ev=>{
+ const target=navFocusTarget(ev.target);
+ if(target){lastNavFocus=target;return;}
+ // Some browsers move focus to the body as a breakpoint hides a control.
+ if(ev.target===document.body&&lastNavFocus?.isConnected&&!lastNavFocus.getClientRects().length)return;
+ lastNavFocus=null;
+});
+document.addEventListener("pointerdown",ev=>{if(!navFocusTarget(ev.target))lastNavFocus=null;});
+mobileLayout.addEventListener("change",ev=>{
+ const active=document.activeElement;
+ const prior=navFocusTarget(active)||((!active||active===document.body)&&lastNavFocus?.isConnected?lastNavFocus:null);
+ const farmer=prior?.closest?.(".farmer-desktop-nav, .farmer-bottom-nav");
+ const wasWorkspace=prior?.closest?.('#sidebar, [data-act="menu"]');
+ // Always reset modal drawer/inert state when crossing the breakpoint.
+ setDrawer(false,false);
+ if(dialog.open||!prior?.isConnected)return;
+ if(farmer){
+  const visibleNav=document.querySelector(ev.matches?".farmer-bottom-nav":".farmer-desktop-nav");
+  const target=[...(visibleNav?.querySelectorAll("[data-act]")||[])].find(b=>b.dataset.act===prior.dataset.act);
+  if(target&&target.getClientRects().length)target.focus();
+ }else if(wasWorkspace){
+  if(ev.matches){document.querySelector('[data-act="menu"]')?.focus();}
+  else if(!prior.getClientRects().length||!prior.closest("#sidebar")){
+   const target=document.querySelector('#sidebar [aria-current="page"]')||document.querySelector('#sidebar .nav');
+   target?.focus();
+  }
+ }
+});
 async function render(focusPage=false,replaceRoute=false){
  const ver=++renderId;if(!user){login();return}if(user.role==="farmer")farmerState();syncRoute(replaceRoute);app.innerHTML=shell();const main=document.querySelector("#main");
  try{let html=await screen(ver);if(ver===renderId){main.innerHTML=html??workspaceError(Error("This screen is unavailable."));main.removeAttribute("aria-busy");for(const bind of [farmerBind,orderBind,managementBind,biBind,procurementBind,commonBind])bind();if(focusPage)main.focus({preventScroll:true});}}
