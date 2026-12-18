@@ -1701,3 +1701,181 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(page, "Order history")
         self.expect(mobile.locator('[data-act="nav:Orders"]')).to_have_attribute("aria-current", "page")
         self.assertNotEqual(page.evaluate("location.hash"), route)
+
+    def test_login_and_recovery_responsive_layout(self):
+        """Real assets, desktop split, mobile-first form and honest recovery."""
+        page = self.browser.new_page(viewport={"width": 1440, "height": 900})
+        self.addCleanup(page.close)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
+        page.goto(self.url)
+        main = page.locator("#loginMain")
+        art = page.locator(".login-art")
+        photo = art.locator(".login-photo")
+        brand_logo = art.locator(".login-brand-logo img")
+        form_logo = main.locator(".login-form-logo img")
+        email = page.get_by_label("Email address", exact=True)
+        password = main.locator('input[name="password"]')
+        toggle = page.get_by_role("button", name="Toggle password visibility")
+        forgot = page.get_by_role("button", name="Forgot password?", exact=True)
+        signin = page.get_by_role("button", name="Sign in", exact=True)
+        heading = page.get_by_role("heading", name="Sign in", exact=True)
+        self.expect(heading).to_be_visible()
+        self.expect(art).to_be_visible()
+        self.expect(photo).to_be_visible()
+        self.expect(brand_logo).to_be_visible()
+        self.expect(form_logo).to_be_visible()
+        page.wait_for_function("""() => {
+          const images = [document.querySelector('.login-art .login-photo'),
+            document.querySelector('.login-art .login-brand-logo img'),
+            document.querySelector('#loginMain .login-form-logo img')];
+          return images.every(image => image instanceof HTMLImageElement &&
+            image.complete && image.naturalWidth > 0 && image.naturalHeight > 0);
+        }""")
+        self.assertTrue(all(img.evaluate("(el) => new URL(el.src).origin === location.origin")
+                            for img in (photo, brand_logo, form_logo)),
+                        "The sign-in illustration and logos must be local assets")
+        hero_box, form_box = art.bounding_box(), main.bounding_box()
+        self.assertAlmostEqual(hero_box["width"], 720, delta=2)
+        self.assertAlmostEqual(form_box["width"], 720, delta=2)
+        self.assertAlmostEqual(hero_box["x"] + hero_box["width"], form_box["x"], delta=2)
+        # The draft photo fills the branding panel; its aspect ratio is
+        # maintained by cover cropping rather than distorting the source.
+        photo_box = photo.bounding_box()
+        self.assertAlmostEqual(photo_box["width"], hero_box["width"], delta=1)
+        self.assertAlmostEqual(photo_box["height"], hero_box["height"], delta=1)
+        self.assertEqual(photo.evaluate("(el) => getComputedStyle(el).objectFit"), "cover")
+        self.assertAlmostEqual(float(photo.evaluate("(el) => getComputedStyle(el).opacity")), .2)
+        for image, expected_width, tile_size in ((brand_logo, 60.75, 96), (form_logo, 37.125, 56)):
+            bounds = image.bounding_box()
+            self.assertAlmostEqual(bounds["width"], expected_width, delta=1)
+            self.assertAlmostEqual(bounds["width"], bounds["height"], delta=1)
+            tile = image.locator("..").bounding_box()
+            self.assertAlmostEqual(tile["width"], tile_size, delta=1)
+            self.assertAlmostEqual(tile["height"], tile_size, delta=1)
+            self.assertAlmostEqual(bounds["x"] + bounds["width"]/2, tile["x"] + tile_size/2, delta=1)
+            self.assertAlmostEqual(bounds["y"] + bounds["height"]/2, tile["y"] + tile_size/2, delta=1)
+        self.no_page_overflow(page)
+
+        def in_view(locator):
+            self.expect(locator).to_be_visible()
+            self.expect(locator).to_be_in_viewport(ratio=1)
+
+        # Use realistic narrow portrait heights, not only a wide desktop-sized
+        # viewport scaled down. The primary controls must be above the fold.
+        for width, height in ((390, 844), (360, 640)):
+            with self.subTest(width=width, height=height):
+                page.set_viewport_size({"width": width, "height": height})
+                self.assertEqual(page.evaluate("scrollY"), 0)
+                for locator in (form_logo, heading, email, password, toggle, forgot, signin):
+                    in_view(locator)
+                self.no_page_overflow(page)
+
+        # Verify sequential keyboard order, independent of visual CSS layout.
+        email.focus()
+        for control in (password, toggle, forgot, signin):
+            page.keyboard.press("Tab")
+            self.expect(control).to_be_focused()
+        forgot.focus()
+        page.keyboard.press("Enter")
+        recovery = page.locator("#recoveryMain")
+        self.expect(recovery).to_be_focused()
+        self.expect(page.get_by_role("heading", name="Reset your password", exact=True)).to_be_visible()
+        self.expect(recovery).to_contain_text("No recovery email can be sent")
+        self.expect(recovery.locator("form")).to_have_count(0)
+        back = page.get_by_role("button", name="Back to sign in", exact=True)
+        in_view(back)
+        self.no_page_overflow(page)
+        page.keyboard.press("Tab")
+        self.expect(back).to_be_focused()
+        page.keyboard.press("Enter")
+        self.expect(email).to_be_focused()
+        self.expect(password).to_have_value("")
+        self.expect(recovery).to_have_count(0)
+        self.no_page_overflow(page)
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('agri_token')"))
+
+    def test_login_native_validation_and_failed_signin_focus(self):
+        """Native validation avoids requests; failed responses never authenticate."""
+        page = self.browser.new_page(viewport={"width": 360, "height": 640})
+        self.addCleanup(page.close)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
+        page.goto(self.url)
+        self.expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        email = page.get_by_label("Email address", exact=True)
+        password = page.locator('#loginform input[name="password"]')
+        toggle = page.get_by_role("button", name="Toggle password visibility")
+        submit = page.get_by_role("button", name="Sign in", exact=True)
+        alert = page.locator("#loginerror")
+        posts = []
+        pattern = "**/api/v1/auth/sign-in"
+
+        def inspect_signin(route):
+            posts.append(route.request.method)
+            if len(posts) == 2:
+                route.fulfill(status=503, content_type="application/json",
+                              body='{"detail":"Synthetic sign-in service failure"}')
+            else:
+                route.continue_()
+
+        page.route(pattern, inspect_signin)
+        original_url = page.url
+        submit.click()
+        self.expect(email).to_be_focused()
+        self.assertTrue(email.evaluate("(el) => el.validity.valueMissing"))
+        self.assertEqual(posts, [])
+        email.fill("not-an-email")
+        password.fill("Synthetic rejected credential")
+        submit.click()
+        self.expect(email).to_be_focused()
+        self.assertTrue(email.evaluate("(el) => el.validity.typeMismatch"))
+        self.assertEqual(posts, [])
+
+        # One real, isolated invalid credential attempt against the disposable
+        # database. No account creation, no shared fixture or repeated failures.
+        address = f"qa-login-{secrets.token_hex(8)}@example.invalid"
+        email.fill(address)
+        password.fill("")
+        submit.click()
+        self.expect(password).to_be_focused()
+        self.assertTrue(password.evaluate("(el) => el.validity.valueMissing"))
+        self.assertEqual(posts, [])
+        password.fill("Synthetic rejected credential")
+        toggle.click()
+        self.expect(password).to_have_attribute("type", "text")
+        submit.click()
+        self.expect(alert).to_have_text("Invalid credentials")
+        self.expect(submit).to_be_enabled()
+        self.expect(alert).to_be_focused()
+        self.expect(email).to_have_value(address)
+        self.expect(password).to_have_value("")
+        self.expect(password).to_have_attribute("type", "password")
+        self.expect(toggle).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(posts, ["POST"])
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('agri_token')"))
+        self.assertEqual(page.url, original_url)
+        self.expect(page.locator("#main")).to_have_count(0)
+
+        # A synthetic service failure is not invalid credentials; keep the
+        # user's entry for retry, but re-mask it and return focus to the alert.
+        retry_value = "Synthetic retry credential"
+        password.fill(retry_value)
+        toggle.click()
+        self.expect(password).to_have_attribute("type", "text")
+        submit.click()
+        self.expect(alert).to_have_text("Synthetic sign-in service failure")
+        self.expect(submit).to_be_enabled()
+        self.expect(alert).to_be_focused()
+        self.expect(email).to_have_value(address)
+        self.expect(password).to_have_value(retry_value)
+        self.expect(password).to_have_attribute("type", "password")
+        self.expect(toggle).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(posts, ["POST", "POST"])
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('agri_token')"))
+        self.assertEqual(page.url, original_url)
+        self.expect(page.locator("#main")).to_have_count(0)
+        self.no_page_overflow(page)
+        page.unroute(pattern, inspect_signin)
