@@ -111,4 +111,4 @@ python -m pip install playwright==1.62.0
 python -m playwright install chromium
 AGRIGROW_BROWSER_TEST=1 python -m unittest discover -s tests -p test_browser.py -v
 ```
-The browser test does not accept a production URL. It starts its own loopback-only server using a fresh synthetic SQLite database and removes it after the test. Local Chromium is unavailable; the new CI step must pass before marking automated browser smoke coverage verified. Representative screenshots, real device testing, comprehensive keyboard/contrast audits and Figma fidelity remain separate outstanding checks.
+The browser test does not accept a production URL. It starts its own loopback-only server using a fresh synthetic SQLite database and removes it after the test. Local Chromium is unavailable, but GitHub Actions run 50213062900 completed successfully after correcting filter blur and responsive layout defects: all four real-browser smoke cases passed. Automated browser smoke coverage is verified for those tested paths/viewports only. Representative screenshots, real device testing, comprehensive keyboard/contrast audits and Figma fidelity remain separate outstanding checks.
