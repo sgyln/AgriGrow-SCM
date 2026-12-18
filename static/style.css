@@ -68,3 +68,13 @@ button:disabled:hover{filter:none}
  .farmer-shell .main .pagehead{align-items:flex-start}
  .farmer-shell~#toast.toast{bottom:80px}
 }
+
+/* Keep intrinsic table and form sizes inside the responsive content column.
+   Tables themselves remain horizontally scrollable, not the entire page. */
+.main{grid-template-columns:minmax(0,1fr)}
+.pagehead>div,.field,.tools,.fields{min-width:0}
+.pagehead h1,.pagehead p{overflow-wrap:anywhere}
+@media(max-width:850px){
+ .sidebar .nav,.drawer-close{min-height:44px}
+ .sidebar{overscroll-behavior:contain}
+}
