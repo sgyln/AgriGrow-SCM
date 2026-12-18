@@ -12,6 +12,10 @@ Complete the Must requirements (FR-01–10), shared farmer/store/admin workflows
 
 ## Prioritized delivery checklist
 
+**Revised priority ordered by the user (18 December):** Phase 1: complete the frontend and all mandatory role screens/navigation, with honest pending states; Phase 2: implement and connect missing workflows to the Supabase-backed API, including data model and business rules; Phase 3: backend hardening/security, operational and release checks. Existing role/tenant, integrity and credential protections remain mandatory at every phase. The table below lists work packages and previous risk/criticality labels, not execution order.
+
+Frontend integration is recorded in `SCREEN_COVERAGE.md`. The 39 mandatory references are represented by views or clearly identified unavailable states; browser responsive/accessibility testing and missing functionality are not yet complete. Next priority: verify rendered UX and finish any remaining frontend interaction states before implementing missing API features.
+
 | Priority | Work package / owner | Acceptance evidence required |
 |---|---|---|
 | P0 — platform | Engineering: create versioned PostgreSQL schema and migrations; configure server-side Supabase connection and environment separation; isolate development fixtures. | Migration on empty **test/staging** database; rollback/reapply or recover test; service starts with Supabase; deployed health check identifies backend; no demo records/credentials in production. |
@@ -39,8 +43,8 @@ Complete the Must requirements (FR-01–10), shared farmer/store/admin workflows
 | Gate | Pass condition | Evidence at this increment |
 |---|---|---|
 | G1 — data and environment | Supabase is reachable from staging/deployment through TLS; versioned migration succeeds; no fallback to SQLite; environment uses isolated test data and secrets are not committed. | Initial migration applied; 14 private tables and denied anonymous/authenticated reads verified. Restricted runtime connection and staging health still pending. |
-| G2 — Must functional scope | Every FR-01–10 and mapped mandatory screen/state is checked; core workflows pass with representative data. | Partial implementation; procurement details and receiving are improved, but not all mandatory workflows or screen states are complete. |
-| G3 — integrity/security | PostgreSQL concurrency, isolation, replay, audit/ledger reconciliation, unauthorized object/role/tenant access, input validation, credential safety and session lifecycle all pass. No critical/high security defects. | CI run 50166547010 passed SQLite and disposable PostgreSQL checks, including receipt validation/role scope. The current stock/order replay authorization fix passed local regression (35 passed, 1 PostgreSQL test skipped locally); its updated PostgreSQL CI and live security review remain pending. |
+| G2 — Must functional scope | Every FR-01–10 and mapped mandatory screen/state is checked; core workflows pass with representative data. | All 39 references are mapped to integrated views or explicit unavailable states. Functional coverage remains partial; no browser/staging acceptance yet. |
+| G3 — integrity/security | PostgreSQL concurrency, isolation, replay, audit/ledger reconciliation, unauthorized object/role/tenant access, input validation, credential safety and session lifecycle all pass. No critical/high security defects. | CI run 50166547010 passed SQLite and disposable PostgreSQL checks, including receipt validation/role scope. The stock/order replay authorization fix passed local regression and disposable PostgreSQL CI run 50177255824. The frontend increment passed local component and regression tests; new CI and live security review remain pending. |
 | G4 — NFR/accessibility | Proposed p95 ≤2 s under representative 50-user workload; keyboard/mobile checks on specified widths; uptime measurement and observability configured. | Not verified on staging. |
 | G5 — continuity | Daily encrypted backup, tested restore with RPO ≤24 h/RTO ≤4 h, rollback rehearsal, operational runbook and support ownership. | Not verified. |
 | G6 — user acceptance | Product Owner/store/farmer representative pilot exercises and regression evidence; 100% Must tests pass; no open critical/high defects, tracked lower-severity workarounds. | Not performed; automated testing is not equivalent to UAT. |
