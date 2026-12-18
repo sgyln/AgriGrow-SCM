@@ -39,7 +39,7 @@ class PostgresIntegration(unittest.TestCase):
             grant_sql=grant_sql[grant_sql.index("GRANT USAGE"):grant_sql.index("ALTER ROLE agrigrow_app SET search_path")+len("ALTER ROLE agrigrow_app SET search_path = agrigrow, pg_catalog;")]
             owner.execute(grant_sql,prepare=False)
             runtime=make_conninfo(TEST_URL,user="agrigrow_app",password=runtime_secret)
-        with patch.dict(os.environ,{"AGRIGROW_DB_BACKEND":"supabase","AGRIGROW_ENV":"ci","DATABASE_URL":runtime},clear=False):
+        with patch.dict(os.environ,{"AGRIGROW_DB_BACKEND":"supabase","AGRIGROW_ENV":"ci","DATABASE_URL":runtime,"AGRIGROW_SEED_DATA":"0"},clear=False):
             app.init()
             with transaction(app.DB,True) as db:
                 store=app.insert_id(db,"INSERT INTO stores(name,location) VALUES(?,?)",("CI Store","Synthetic"))
