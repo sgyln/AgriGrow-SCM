@@ -312,3 +312,40 @@ test("stock adjustment locks in flight and preserves ambiguity for 408 and 429",
  h.run("managementState().adjustments[101].inFlight=false");
  assert.match(await h.action("mg-stock:101"),/Recover adjustment/);
 });
+
+test("administration write recovery is scoped, escaped and deliberately acknowledged",async()=>{
+ const h=await harness("admin");
+ await h.render("Stores");
+ assert.match(await h.action("newstore"),/Onboard store/);
+ h.run('managementState().adminWrites={store:{id:null,name:"QA Store",location:"Bacolod",inFlight:true}}');
+ assert.match(await h.render("Stores"),/Administration request in progress/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="newstore"|mg-admin-reviewed/);
+ await assert.rejects(h.action("mg-admin-reviewed:store"),/Review the current records/);
+ h.run("managementState().adminWrites.store.inFlight=false");
+ assert.match(await h.render("Stores"),/Administration change not confirmed/);
+ assert.match(h.context.lastMarkup,/#1 · QA Store · Active/);
+ await h.action("mg-admin-reviewed:store");
+ assert.match(h.context.lastMarkup,/data-act="newstore"/);
+ assert.match(await h.action("storestatus:1"),/Deactivate QA Store/);
+ assert.equal(h.run('applyRoute("#/store-status/1")'),true);
+ assert.equal(h.run("page"),"Store detail");
+ h.run('managementState().adminWrites={account:{id:null,email:"new<unsafe>@example.invalid",role:"staff",store_id:1,inFlight:false}}');
+ assert.match(await h.render("Users"),/new&lt;unsafe&gt;@example.invalid/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="newuser"/);
+ const staff=await harness("staff");
+ staff.run('managementState().adminWrites={account:{id:null,email:"private@example.invalid",role:"staff",inFlight:false}}');
+ assert.equal(staff.run('mgAdminWarning("account",[])'),"");
+ for(const op of ["newuser","newstore","userstatus:3","storestatus:1"])await assert.rejects(staff.action(op),/access is required/);
+});
+test("manager account provisioning stays scoped and never exposes a role or store assignment",async()=>{
+ const h=await harness("manager");
+ assert.match(await h.render("Staff"),/Store staff/);
+ assert.match(await h.action("newuser"),/Create staff account/);
+ assert.doesNotMatch(h.context.lastMarkup,/name="role"|name="store_id"/);
+ assert.match(h.context.lastMarkup,/autocomplete=new-password/);
+ assert.equal(h.run('applyRoute("#/account-form")'),true);
+ assert.equal(h.run("page"),"Staff");
+ await assert.rejects(h.action("newstore"),/access is required/);
+ await assert.rejects(h.action("userstatus:1"),/cannot be managed/);
+ assert.match(await h.action("userstatus:3"),/Deactivate QA Staff/);
+});

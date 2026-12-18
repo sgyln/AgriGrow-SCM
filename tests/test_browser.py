@@ -5,6 +5,8 @@ The workflow explicitly enables these tests; missing Chromium then fails rather
 than silently skipping the browser gate.
 """
 import os
+import secrets
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -563,6 +565,201 @@ class BrowserAcceptance(unittest.TestCase):
         page.get_by_role("button", name="View purchase order", exact=True).click()
         self.ready(page, "PO-0001")
         self.expect(page.locator("#main tbody tr").filter(has_text=receipt_ref)).to_have_count(1)
+
+    def test_admin_store_staff_and_audit_workflow(self):
+        admin = self.start_role("admin", 390)
+        self.go(admin, "Stores", 390)
+        admin.get_by_role("button", name="Add store", exact=True).click()
+        self.ready(admin, "Onboard store")
+        store_name = "QA synthetic administration store"
+        admin.get_by_label("Store name").fill(store_name)
+        admin.get_by_label("Location", exact=True).fill("Synthetic QA location")
+        created = []
+        store_pattern = "**/api/v1/admin/stores"
+        def lost_store(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            response = route.fetch()
+            created.append((response.status, response.json()))
+            route.abort()
+        admin.route(store_pattern, lost_store)
+        admin.get_by_role("button", name="Create store", exact=True).click()
+        self.ready(admin, "Stores")
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0][0], 200)
+        store_id = created[0][1]["id"]
+        self.expect(admin.locator(".mg-write-warning")).to_contain_text("Administration change not confirmed")
+        self.expect(admin.locator(".mg-write-warning")).to_contain_text(store_name)
+        self.expect(admin.get_by_role("button", name="Add store", exact=True)).to_have_count(0)
+        self.expect(admin.locator('[data-mg-table="stores"] tbody tr').filter(has_text=store_name)).to_have_count(1)
+        admin.get_by_role("button", name="View matching record", exact=True).click()
+        self.ready(admin, store_name)
+        admin.get_by_role("button", name="I reviewed the records", exact=True).click()
+        self.expect(admin.locator(".mg-write-warning")).to_have_count(0)
+        admin.unroute(store_pattern, lost_store)
+
+        # The administrator provisions a manager only into the selected test store.
+        self.go(admin, "Users", 390)
+        admin.get_by_role("button", name="Add user", exact=True).click()
+        self.ready(admin, "Create user account")
+        manager_name = "QA administration manager"
+        manager_email = "qa-admin-manager@example.invalid"
+        manager_password = secrets.token_urlsafe(24)
+        admin.get_by_label("Full name").fill(manager_name)
+        admin.get_by_label("Email address").fill(manager_email)
+        admin.get_by_label("Temporary password").fill(manager_password)
+        assignment = admin.locator('#mg-admin-form select[name="store_id"]')
+        self.expect(assignment).to_be_hidden()
+        admin.locator('#mg-admin-form select[name="role"]').select_option(value="manager")
+        self.expect(assignment).to_be_visible()
+        self.expect(assignment).to_have_attribute("required", "")
+        assignment.select_option(value=str(store_id))
+        admin.get_by_role("button", name="Create account", exact=True).click()
+        self.ready(admin, manager_name)
+        self.expect(admin.locator(".mg-details")).to_contain_text(store_name)
+
+        def sign_in(name, email, credential, width):
+            p = self.browser.new_page(viewport={"width": width, "height": 900})
+            self.addCleanup(p.close)
+            errors = []
+            p.on("pageerror", lambda error: errors.append(str(error)))
+            self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
+            p.goto(self.url)
+            self.expect(p.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+            p.get_by_label("Email address").fill(email)
+            p.locator('#loginform input[name="password"]').fill(credential)
+            p.get_by_role("button", name="Sign in", exact=True).click()
+            self.ready(p)
+            if width > 850:
+                self.expect(p.locator(".topbar .usertext strong")).to_have_text(name)
+            return p
+
+        manager = sign_in(manager_name, manager_email, manager_password, 1024)
+        self.go(manager, "Store settings", 1024)
+        self.expect(manager.locator(".mg-details")).to_contain_text(store_name)
+        self.go(manager, "Staff", 1024)
+        manager.get_by_role("button", name="Add staff", exact=True).click()
+        self.ready(manager, "Create staff account")
+        staff_name = "QA administration staff"
+        staff_email = "qa-admin-staff@example.invalid"
+        staff_password = secrets.token_urlsafe(24)
+        manager.get_by_label("Full name").fill(staff_name)
+        manager.get_by_label("Email address").fill(staff_email)
+        manager.get_by_label("Temporary password").fill(staff_password)
+        self.expect(manager.locator('#mg-admin-form select[name="role"]')).to_have_count(0)
+        accepted = []
+        staff_pattern = "**/api/v1/staff"
+        def lost_account(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            response = route.fetch()
+            accepted.append((response.status, response.json()))
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic gateway failure"}')
+        manager.route(staff_pattern, lost_account)
+        manager.get_by_role("button", name="Create account", exact=True).click()
+        self.ready(manager, "Store staff")
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0][0], 200)
+        staff_id = accepted[0][1]["id"]
+        self.expect(manager.locator(".mg-write-warning")).to_contain_text(staff_email)
+        self.expect(manager.locator(".mg-write-warning")).not_to_contain_text(staff_password)
+        self.assertFalse(manager.evaluate("(secret) => Object.values(sessionStorage).some(v => v.includes(secret))", staff_password))
+        self.expect(manager.get_by_role("button", name="Add staff", exact=True)).to_have_count(0)
+        self.expect(manager.locator('[data-mg-table="staff"] tbody tr').filter(has_text=staff_email)).to_have_count(1)
+        manager.get_by_role("button", name="View matching record", exact=True).click()
+        self.ready(manager, staff_name)
+        manager.get_by_role("button", name="I reviewed the records", exact=True).click()
+        self.expect(manager.locator(".mg-write-warning")).to_have_count(0)
+        manager.unroute(staff_pattern, lost_account)
+
+        staff = sign_in(staff_name, staff_email, staff_password, 768)
+        self.expect(staff.locator('[data-act="nav:Staff"]')).to_have_count(0)
+        self.expect(staff.locator('[data-act="nav:Audit"]')).to_have_count(0)
+        other_manager = self.start_role("manager", 1024)
+        self.go(other_manager, "Staff", 1024)
+        self.expect(other_manager.locator("#main")).not_to_contain_text(staff_email)
+
+        # A committed deactivation whose response is lost is reviewed from
+        # the real list; it revokes the staffed account's previous session.
+        status_pattern = f"**/api/v1/staff/{staff_id}"
+        statuses = []
+        def lost_status(route):
+            if route.request.method != "PATCH":
+                route.continue_()
+                return
+            response = route.fetch()
+            statuses.append(response.status)
+            route.abort()
+        manager.route(status_pattern, lost_status)
+        manager.get_by_role("button", name="Deactivate "+staff_name, exact=True).click()
+        self.ready(manager, "Deactivate "+staff_name)
+        manager.get_by_role("button", name="Deactivate", exact=True).click()
+        self.ready(manager, "Store staff")
+        self.assertEqual(statuses, [200])
+        self.expect(manager.locator(".mg-write-warning")).to_contain_text("Inactive")
+        self.expect(manager.get_by_role("button", name="Activate "+staff_name, exact=True)).to_have_count(0)
+        staff.reload()
+        self.expect(staff.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        manager.get_by_role("button", name="View matching record", exact=True).click()
+        self.ready(manager, staff_name)
+        manager.get_by_role("button", name="I reviewed the records", exact=True).click()
+        self.expect(manager.locator(".mg-write-warning")).to_have_count(0)
+        manager.unroute(status_pattern, lost_status)
+        manager.get_by_role("button", name="Activate "+staff_name, exact=True).click()
+        self.ready(manager, "Activate "+staff_name)
+        manager.reload()
+        self.ready(manager, staff_name)  # reload never changes status
+        self.expect(manager.locator(".mg-details")).to_contain_text("Inactive")
+        manager.get_by_role("button", name="Activate "+staff_name, exact=True).click()
+        self.ready(manager, "Activate "+staff_name)
+        manager.get_by_role("button", name="Activate", exact=True).click()
+        self.ready(manager, staff_name)
+        self.expect(manager.locator(".mg-details")).to_contain_text("Active")
+
+        self.go(manager, "Audit", 1024)
+        manager.locator('[data-mg-filter="audit"] select[name="entity"]').select_option(value="User")
+        audit_rows = manager.locator('[data-mg-table="audit"] tbody tr').filter(has_text=f"User #{staff_id}")
+        self.expect(audit_rows).to_have_count(3)
+        self.expect(audit_rows.filter(has_text="Provisioned")).to_have_count(1)
+        self.expect(audit_rows.filter(has_text="Disabled")).to_have_count(1)
+        self.expect(audit_rows.filter(has_text="Enabled")).to_have_count(1)
+        audit_rows.filter(has_text="Disabled").get_by_role("button", name=re.compile("Audit event")).click()
+        self.expect(manager.locator(".mg-details")).to_contain_text("Disabled")
+        self.expect(manager.locator(".mg-details")).to_contain_text(manager_name)
+        self.no_page_overflow(manager)
+
+        self.go(other_manager, "Audit", 1024)
+        self.expect(other_manager.locator("#main")).not_to_contain_text(f"User #{staff_id}")
+
+        # Store closure invalidates both store membership sessions, never
+        # deleting the records; platform audit retains the authorized event.
+        staff = sign_in(staff_name, staff_email, staff_password, 768)
+        self.go(admin, "Stores", 390)
+        admin.get_by_role("button", name="Details for "+store_name, exact=True).click()
+        self.ready(admin, store_name)
+        admin.get_by_role("button", name="Deactivate "+store_name, exact=True).click()
+        self.ready(admin, "Deactivate "+store_name)
+        admin.get_by_role("button", name="Deactivate", exact=True).click()
+        self.ready(admin, store_name)
+        self.expect(admin.locator(".mg-details")).to_contain_text("Inactive")
+        for scoped in (staff, manager):
+            scoped.reload()
+            self.expect(scoped.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        admin.get_by_role("button", name="Activate "+store_name, exact=True).click()
+        self.ready(admin, "Activate "+store_name)
+        admin.get_by_role("button", name="Activate", exact=True).click()
+        self.ready(admin, store_name)
+        self.expect(admin.locator(".mg-details")).to_contain_text("Active")
+        self.go(admin, "Audit", 390)
+        admin.locator('[data-mg-filter="audit"] select[name="store"]').select_option(value=str(store_id))
+        audit_rows = admin.locator('[data-mg-table="audit"] tbody tr').filter(has_text=f"Store #{store_id}")
+        self.expect(audit_rows).to_have_count(3)
+        self.expect(audit_rows.filter(has_text="Created")).to_have_count(1)
+        self.expect(audit_rows.filter(has_text="Disabled")).to_have_count(1)
+        self.expect(audit_rows.filter(has_text="Enabled")).to_have_count(1)
+        self.no_page_overflow(admin)
 
     def test_admin_mobile_and_desktop_navigation(self):
         page = self.start_role("admin", 390)
