@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="105 86 290 326" width="290" height="326">
+  
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    
+    
+    <path d="M 262 275 C 295 305, 345 288, 345 245 C 345 202, 295 188, 265 220" stroke="#f9df97" stroke-width="11" />
+
+    
+    <path d="M 230 222 C 202 198, 178 216, 178 242 C 178 268, 208 278, 236 250 L 264 222 C 292 194, 322 204, 322 230 C 322 256, 298 274, 270 250" stroke="#b8d8cc" stroke-width="9" />
+
+    
+    <path d="M 228 214 C 195 185, 148 202, 148 245 C 148 288, 198 308, 235 268 C 248 253, 250 232, 250 185" stroke="#9ec49d" stroke-width="11" />
+
+    
+    <path d="M 250 185 C 250 132, 275 102, 315 102 C 315 148, 290 176, 250 185 Z" stroke="#f9ccb0" stroke-width="10" />
+    
+    <path d="M 255 178 C 272 155, 286 138, 298 124" stroke="#f9ccb0" stroke-width="5" />
+
+    
+    <path d="M 250 198 C 218 198, 195 174, 195 140 C 228 140, 248 164, 250 198 Z" stroke="#9ec49d" stroke-width="9" />
+    
+    <path d="M 244 192 C 232 176, 222 164, 212 154" stroke="#9ec49d" stroke-width="4.5" />
+
+  </g>
+
+  
+  <text x="250" y="368" text-anchor="middle" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="60" font-weight="700" letter-spacing="-1">
+    <tspan fill="#9ec49d">Agri</tspan><tspan fill="#f9ccb0">Grow</tspan>
+  </text>
+
+  
+  <text x="250" y="400" text-anchor="middle" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" letter-spacing="5" fill="#7e8f81">
+    SUPPLY CHAIN
+  </text>
+</svg>
