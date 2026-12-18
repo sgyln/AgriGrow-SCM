@@ -17,6 +17,10 @@ const biNowLabel=iso=>iso&&!Number.isNaN(Date.parse(iso))?new Date(iso).toLocale
 const biStockStatus=x=>Number(x.available)<=0?"Out of stock":Number(x.available)<=Number(x.threshold)?"Low stock":"In stock";
 const biSections=()=>state.biTab&&biTabs.some(([id])=>id===state.biTab)?state.biTab:"sales";
 const biActions=()=>user.role==="manager";
+const biSameFilters=(a,b)=>!!a&&!!b&&["start","end","category"].every(k=>a[k]===b[k]);
+const biReportReady=()=>page==="Reports"&&["manager","admin"].includes(user?.role)&&state.biReportVersion===renderId&&!!state.report&&biSameFilters(state.report,state.filters);
+const biExportBusy=()=>state.biExportRequest?.version===renderId;
+
 function biRange(kind,category=""){
  const now=new Date(), end=now.toISOString().slice(0,10), start=new Date(now);
  if(kind==="all")return {...biDefaultFilters(),category};
@@ -59,7 +63,7 @@ function biSalesPanel(r){
   ${biHead("Daily net sales","Completed order lines less accepted returns; grouped by recorded UTC completion date.")}
   ${biSalesBars(r)}
   ${trend.length?`<details class="bi-details" open><summary>Daily source totals · ${fmt(trend.length)} dates</summary>${table(["Completion date (UTC)","Net sales (PHP)","Net units"],trend.map(x=>[e(x.date),money(x.sales),fmt(x.units)]))}<p class="bi-note">Total: <strong>${money(r.sales)}</strong> across ${fmt(biSum(trend,"units"))} recorded listing units. Mixed listing units are not converted to weight or volume.</p></details>`:""}
-  <p class="bi-note">Returns reduce the original completion-date total; this is not cash collected or an accounting statement. Export sales CSV downloads the same filtered daily source rows.</p>
+  <p class="bi-note">Returns reduce the original completion-date total; this is not cash collected or an accounting statement. Export sales CSV requests the latest daily source rows using the applied filters. Refresh the report before comparing if transactions have changed.</p>
  </section>`;
 }
 function biOrderPanel(r,compact=false){
@@ -123,11 +127,12 @@ function biReportHeader(r,f){
  </form>
  <div class="bi-scope-bar"><div><strong>${e(biScope())}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>`;
 }
+function biReportSection(r,active){return active==="sales"?biSalesPanel(r):active==="orders"?biOrderPanel(r):active==="inventory"?biInventoryPanel(r):biPurchasePanel(r);}
 function biReportView(r,f){
  const active=biSections();
  const tabs=biTabs.map(([id,label])=>`<button class="bi-tab" data-act="bi-tab:${id}" type="button" aria-pressed="${id===active}">${e(label)}</button>`).join("");
- return title("Business intelligence","Analyze sales, order fulfillment, inventory and procurement from transaction records.",btn("Export sales CSV","export","secondary"))+
-  `<div class="bi-page">${biReportHeader(r,f)}${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${active==="sales"?biSalesPanel(r):active==="orders"?biOrderPanel(r):active==="inventory"?biInventoryPanel(r):biPurchasePanel(r)}</div>
+ return title("Business intelligence","Analyze sales, order fulfillment, inventory and procurement from transaction records.",'<button type="button" class="secondary" data-act="export" '+(biExportBusy()?"disabled":"")+'>Export sales CSV</button>')+
+  `<div class="bi-page">${biReportHeader(r,f)}<p id="biExportStatus" class="bi-note" role="status">CSV export uses applied filters, not unsubmitted edits, and fetches current sales data.</p>${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
   <p class="bi-note">Stock accuracy, historical stockout rates, delivery service levels, supplier lead-time performance and forecasts require additional verified records. These metrics are not calculated here.</p></div>`;
 }
 function biOverviewView(r,f,orders,stores){
@@ -152,56 +157,91 @@ function biOverviewView(r,f,orders,stores){
 }
 async function biScreen(){
  if(!user||!["manager","admin"].includes(user.role)||!["Reports","Overview"].includes(page))return null;
- const currentPage=page, currentState=state, currentUser=user;
+ const currentPage=page,currentState=state,currentUser=user,version=renderId;
+ const current=()=>currentState===state&&currentUser===user&&page===currentPage&&renderId===version;
  const filters=currentPage==="Reports"?{...(state.biRequestedFilters||biDefaultFilters())}:biDefaultFilters();
  const query="/reports?"+new URLSearchParams(filters);
  if(currentPage==="Overview"){
   // The aggregate report is essential; store queue or store administration
   // is supplemental, so an independent failure is not represented as zero.
   const [report,extra]=await Promise.all([api(query),api(user.role==="manager"?"/orders":"/admin/stores").then(biArray).catch(()=>null)]);
-  if(currentState!==state||currentUser!==user||page!==currentPage)return "";
+  if(!current())return "";
+  if(!biSameFilters(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
   state.biOverviewFilters=filters;
   return biOverviewView(report,filters,user.role==="manager"?extra:null,user.role==="admin"?extra:null);
  }
  const report=await api(query);
- if(currentState!==state||currentUser!==user||page!==currentPage)return "";
- state.report=report;state.filters=filters;state.biRequestedFilters=filters;
+ if(!current())return "";
+ if(!biSameFilters(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
+ state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
  return biReportView(report,filters);
 }
+function biSwitchTab(val){
+ if(!biReportReady())return false;
+ state.biTab=val;
+ const panel=document.querySelector("#biBreakdown");
+ if(!panel)return false;
+ panel.innerHTML=biReportSection(state.report,val);
+ document.querySelectorAll(".bi-tab").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.act==="bi-tab:"+val)));
+ biBindInventory();document.querySelector('[data-act="bi-tab:'+val+'"]')?.focus();return true;
+}
+async function biExport(){
+ if(!biReportReady())throw Error("Open a current authorized report before exporting.");
+ if(biExportBusy())return;
+ const captured=state,actor=user,requestToken=token,report=state.report,version=renderId,filters={...state.filters};
+ const req={version};state.biExportRequest=req;
+ const current=()=>state===captured&&user===actor&&token===requestToken&&biReportReady()&&renderId===version&&state.report===report&&biSameFilters(state.filters,filters);
+ const message=msg=>{if(current()){const n=document.querySelector("#biExportStatus");if(n)n.textContent=msg;}};
+ const button=document.querySelector('[data-act="export"]');if(button)button.disabled=true;
+ message("Preparing sales CSV for the applied filters…");
+ try{
+  const res=await fetch("/api/v1/reports/export?"+new URLSearchParams(filters),{headers:{Authorization:"Bearer "+requestToken}});
+  if(state!==captured||user!==actor||token!==requestToken)return;
+  if(res.status===401){clearSession();if(dialog.open)dialog.close();login();return;}
+  if(!current())return;
+  if(!res.ok)throw Error("CSV export failed. Try again after refreshing the report.");
+  if(!/^text\/csv(?:;|$)/i.test(res.headers.get("content-type")||""))throw Error("The server did not return a sales CSV. No file was downloaded.");
+  const blob=await res.blob();if(!current())return;
+  const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="agrigrow-sales.csv";
+  try{a.click();message("Sales CSV download requested. The export uses current server data and the applied filters.");}
+  finally{setTimeout(()=>URL.revokeObjectURL(url),30000);}
+ }catch(ex){message(ex.message||"CSV export failed. No file was downloaded.");}
+ finally{
+  if(state===captured&&state.biExportRequest===req){delete state.biExportRequest;if(current()){const b=document.querySelector('[data-act="export"]');if(b)b.disabled=false;}}
+ }
+}
 async function biAction(op,val,other){
- if(!["bi-open","bi-tab","bi-range"].includes(op))return false;
+ if(!["bi-open","bi-tab","bi-range","export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
- if(op==="bi-open"){
+ if(op==="export"){await biExport();return true;}
+ if(op==="bi-open"||op==="bi-tab"){
   if(!biTabs.some(([id])=>id===val))throw Error("Unknown report section.");
+  if(page==="Reports"&&biSwitchTab(val))return true;
+  if(op==="bi-tab"&&page!=="Reports")return false;
   if(page==="Overview")state.biRequestedFilters={...(state.biOverviewFilters||biDefaultFilters())};
   state.biTab=val;page="Reports";await render(true);return true;
  }
  if(page!=="Reports")return false;
- if(op==="bi-tab"){
-  if(!biTabs.some(([id])=>id===val))throw Error("Unknown report section.");
-  state.biTab=val;
-  // Section switches are local to the successfully fetched report.
-  const main=document.querySelector("#main");
-  if(main&&state.report&&state.filters){main.innerHTML=biReportView(state.report,state.filters);biBind();main.querySelector(`[data-act="bi-tab:${val}"]`)?.focus();}
-  else await render(true);
-  return true;
- }
  if(!["week","month30","month","all"].includes(val))throw Error("Unknown report period.");
  const category=document.querySelector("#biReportFilters [name=category]")?.value||"";
  state.biRequestedFilters=biRange(val,category);
  await render(true);return true;
 }
 function biBind(){
- if(!user||!["manager","admin"].includes(user.role)||page!=="Reports")return;
+ if(!biReportReady())return;
  const form=document.querySelector("#biReportFilters");
  if(form){
   form.onsubmit=async ev=>{
    ev.preventDefault();
-   const filters=Object.fromEntries(new FormData(form)), error=form.querySelector("#biFilterError");
-   if(filters.start>filters.end){error.textContent="Start date must be on or before the end date.";return;}
+   const filters=Object.fromEntries(new FormData(form)),error=form.querySelector("#biFilterError");
+   if(!form.reportValidity()||filters.start>filters.end){error.textContent="Start date must be on or before the end date.";return;}
    state.biRequestedFilters={start:filters.start,end:filters.end,category:filters.category};await render(true);
   };
  }
+ biBindInventory();
+}
+function biBindInventory(){
+ if(!biReportReady())return;
  const search=document.querySelector("#biInventorySearch"), status=document.querySelector("#biStockFilter"), results=document.querySelector("#biInventoryRows");
  if(search&&status&&results){
   const update=()=>{

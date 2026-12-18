@@ -110,7 +110,7 @@ async function action(a){let [op,val,other]=a.split(":"),id=Number(val);
     },"Change password","Password changed. Sign in with your new password.");return
  }
  if(op==="modalclose"){dialog.close();return}
- if(op==="export"){const r=await fetch("/api/v1/reports/export?"+new URLSearchParams(state.filters||{}),{headers:{Authorization:"Bearer "+token}});if(!r.ok)throw Error("Export failed");const blob=await r.blob(),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="agrigrow-sales.csv";a.click();URL.revokeObjectURL(url);return}
+
  if(op==="read"){await api("/notifications/read","POST");await render();return}
 }
 document.addEventListener("click",ev=>{const b=ev.target.closest("[data-act]");if(!b||b.disabled)return;ev.preventDefault();b.disabled=true;action(b.dataset.act).catch(err=>toast(err.message)).finally(()=>{if(b.isConnected)b.disabled=false;})});
