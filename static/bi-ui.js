@@ -194,7 +194,7 @@ function biManagerStock(rows){
  return Array.isArray(rows)&&rows.every(x=>x&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.name==="string"&&typeof x.unit==="string"&&Number.isSafeInteger(x.available)&&x.available>=0&&Number.isSafeInteger(x.threshold)&&x.threshold>=0)?rows:null;
 }
 function biManagerOpenPO(rows){
- return Array.isArray(rows)&&rows.every(x=>x&&["Draft","Approved","Partial","Received"].includes(x.status)&&Number.isSafeInteger(x.count)&&x.count>=0)?biSum(rows.filter(x=>["Approved","Partial"].includes(x.status)),"count"):null;
+ return Array.isArray(rows)&&rows.every(x=>x&&["Draft","Approved","Partial","Received"].includes(x.status)&&Number.isSafeInteger(x.count)&&x.count>0&&Number.isSafeInteger(x.ordered)&&x.ordered>=0&&Number.isSafeInteger(x.received)&&x.received>=0&&x.received<=x.ordered)?biSum(rows.filter(x=>["Approved","Partial"].includes(x.status)),"count"):null;
 }
 function biTaskMetric(heading,value,description,target,label){
  return `<article class="card bi-metric"><p class="bi-metric-label">${e(heading)}</p><strong>${value===null?"Unavailable":fmt(value)}</strong><p class="bi-muted">${e(description)}</p>${btn(label,target,"bi-metric-link")}</article>`;
@@ -221,7 +221,7 @@ function biManagerOverview(r,f,orders){
   <div class="bi-grid-panels bi-task-panels">${stockPanel}${queuePanel}</div>
   <div class="bi-grid-metrics bi-overview-report-metrics">${biMetric("Net sales",money(r.sales),"Completed line sales less accepted returns","sales")}${biMetric("Orders created",fmt(biSum(r.orders,"count")),"All current statuses of orders created in this period","orders")}</div>
   <div class="bi-grid-panels"><section class="card">${biHead("Net sales trend","Daily net sales by UTC completion date.",btn("View sales report","bi-open:sales","secondary"))}${biSalesBars(r,8)}</section>${biOrderPanel(r,true)}</div>
-  ${biPurchasePanel(r,true)}
+  ${open===null?`<section class="card">${biHead("Purchase orders","Current purchase order status.",btn("Open purchase orders","nav:Purchase orders","secondary"))}${biEmpty("Purchase order data unavailable","Refresh the overview to try again.")}</section>`:biPurchasePanel(r,true)}
   ${biMovementPanel(r,true)}
   <p class="bi-note">Inventory and order queue are current snapshots. Report and queue data are loaded separately and may refresh at different moments. No forecasts or unsupported service-level estimates are shown.</p></div>`;
 }
