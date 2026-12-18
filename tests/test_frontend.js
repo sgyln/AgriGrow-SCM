@@ -252,3 +252,33 @@ test("order recovery survives status changes without editing the saved payload",
  assert.doesNotMatch(h.run('orderUIDetail(returnedOrder)'),/Recover record accepted return/);
  assert.match(h.run('orderUIActionScreen(returnedOrder,"return",501)'),/Action no longer available/);
 });
+
+test("procurement uncertainty blocks additional drafts and preserves manager-only review",async()=>{
+ const h=await harness("manager");
+ h.run('state.procurementDraftNotice={payload:{supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-18"},supplier:"Supply <unsafe>",product:"Rice <unsafe>",inFlight:false}');
+ const markup=await h.render("Purchase orders");
+ assert.match(markup,/Draft creation not confirmed/);
+ assert.match(markup,/Supply &lt;unsafe&gt;/);
+ assert.match(markup,/PO-0401, PO-0402/);
+ assert.doesNotMatch(markup,/data-act="newpo"/);
+ assert.match(await h.action("newpo"),/Review earlier draft/);
+ await h.render("Purchase orders");
+ h.run("state.procurementDraftNotice.inFlight=true");
+ await assert.rejects(h.action("po-draft-reviewed"),/Review the purchase order list/);
+ h.run("state.procurementDraftNotice.inFlight=false");
+ await h.action("po-draft-reviewed");
+ assert.equal(h.run("state.procurementDraftNotice"),undefined);
+ assert.match(h.context.lastMarkup,/data-act="newpo"/);
+ const staff=await harness("staff");
+ staff.run('state.procurementDraftNotice={payload:{supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-18"},supplier:"Private supplier",product:"Private product"}');
+ assert.doesNotMatch(await staff.render("Purchase orders"),/Private supplier|Unit cost|po-draft-reviewed/);
+});
+test("receipt recovery treats 408 and 429 as ambiguous and locks in-flight actions",async()=>{
+ const h=await harness("staff");
+ for(const status of [408,429,500,503])assert.equal(h.run("procurementDefinitive({status:"+status+"})"),false);
+ for(const status of [400,403,409,422])assert.equal(h.run("procurementDefinitive({status:"+status+"})"),true);
+ h.run('state.procurementPendings={401:{id:401,payload:{accepted:3,rejected:0,lot:"QA",expiry:"",reason:""},idem:"fixture-key",inFlight:true}}');
+ assert.match(await h.action("po:401"),/Waiting for receipt response/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="receive:401"/);
+ assert.match(await h.action("receive:401"),/type="submit" disabled/);
+});

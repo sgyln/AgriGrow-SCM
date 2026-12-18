@@ -221,6 +221,149 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(rows.filter(has_text="Issue")).to_have_count(1)
         self.expect(rows.filter(has_text="Return")).to_have_count(1)
 
+    def test_manager_procurement_and_staff_receipt_recovery(self):
+        manager = self.start_role("manager", 1024)
+        self.go(manager, "Suppliers", 1024)
+        manager.get_by_role("button", name="Add supplier", exact=True).click()
+        self.ready(manager, "New supplier")
+        manager.get_by_label("Supplier name").fill("QA synthetic supplier")
+        manager.get_by_label("Contact details").fill("QA receiving desk")
+        manager.get_by_label("Lead time (days)").fill("3")
+        manager.get_by_role("button", name="Create supplier", exact=True).click()
+        self.ready(manager, "QA synthetic supplier")
+
+        self.go(manager, "Purchase orders", 1024)
+        manager.get_by_role("button", name="Create purchase order", exact=True).click()
+        self.ready(manager, "Create purchase order")
+        manager.get_by_label("Supplier", exact=True).select_option(label="QA synthetic supplier")
+        manager.get_by_label("Product / SKU").select_option(value="4")
+        manager.get_by_label("Expected delivery date").fill("2027-01-10")
+        manager.get_by_label("Ordered quantity").fill("4")
+        manager.get_by_label("Unit cost (PHP)").fill("75")
+        self.expect(manager.locator("#procurementDraftPreview")).to_contain_text("300")
+
+        # The draft API is NOT idempotent. Drop a real successful response;
+        # the UI must report uncertainty and show current matching records,
+        # never silently submit a second identical draft.
+        draft_pattern = "**/api/v1/purchase-orders"
+        draft_response = []
+        def lose_draft(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            result = route.fetch()
+            draft_response.append((result.status, result.json()))
+            route.abort()
+        manager.route(draft_pattern, lose_draft)
+        manager.get_by_role("button", name="Save draft", exact=True).click()
+        self.ready(manager, "Purchase orders")
+        self.assertEqual(len(draft_response), 1)
+        self.assertEqual(draft_response[0][0], 200)
+        po_id = draft_response[0][1]["id"]
+        ref = f"PO-{po_id:04d}"
+        warning = manager.locator(".procurement-warning")
+        self.expect(warning).to_contain_text("Draft creation not confirmed")
+        self.expect(warning).to_contain_text(ref)
+        self.expect(manager.get_by_role("button", name="Create purchase order", exact=True)).to_have_count(0)
+        self.expect(manager.locator("#procurementTable tbody tr").filter(has_text="QA synthetic supplier")).to_have_count(1)
+        manager.get_by_role("button", name="I reviewed the purchase orders", exact=True).click()
+        self.ready(manager, "Purchase orders")
+        self.expect(warning).to_have_count(0)
+        self.expect(manager.get_by_role("button", name="Create purchase order", exact=True)).to_be_visible()
+        manager.unroute(draft_pattern, lose_draft)
+
+        manager.get_by_role("button", name="View " + ref, exact=True).click()
+        self.ready(manager, ref)
+        self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Draft")
+        manager.get_by_role("button", name="Approve", exact=True).click()
+        self.ready(manager, "Approve " + ref)
+        approval_pattern = f"**/api/v1/purchase-orders/{po_id}/approve"
+        approval_status = []
+        def lose_approval(route):
+            approval_status.append(route.fetch().status)
+            route.abort()
+        manager.route(approval_pattern, lose_approval)
+        manager.get_by_role("button", name="Approve purchase order", exact=True).click()
+        self.ready(manager, ref)
+        self.assertEqual(approval_status, [200])
+        self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Approved")
+        self.expect(manager.get_by_role("button", name="Approve", exact=True)).to_have_count(0)
+        manager.unroute(approval_pattern, lose_approval)
+
+        staff = self.start_role("staff", 768)
+        self.go(staff, "Purchase orders", 768)
+        staff.get_by_role("button", name="View " + ref, exact=True).click()
+        self.ready(staff, ref)
+        self.expect(staff.locator("#main")).not_to_contain_text("Unit cost")
+        self.expect(staff.get_by_role("button", name="Approve", exact=True)).to_have_count(0)
+        staff.get_by_role("button", name="Receive", exact=True).click()
+        self.ready(staff, "Receive goods · " + ref)
+        staff.get_by_label("Accepted quantity").fill("2")
+        staff.get_by_label("Rejected quantity").fill("1")
+        self.assertTrue(staff.locator('[name="reason"]').evaluate("(el) => el.required"))
+        self.expect(staff.locator("#procurementReceiptPreview")).to_contain_text("Outstanding after receipt: 2")
+        staff.get_by_label("Rejection reason / notes").fill("Synthetic damaged items")
+        staff.get_by_label("Lot reference (optional)").fill("QA-LOT-1")
+        staff.get_by_label("Expiry date (optional)").fill("2027-06-30")
+        staff.get_by_role("button", name="Post receipt", exact=True).click()
+        self.ready(staff, "Goods receipt recorded")
+        partial_ref = staff.locator(".procurement-success h2").inner_text()
+        staff.get_by_role("button", name="View purchase order", exact=True).click()
+        self.ready(staff, ref)
+        self.expect(staff.locator(".procurement-summary .pill")).to_have_text("Partial")
+        self.expect(staff.locator("#main tbody tr")).to_have_count(1)
+        self.expect(staff.locator("#main tbody tr")).to_contain_text("QA-LOT-1")
+
+        # A synthetic gateway 429 after the real successful final receipt is
+        # uncertain. The full order must still expose a safe, identical retry.
+        receipt_pattern = f"**/api/v1/purchase-orders/{po_id}/receipts"
+        attempts, first_receipt = [], []
+        def lose_receipt(route):
+            request = route.request
+            attempts.append((request.headers.get("idempotency-key"), request.post_data))
+            if len(attempts) == 1:
+                result = route.fetch()
+                first_receipt.append((result.status, result.json()))
+                route.fulfill(status=429, content_type="application/json", body='{"detail":"Synthetic gateway response"}')
+            else:
+                route.continue_()
+        staff.route(receipt_pattern, lose_receipt)
+        staff.get_by_role("button", name="Receive", exact=True).click()
+        self.ready(staff, "Receive goods · " + ref)
+        staff.get_by_label("Accepted quantity").fill("2")
+        staff.get_by_label("Lot reference (optional)").fill("QA-LOT-2")
+        staff.get_by_role("button", name="Post receipt", exact=True).click()
+        self.ready(staff, ref)
+        self.assertEqual(first_receipt[0][0], 200)
+        final_ref = "REC-" + str(first_receipt[0][1]["receipt_id"])
+        self.expect(staff.locator(".procurement-summary .pill")).to_have_text("Received")
+        self.expect(staff.get_by_role("button", name="Recover receipt", exact=True)).to_be_visible()
+        staff.get_by_role("button", name="Recover receipt", exact=True).click()
+        self.ready(staff, "Receive goods · " + ref)
+        self.expect(staff.get_by_label("Accepted quantity")).to_have_value("2")
+        self.expect(staff.get_by_label("Accepted quantity")).to_be_disabled()
+        self.expect(staff.get_by_label("Lot reference (optional)")).to_have_value("QA-LOT-2")
+        staff.get_by_role("button", name="Retry same receipt", exact=True).click()
+        self.ready(staff, "Goods receipt recorded")
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(attempts[0][0])
+        self.assertEqual(attempts[0], attempts[1])
+        self.expect(staff.locator(".procurement-success h2")).to_have_text(final_ref)
+        staff.unroute(receipt_pattern, lose_receipt)
+        staff.get_by_role("button", name="View purchase order", exact=True).click()
+        self.ready(staff, ref)
+        history = staff.locator("#main tbody tr")
+        self.expect(history).to_have_count(2)
+        self.expect(history.filter(has_text=partial_ref)).to_have_count(1)
+        self.expect(history.filter(has_text=final_ref)).to_have_count(1)
+        self.expect(staff.get_by_role("button", name="Recover receipt", exact=True)).to_have_count(0)
+        staff.get_by_role("button", name="View stock ledger", exact=True).click()
+        self.ready(staff, "Garden hand sprayer")
+        moves = staff.locator("#main tbody tr").filter(has_text="Receipt")
+        self.expect(moves).to_have_count(2)
+        self.expect(moves.filter(has_text=partial_ref)).to_contain_text("+2")
+        self.expect(moves.filter(has_text=final_ref)).to_contain_text("+2")
+
     def test_manager_workspace_navigation_and_reports(self):
         page = self.start_role("manager", 1440)
         for name in ("Inventory", "Catalog", "Stock alerts", "Orders", "Suppliers",
