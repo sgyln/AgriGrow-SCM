@@ -1235,6 +1235,100 @@ class BrowserAcceptance(unittest.TestCase):
         api(other, "/auth/sign-out", "POST", {}, bearer=other_token)
         api(other, "/me", bearer=other_token, expected=401)
 
+    def test_manager_overview_operational_queue_and_responsive_layout(self):
+        page = self.start_role("manager", 1440)
+        headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+        def get(path):
+            response = page.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+        # Create one real pending order so the fixture exercises the positive
+        # queue even when another browser case has already completed ORD-0004.
+        farmer = page.request.post(self.url + "/api/v1/auth/demo-sign-in", data={"role": "farmer"})
+        self.assertEqual(farmer.status, 200)
+        farmer_headers = {"Authorization": "Bearer " + farmer.json()["token"], "Idempotency-Key": secrets.token_urlsafe(18)}
+        products = page.request.get(self.url + "/api/v1/listings", headers=farmer_headers)
+        self.assertEqual(products.status, 200)
+        item = next(p for p in products.json() if p["store_id"] == 1 and p["available"] > 0)
+        placed = page.request.post(self.url + "/api/v1/orders", headers=farmer_headers, data={
+            "store_id": 1, "lines": [{"listing_id": item["id"], "quantity": 1,
+                                      "expected_unit_price": item["price"]}],
+            "fulfillment": "Pickup", "payment_method": "Cash", "contact": "Synthetic overview QA"})
+        self.assertEqual(placed.status, 200)
+        qa_order_id = placed.json()["id"]
+        def cleanup_pending():
+            cancelled = page.request.post(self.url + f"/api/v1/orders/{qa_order_id}/cancel", headers={
+                **headers, "Idempotency-Key": secrets.token_urlsafe(18)}, data={"reason": "Synthetic QA cleanup"})
+            self.assertEqual(cancelled.status, 200)
+        self.addCleanup(cleanup_pending)
+        page.locator('#main [data-act="reload"]').click()
+        orders = get("/orders")
+        pending = {o["id"] for o in orders if o["status"] in ("Submitted", "Confirmed", "Ready")}
+        terminal = {o["id"] for o in orders if o["status"] in ("Completed", "Cancelled")}
+        self.assertTrue(terminal, "The disposable fixture contains completed orders")
+        self.ready(page, "Store overview")
+        queue = page.locator("#main section").filter(has=page.get_by_role("heading", name="Store order queue", exact=True))
+        self.expect(queue).to_be_visible()
+        rendered = queue.locator('button[data-act^="order:"]').evaluate_all(
+            "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
+        self.assertEqual(len(rendered), min(5, len(pending)))
+        self.assertTrue(set(rendered).issubset(pending))
+        self.assertFalse(set(rendered) & terminal)
+        self.assertIn(qa_order_id, rendered)
+        for order_id in terminal:
+            self.expect(queue).not_to_contain_text(f"ORD-{order_id:04d}")
+        report = get("/reports")
+        risk = {r["name"] for r in report["inventory"] if r["available"] <= r["threshold"]}
+        stock = page.locator("#main section").filter(has=page.get_by_role("heading", name="Stock risks", exact=True))
+        self.expect(stock).to_be_visible()
+        for name in risk if len(risk) <= 5 else []:
+            self.expect(stock).to_contain_text(name)
+        # Operational sections precede analytical trend detail rather than
+        # pushing the current actionable queue below the report panels.
+        trend = page.get_by_role("heading", name="Net sales trend", exact=True)
+        if trend.count():
+            self.assertLess(queue.bounding_box()["y"], trend.bounding_box()["y"])
+            self.assertLess(stock.bounding_box()["y"], trend.bounding_box()["y"])
+        self.expect(page.locator('#sidebar img[src$="agrigrow-logo.svg"]')).to_be_visible()
+        self.assertTrue(page.locator('#sidebar img[src$="agrigrow-logo.svg"]').evaluate("img => img.complete && img.naturalWidth > 0"))
+        for width in (1024, 768, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            self.expect(queue).to_be_visible()
+            self.expect(stock).to_be_visible()
+            self.no_page_overflow(page)
+        if rendered:
+            queue.locator(f'[data-act="order:{rendered[0]}"]').click()
+            self.ready(page, f"ORD-{rendered[0]:04d}")
+            self.go(page, "Overview", 390)
+        queue.locator('[data-act="nav:Orders"]').click()
+        self.ready(page)
+        self.assertEqual(page.evaluate("location.hash"), "#/orders")
+
+    def test_manager_overview_queue_unavailable_and_recovery(self):
+        page = self.start_role("manager", 390)
+        pattern = "**/api/v1/orders"
+        def fail_queue(route):
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic queue unavailable"}')
+        page.route(pattern, fail_queue)
+        page.locator('#main [data-act="reload"]').click()
+        self.ready(page, "Store overview")
+        queue = page.locator("#main section").filter(has=page.get_by_role("heading", name="Store order queue", exact=True))
+        self.expect(queue).to_contain_text("Order queue unavailable")
+        self.expect(queue.locator('button[data-act^="order:"]')).to_have_count(0)
+        self.expect(queue).not_to_contain_text("No pending orders")
+        self.no_page_overflow(page)
+        page.unroute(pattern, fail_queue)
+        page.locator('#main [data-act="reload"]').click()
+        self.ready(page, "Store overview")
+        self.expect(queue).not_to_contain_text("Order queue unavailable")
+        current = page.request.get(self.url + "/api/v1/orders", headers={
+            "Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")})
+        self.assertEqual(current.status, 200)
+        if not any(o["status"] in ("Submitted", "Confirmed", "Ready") for o in current.json()):
+            self.expect(queue).to_contain_text("No pending orders")
+            self.expect(queue.locator('button[data-act^="order:"]')).to_have_count(0)
+        self.no_page_overflow(page)
+
     def test_manager_workspace_navigation_and_reports(self):
         page = self.start_role("manager", 1440)
         for name in ("Inventory", "Catalog", "Stock alerts", "Orders", "Suppliers",

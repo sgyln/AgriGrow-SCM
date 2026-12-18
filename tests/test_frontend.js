@@ -71,7 +71,7 @@ async function harness(role){
    return result;
   }
   if(endpoint==="/reports"){
-   const result=response({...report,movements:fixture.movementMissing?undefined:fixture.movements,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
+   const result=response({...report,...fixture.dashboardReport,movements:fixture.movementMissing?undefined:fixture.movements,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
    if(fixture.holdReport){fixture.holdReport=false;return await new Promise(resolve=>fixture.releaseReport=()=>resolve(result));}
    return result;
   }
@@ -97,6 +97,8 @@ async function harness(role){
    if(fixture.holdAudit){fixture.holdAudit=false;return await new Promise(resolve=>fixture.releaseAudit=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},503);
+  if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
   if(endpoint==="/admin/stores"&&fixture.storeListFailure)return response({detail:"Service unavailable"},503);
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
   const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
@@ -799,4 +801,57 @@ test("audit admin filters, stale responses and missing or failed pages remain ho
  assert.equal(h.run("mgAuditState().filters.store_id"),"2");
  await h.action("mg-audit-refresh");
  assert.deepEqual(h.requests.at(-1).query,{limit:"50",store_id:"2"});
+});
+
+
+test("manager operational dashboard uses scoped task counts, real stock and pending records",async()=>{
+ const h=await harness("manager");
+ h.fixture.dashboardOrders=[{...order,id:7,status:"Submitted"},{...order,id:4,status:"Confirmed"},{...order,id:6,status:"Ready"},completed,{...order,id:9,status:"Cancelled"}];
+ h.fixture.dashboardReport={procurement:[{status:"Draft",count:9,ordered:10,received:0},{status:"Approved",count:2,ordered:5,received:0},{status:"Partial",count:1,ordered:5,received:2},{status:"Received",count:5,ordered:5,received:5}]};
+ const html=await h.render("Overview");
+ assert.match(html,/Active listings<\/p><strong>1<\/strong>/);
+ assert.match(html,/Low-stock listings<\/p><strong>1<\/strong>/);
+ assert.match(html,/Pending orders<\/p><strong>3<\/strong>/);
+ assert.match(html,/Open purchase orders<\/p><strong>3<\/strong>/);
+ assert.match(html,/Rice &lt;unsafe&gt;/);
+ assert.doesNotMatch(html,/Rice <unsafe>|Synthetic address|Synthetic contact/);
+ assert.match(html,/data-act="mg-stock:101"/);
+ const queue=html.slice(html.indexOf("Store order queue"),html.indexOf("bi-overview-report-metrics"));
+ assert.deepEqual([...queue.matchAll(/data-act="order:(\d+)"/g)].map(x=>x[1]),["7","6","4"]);
+ assert.doesNotMatch(queue,/ORD-0202|ORD-0009/);
+ assert.ok(html.indexOf("Stock risks")<html.indexOf("Net sales trend"));
+ assert.ok(html.indexOf("Store order queue")<html.indexOf("Net sales trend"));
+ assert.match(html,/data-act="newpo"/);
+ assert.match(html,/data-act="bi-open:sales"/);
+ assert.equal(h.requests.some(x=>x.endpoint==="/admin/stores"),false);
+ assert.equal(Object.hasOwn(h.requests.find(x=>x.endpoint==="/reports").query,"store_id"),false);
+ const admin=await harness("admin"), a=await admin.render("Overview");
+ assert.match(a,/Platform overview/);assert.match(a,/Store administration/);
+ assert.doesNotMatch(a,/bi-task-metrics|data-act="newpo"|Store order queue/);
+ assert.equal(admin.requests.some(x=>x.endpoint==="/orders"),false);
+});
+
+test("manager dashboard distinguishes failed, malformed and out-of-scope queue from verified empty",async()=>{
+ const h=await harness("manager");
+ for(const rows of [{bad:true},[{...order,store_id:2}],[{...order,status:"Unknown"}]]){
+  h.fixture.dashboardOrders=rows;
+  const html=await h.render("Overview");
+  assert.match(html,/Pending orders<\/p><strong>Unavailable<\/strong>/);
+  assert.match(html,/Order queue unavailable/);
+  assert.doesNotMatch(html,/No pending orders|data-act="order:/);
+ }
+ h.fixture.orderQueueFailure=true;
+ assert.match(await h.render("Overview"),/Order queue unavailable/);
+ h.fixture.orderQueueFailure=false;
+ h.fixture.dashboardOrders=[completed];
+ const empty=await h.render("Overview");
+ assert.match(empty,/Pending orders<\/p><strong>0<\/strong>/);
+ assert.match(empty,/No pending orders/);
+ assert.doesNotMatch(empty,/Order queue unavailable/);
+ h.fixture.dashboardReport={inventory:null,procurement:null};
+ const invalid=await h.render("Overview");
+ assert.match(invalid,/Active listings<\/p><strong>Unavailable<\/strong>/);
+ assert.match(invalid,/Low-stock listings<\/p><strong>Unavailable<\/strong>/);
+ assert.match(invalid,/Open purchase orders<\/p><strong>Unavailable<\/strong>/);
+ assert.match(invalid,/Stock data unavailable/);
 });
