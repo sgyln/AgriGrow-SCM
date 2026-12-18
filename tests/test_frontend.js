@@ -282,3 +282,33 @@ test("receipt recovery treats 408 and 429 as ambiguous and locks in-flight actio
  assert.doesNotMatch(h.context.lastMarkup,/data-act="receive:401"/);
  assert.match(await h.action("receive:401"),/type="submit" disabled/);
 });
+
+test("catalog writes with uncertain responses require manager review and escape values",async()=>{
+ const h=await harness("manager");
+ h.run('managementState().listingWrite={id:null,sku:"SEED-1",payload:{price:12500,threshold:4},inFlight:true}');
+ assert.match(await h.render("Catalog"),/Listing submission in progress/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="newlisting"|mg-listing-reviewed/);
+ await assert.rejects(h.action("mg-listing-reviewed"),/Review the catalog first/);
+ h.run("managementState().listingWrite.inFlight=false");
+ assert.match(await h.render("Catalog"),/Listing change not confirmed/);
+ assert.match(h.context.lastMarkup,/Rice &lt;unsafe&gt;/);
+ assert.match(await h.action("newlisting"),/Review listing changes/);
+ await h.render("Catalog");
+ await h.action("mg-listing-reviewed");
+ assert.match(h.context.lastMarkup,/data-act="newlisting"/);
+ const staff=await harness("staff");
+ staff.run('managementState().listingWrite={id:null,sku:"PRIVATE-SKU",payload:{price:12500,threshold:4},inFlight:false}');
+ assert.doesNotMatch(await staff.render("Inventory"),/PRIVATE-SKU|mg-listing-reviewed/);
+});
+test("stock adjustment locks in flight and preserves ambiguity for 408 and 429",async()=>{
+ const h=await harness("manager");
+ for(const status of [408,429,500,503])assert.equal(h.run("mgWriteDefinitive({status:"+status+"})"),false);
+ for(const status of [400,403,409,422])assert.equal(h.run("mgWriteDefinitive({status:"+status+"})"),true);
+ h.run('managementState().adjustments={101:{payload:{delta:3,reason:"QA <unsafe>"},idem:"fixture-key",inFlight:true}}');
+ assert.match(await h.action("mg-stock:101"),/Waiting for adjustment response/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="adjust:101"/);
+ assert.match(await h.action("adjust:101"),/type="submit" disabled/);
+ assert.match(h.context.lastMarkup,/QA &lt;unsafe&gt;/);
+ h.run("managementState().adjustments[101].inFlight=false");
+ assert.match(await h.action("mg-stock:101"),/Recover adjustment/);
+});
