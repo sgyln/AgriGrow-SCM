@@ -35,15 +35,25 @@ function response(value,status=200){return {ok:status>=200&&status<300,status,js
 async function harness(role){
  const elements=new Map(),storage=new Map(),requests=[];
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
- const fixture={timeoutCheckout:false};
+ const fixture={timeoutCheckout:false},downloads=[];
  async function fetch(url,opts={}){
-  const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0];
-  const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body});
+  const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0],query=Object.fromEntries(new URLSearchParams(String(url).split("?")[1]||""));
+  const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body,query});
   if(method==="POST"&&endpoint==="/orders"){
    if(fixture.timeoutCheckout){fixture.timeoutCheckout=false;throw Error("Synthetic network timeout");}
    return response({...order,id:203,status:"Submitted"});
   }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
+  if(endpoint==="/reports/export"){
+   const result={ok:true,status:200,headers:{get:()=>fixture.invalidCsv?"application/json":"text/csv; charset=utf-8"},blob:async()=>({fixture:true})};
+   if(fixture.holdExport){fixture.holdExport=false;return await new Promise(resolve=>fixture.releaseExport=()=>resolve(result));}
+   return result;
+  }
+  if(endpoint==="/reports"){
+   const result=response({...report,...query,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
+   if(fixture.holdReport){fixture.holdReport=false;return await new Promise(resolve=>fixture.releaseReport=()=>resolve(result));}
+   return result;
+  }
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
   const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
    "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
@@ -54,7 +64,8 @@ async function harness(role){
   return response(endpoints[endpoint]);
  }
  const context=vm.createContext({console,fetch,crypto:webcrypto,URLSearchParams,Intl,Date,FormData:FixtureFormData,
-  document:{querySelector(s){if(!elements.has(s))elements.set(s,node());return elements.get(s);},querySelectorAll(){return [];},addEventListener(){},getElementById(s){return this.querySelector("#"+s);}},
+  URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL(){}},
+  document:{createElement(){return {click(){downloads.push(this.download)}};},querySelector(s){if(!elements.has(s))elements.set(s,node());return elements.get(s);},querySelectorAll(){return [];},addEventListener(){},getElementById(s){return this.querySelector("#"+s);}},
   sessionStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},
   matchMedia:()=>({matches:false,addEventListener(){}}),location:{pathname:"/",hash:"",search:""},history:{replaceState(){},pushState(){}},
   addEventListener(){},setTimeout(){return 1;},clearTimeout(){},confirm:()=>true});
@@ -69,7 +80,7 @@ async function harness(role){
  run('render=async()=>{++renderId;globalThis.lastMarkup=await screen();return lastMarkup};');
  const render=async page=>{context.fixturePage=page;const markup=await run('page=fixturePage;render()');return validate(markup,page);};
  const action=async value=>{context.fixtureAction=value;await run('action(fixtureAction)');return validate(context.lastMarkup,run("page"));};
- return {context,run,render,action,requests,storage,fixture};
+ return {context,run,render,action,requests,storage,fixture,downloads};
 }
 function validate(markup,page){
  assert.equal(typeof markup,"string",page+" returned no HTML");
@@ -348,4 +359,48 @@ test("manager account provisioning stays scoped and never exposes a role or stor
  await assert.rejects(h.action("newstore"),/access is required/);
  await assert.rejects(h.action("userstatus:1"),/cannot be managed/);
  assert.match(await h.action("userstatus:3"),/Deactivate QA Staff/);
+});
+
+
+test("reports discard a stale same-page response and reject mismatched filter echoes",async()=>{
+ const h=await harness("manager");
+ await h.render("Reports");
+ h.fixture.holdReport=true;
+ h.run('state.biRequestedFilters={start:"2026-01-01",end:"2026-12-31",category:"Seeds"}');
+ const old=h.run("render()");
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseReport,"function");
+ h.run('state.biRequestedFilters={start:"2026-02-01",end:"2026-12-31",category:"Tools"}');
+ await h.run("render()");
+ h.fixture.releaseReport();await old;
+ assert.equal(h.run("state.filters.category"),"Tools");
+ assert.equal(h.run("state.report.category"),"Tools");
+ assert.equal(h.run("biReportReady()"),true);
+ h.fixture.wrongReportEcho=true;
+ await assert.rejects(h.run("render()"),/does not match the requested filters/);
+ assert.equal(h.run("biReportReady()"),false);
+ await assert.rejects(h.run("biExport()"),/current authorized report/);
+});
+test("CSV export uses applied filters, locks duplicates and discards obsolete responses",async()=>{
+ const h=await harness("manager");
+ h.run('state.biRequestedFilters={start:"2026-12-17",end:"2026-12-17",category:"Seeds"}');
+ await h.render("Reports");
+ h.fixture.holdExport=true;
+ const pending=h.run("biExport()");
+ await new Promise(setImmediate);
+ assert.equal(h.run("biExportBusy()"),true);
+ await h.run("biExport()");
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports/export").length,1);
+ assert.deepEqual(h.requests.find(r=>r.endpoint==="/reports/export").query,{start:"2026-12-17",end:"2026-12-17",category:"Seeds"});
+ await h.render("Overview");
+ h.fixture.releaseExport();await pending;
+ assert.deepEqual(h.downloads,[]);
+ await h.render("Reports");
+ h.fixture.invalidCsv=true;await h.run("biExport()");
+ assert.deepEqual(h.downloads,[]);
+ h.fixture.invalidCsv=false;await h.run("biExport()");
+ assert.deepEqual(h.downloads,["agrigrow-sales.csv"]);
+ const staff=await harness("staff");
+ await assert.rejects(staff.action("export"),/unavailable for your role/);
+ assert.equal(staff.requests.filter(r=>r.endpoint==="/reports/export").length,0);
 });

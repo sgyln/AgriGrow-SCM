@@ -5,6 +5,7 @@ The workflow explicitly enables these tests; missing Chromium then fails rather
 than silently skipping the browser gate.
 """
 import os
+import csv
 import secrets
 import re
 from pathlib import Path
@@ -513,6 +514,156 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(moves).to_have_count(2)
         self.expect(moves.filter(has_text=partial_ref)).to_contain_text("+2")
         self.expect(moves.filter(has_text=final_ref)).to_contain_text("+2")
+
+    def test_bi_scoped_report_and_csv_reconciliation(self):
+        manager = self.start_role("manager", 1024)
+        admin = self.start_role("admin", 390)
+        farmer = self.start_role("farmer", 360)
+
+        # All setup calls go to the same isolated loopback app, using
+        # actual authorized sessions and ephemeral synthetic credentials.
+        def session(p):
+            return p.evaluate("sessionStorage.getItem('agri_token')")
+
+        def call(p, path, method="GET", body=None, token=None):
+            headers = {"Authorization": "Bearer "+(token or session(p))}
+            if method == "POST":
+                headers["Idempotency-Key"] = secrets.token_urlsafe(18)
+                res = p.request.post(self.url+"/api/v1"+path, headers=headers, data=body)
+            else:
+                res = p.request.get(self.url+"/api/v1"+path, headers=headers)
+            self.assertEqual(res.status, 200, "Disposable setup call: "+path)
+            return res.json()
+
+        second_email = "qa-bi-manager@example.invalid"
+        second_password = secrets.token_urlsafe(24)
+        call(admin, "/admin/users", "POST",
+             {"name": "QA second store BI manager", "email": second_email,
+              "password": second_password, "role": "manager", "store_id": 2})
+        signed = admin.request.post(self.url+"/api/v1/auth/sign-in",
+                                    data={"email": second_email, "password": second_password})
+        self.assertEqual(signed.status, 200)
+        second_token = signed.json()["token"]
+
+        listings = call(farmer, "/listings")
+        corn = next(x for x in listings if x["id"] == 1)
+        vegetable = next(x for x in listings if x["id"] == 7)
+        def complete(listing, quantity, actor, token=None, returned=0):
+            order = call(farmer, "/orders", "POST",
+                         {"store_id": listing["store_id"],
+                          "lines": [{"listing_id": listing["id"], "quantity": quantity,
+                                     "expected_unit_price": listing["price"]}],
+                          "fulfillment": "Pickup", "payment_method": "Cash",
+                          "contact": "Synthetic BI scenario"})
+            for op in ("confirm", "prepare", "handover"):
+                order = call(actor, f"/orders/{order['id']}/{op}", "POST", {}, token)
+            if returned:
+                order = call(actor, f"/orders/{order['id']}/return", "POST",
+                             {"line_id": order["lines"][0]["id"], "qty": returned,
+                              "reason": "Synthetic BI accepted return"}, token)
+            self.assertEqual(order["status"], "Completed")
+            return order
+
+        one = complete(corn, 2, manager, returned=1)
+        two = complete(vegetable, 3, admin, token=second_token)
+        day1, day2 = one["completed_at"][:10], two["completed_at"][:10]
+        start, end = min(day1, day2), max(day1, day2)
+        manager_cents = (one["lines"][0]["qty"]-one["lines"][0]["returned"])*one["lines"][0]["price"]
+        second_cents = two["lines"][0]["qty"]*two["lines"][0]["price"]
+        call(manager, "/purchase-orders/1/receipts", "POST",
+             {"accepted": 2, "rejected": 0, "lot": "QA-BI", "reason": "Synthetic BI receipt"})
+
+        def set_filters(p, width, begin, finish, category="Seeds"):
+            self.go(p, "Reports", width)
+            p.locator('#biReportFilters input[name="start"]').fill(begin)
+            p.locator('#biReportFilters input[name="end"]').fill(finish)
+            p.locator('#biReportFilters select[name="category"]').select_option(value=category)
+            p.get_by_role("button", name="Apply filters", exact=True).click()
+            self.ready(p, "Business intelligence")
+            self.expect(p.locator(".bi-scope-bar")).to_contain_text(begin+" – "+finish)
+            self.expect(p.locator(".bi-scope-bar")).to_contain_text(category)
+        def tab(p, label):
+            p.get_by_role("button", name=label, exact=True).click()
+            self.expect(p.get_by_role("button", name=label, exact=True)).to_have_attribute("aria-pressed", "true")
+            self.no_page_overflow(p)
+        def sales_total(p, cents):
+            self.expect(p.locator(".bi-metric").filter(has_text="Net sales").locator("strong")).to_have_text(f"₱{cents/100:,.2f}")
+        def export(p):
+            with p.expect_download() as info:
+                p.get_by_role("button", name="Export sales CSV", exact=True).click()
+            download = info.value
+            self.assertEqual(download.suggested_filename, "agrigrow-sales.csv")
+            with open(download.path(), newline="", encoding="utf-8") as source:
+                return list(csv.reader(source))
+
+        set_filters(manager, 1024, start, end)
+        self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Your store")
+        sales_total(manager, manager_cents)
+        expected_manager_csv = [["Date", "Net sales PHP", "Units"], [day1, f"{manager_cents/100:.2f}", "1"]]
+        self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(1)
+        self.expect(manager.locator("#biBreakdown tbody tr")).to_contain_text(f"₱{manager_cents/100:,.2f}")
+        self.assertEqual(export(manager), expected_manager_csv)
+
+        # Tab switches retain unapplied form values, while the export
+        # continues to use the applied (explicitly displayed) filters.
+        manager.locator('#biReportFilters select[name="category"]').select_option(value="Tools")
+        tab(manager, "Orders")
+        self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
+        self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Seeds")
+        self.expect(manager.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
+        self.assertEqual(export(manager), expected_manager_csv)
+        manager.locator('#biReportFilters select[name="category"]').select_option(value="Seeds")
+
+        tab(manager, "Inventory")
+        self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(2)
+        self.expect(manager.locator("#biBreakdown")).not_to_contain_text(vegetable["name"])
+        manager.locator("#biInventorySearch").fill(corn["name"])
+        self.expect(manager.locator("#biInventoryResult")).to_have_text("1 matching listings")
+        self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(1)
+        tab(manager, "Purchasing")
+        self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(1)
+        row = manager.locator("#biBreakdown tbody tr")
+        self.expect(row).to_contain_text("Partial")
+        self.assertEqual(row.locator("td").all_inner_texts(), ["Partial", "1", "50", "2", "48"])
+
+        set_filters(admin, 390, start, end)
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
+        sales_total(admin, manager_cents+second_cents)
+        combined = {}
+        for day, cents, qty in ((day1, manager_cents, 1), (day2, second_cents, 3)):
+            prior = combined.get(day, (0, 0))
+            combined[day] = (prior[0]+cents, prior[1]+qty)
+        self.assertEqual(export(admin), [["Date", "Net sales PHP", "Units"]]+
+                         [[day, f"{totals[0]/100:.2f}", str(totals[1])] for day, totals in sorted(combined.items())])
+        tab(admin, "Orders")
+        self.expect(admin.locator("#biBreakdown")).to_contain_text("Denominator: 2 matching orders")
+        tab(admin, "Inventory")
+        self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts()[0:2], ["Seeds", "3"])
+        self.expect(admin.locator("#biBreakdown")).not_to_contain_text(vegetable["name"])
+        self.expect(admin.get_by_role("button", name="Open inventory", exact=True)).to_have_count(0)
+
+        # A deliberately invalid range does not replace the applied report.
+        manager.locator('#biReportFilters input[name="start"]').fill("2099-12-31")
+        manager.get_by_role("button", name="Apply filters", exact=True).click()
+        self.expect(manager.locator("#biFilterError")).to_contain_text("Start date must be on or before")
+        sales_total(manager, manager_cents)
+        set_filters(manager, 1024, "2000-01-01", "2000-01-01")
+        tab(manager, "Sales")
+        self.expect(manager.locator("#biBreakdown")).to_contain_text("No completed sales data")
+        sales_total(manager, 0)
+        self.assertEqual(export(manager), [["Date", "Net sales PHP", "Units"]])
+        tab(manager, "Inventory")
+        self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(2)
+
+        def fail_export(route):
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic export failure"}')
+        manager.route("**/api/v1/reports/export?*", fail_export)
+        manager.get_by_role("button", name="Export sales CSV", exact=True).click()
+        self.expect(manager.locator("#biExportStatus")).to_contain_text("CSV export failed")
+        self.expect(manager.get_by_role("button", name="Export sales CSV", exact=True)).to_be_enabled()
+        manager.unroute("**/api/v1/reports/export?*", fail_export)
+        self.assertEqual(export(manager), [["Date", "Net sales PHP", "Units"]])
+        self.no_page_overflow(manager)
 
     def test_manager_workspace_navigation_and_reports(self):
         page = self.start_role("manager", 1440)
