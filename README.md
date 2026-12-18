@@ -39,7 +39,6 @@ AGRIGROW_DB_BACKEND=supabase
 DATABASE_URL="postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/postgres?sslmode=require"
 AGRIGROW_AUTO_MIGRATE=1   # creates or upgrades the agrigrow schema on start
 AGRIGROW_SEED_DATA=0      # optional: don't load the starting data into an empty database
-AGRIGROW_SEED_PASSWORD=   # starting password for the four AgriGrow accounts
 python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
@@ -47,7 +46,13 @@ python -m uvicorn app:app --host 127.0.0.1 --port 8000
 
 ## Accounts
 
-The starting data includes four accounts. They share one starting password, which is never in the code: set it as `AGRIGROW_SEED_PASSWORD` in the host's environment settings (in Vercel: Project Settings > Environment Variables), then redeploy. Until it is set, the sign-in page says so and these accounts cannot sign in. Each person can change their password under Profile afterwards.
+The starting data includes four accounts. They share one starting password, which is never in the code or the starting data. You set it in Supabase:
+
+1. Open **Table Editor**, choose the `agrigrow` schema and open the `settings` table.
+2. In the `starting_password` row, type the password in `value` and save.
+3. Reload the sign-in page. AgriGrow sets the password on the four accounts and clears `value`, so it isn't kept as text.
+
+Until then, the sign-in page says the accounts are waiting for their starting password. Each person can change their password under Profile afterwards. For local development with SQLite, `AGRIGROW_SEED_PASSWORD` in the environment does the same job.
 
 | Role | Email | Sees |
 | --- | --- | --- |

@@ -108,7 +108,7 @@ class SecurityRegressions(unittest.TestCase):
             self.assertTrue(config.json()["accounts_ready"])
             self.assertNotIn("user-secret", config.text)
             self.assertNotIn("DATABASE_URL", config.text)
-            self.assertEqual(set(config.json()), {"accounts_ready", "database"})
+            self.assertEqual(set(config.json()), {"accounts_ready", "setup"})
             health = self.get("/health")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
@@ -315,6 +315,34 @@ class SecurityRegressions(unittest.TestCase):
     def test_demo_sign_in_is_gone(self):
         self.assertEqual(self.post("/auth/demo-sign-in", None, {"role": "farmer"}).status_code, 404)
         self.assertNotIn("demo", self.get("/config").json())
+
+    def test_starting_password_typed_into_settings_row(self):
+        typed = "Typed-in-Supabase-2026"
+        with app.db(True) as c:
+            row = app.one(c, "SELECT value,note FROM settings WHERE key=?", (app.PASSWORD_SETTING,))
+            self.assertEqual(row["value"], "")
+            self.assertIn("starting password", row["note"])
+            c.execute("UPDATE users SET hash=? WHERE email=?", (app.UNSET_HASH, EMAIL["staff"]))
+        try:
+            with patch.dict(os.environ, {app.SEED_PASSWORD_ENV: ""}):
+                config = self.get("/config").json()
+                self.assertFalse(config["accounts_ready"])
+                self.assertEqual(config["setup"], "password")
+                with app.db(True) as c:
+                    c.execute("UPDATE settings SET value=? WHERE key=?", (typed, app.PASSWORD_SETTING))
+                # Signing in straight away applies the password without a page reload.
+                self.assertEqual(self.login(EMAIL["staff"], typed).status_code, 200)
+                config = self.get("/config").json()
+                self.assertTrue(config["accounts_ready"])
+                self.assertEqual(config["setup"], "")
+                with app.db() as c:
+                    row = app.one(c, "SELECT value,note FROM settings WHERE key=?", (app.PASSWORD_SETTING,))
+                self.assertEqual(row["value"], "")
+                self.assertIn("cleared", row["note"])
+                self.assertEqual(self.login(EMAIL["manager"], SEED_SECRET).status_code, 200)
+        finally:
+            with app.db(True) as c:
+                c.execute("UPDATE users SET hash=? WHERE email=?", (app.password(SEED_SECRET), EMAIL["staff"]))
 
     def test_seed_accounts_wait_for_starting_password(self):
         with app.db(True) as c:

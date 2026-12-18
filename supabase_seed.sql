@@ -5,8 +5,8 @@
 --
 -- No passwords or password hashes are included. The four AgriGrow accounts
 -- (kaye, symon, asha, sapugay @agrigrow.ph) are created waiting for their
--- starting password; the app sets it from the AGRIGROW_SEED_PASSWORD
--- environment variable the next time it starts. Customer records are marked
+-- starting password; type it in the starting_password row of agrigrow.settings
+-- (Table Editor) and the app sets it on the next page load. Customer records are marked
 -- "no-login" and cannot sign in.
 --
 -- Dates are relative to the day this file was generated.

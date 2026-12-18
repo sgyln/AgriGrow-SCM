@@ -9,7 +9,7 @@ const dlgBody = document.querySelector("#modalbody");
 
 let token = sessionStorage.getItem("agri_token");
 let user = null;
-let config = { database: "", accounts_ready: true };
+let config = { setup: "", accounts_ready: true };
 let cart = JSON.parse(sessionStorage.getItem("agri_cart") || "[]");
 let renderSeq = 0;
 const view = {}; // per-page UI state (filters, selected rows, loaded data)
@@ -335,8 +335,8 @@ async function renderLogin() {
     ${fld("Password", "password", "", "password", 'placeholder="Enter your password" autocomplete="current-password" required')}
     <p class="error" data-error></p>
     <button class="btn primary block" type="submit">Sign in</button>
-    ${config.accounts_ready === false ? `<div class="setupnote"><strong>Starting password not set yet.</strong> Add <code>AGRIGROW_SEED_PASSWORD</code> in the Vercel project settings, then redeploy to sign in.</div>` : ""}
-    <p class="fineprint">Authorized AgriGrow Solutions staff and registered farmers only.${config.database ? " · " + esc(config.database) : ""}</p>
+    ${config.setup === "password" ? `<div class="setupnote"><strong>Accounts are waiting for their starting password.</strong> In Supabase, open Table Editor, choose the <code>agrigrow</code> schema and the <code>settings</code> table, and type the password in the <code>value</code> of the <code>starting_password</code> row. Then reload this page.</div>` : config.setup === "connect" ? `<div class="setupnote"><strong>Sign-in opens once this site is connected to the AgriGrow database.</strong></div>` : ""}
+    <p class="fineprint">Authorized AgriGrow Solutions staff and registered farmers only.</p>
   </form></section></div>`;
   document.title = "Sign in · AgriGrow SCM";
   document.querySelector("input[name=email]").focus();
@@ -347,30 +347,68 @@ async function startSession(t) {
   go("/dashboard");
 }
 
-/* ---------- SVG bar chart (Figma "Monthly Sales vs Procurement") ---------- */
+/* ---------- Charts (Figma "Monthly Sales vs Procurement"), in the logo colours ---------- */
+// Round axis steps (1, 2, 2.5, 5 x 10^n) so the gridlines read as clean values.
+const niceStep = (raw) => {
+  if (raw <= 0) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+};
+const axisLabel = (v, money) => {
+  if (!money) return num(v);
+  const x = v / 100;
+  if (x >= 1e6) return "₱" + +(x / 1e6).toFixed(1) + "M";
+  if (x >= 1e3) return "₱" + +(x / 1e3).toFixed(x >= 1e4 ? 0 : 1) + "K";
+  return "₱" + num(Math.round(x));
+};
+const swatch = (cls, label) => `<span><i class="${cls}"></i>${esc(label)}</span>`;
+
+// Vertical bars with a labelled value axis. series: [{ key, name, cls }]; a point with
+// highlight: true is drawn in amber (used for today's partial day).
 function barChart(points, opts = {}) {
-  const W = 760, H = opts.height || 240, padL = 8, padB = 26, padT = 18;
-  const two = points.some((p) => p.b !== undefined);
-  const max = Math.max(1, ...points.map((p) => Math.max(p.a || 0, p.b || 0)));
-  const slot = (W - padL * 2) / Math.max(points.length, 1);
-  const bw = Math.min(two ? 26 : 34, slot / (two ? 2.8 : 1.8));
-  const fmtV = (v) => (opts.money ? pesoShort(v) : num(v));
-  const hOf = (v) => ((v || 0) / max) * (H - padB - padT);
-  let bars = "";
+  const series = opts.series || [{ key: "a", name: "", cls: "s-leaf" }];
+  const vals = points.flatMap((p) => series.map((sr) => Number(p[sr.key] || 0)));
+  if (!vals.some((v) => v > 0)) return `<div class="chart-empty">${icon("chart")}<span>${esc(opts.empty || "Nothing recorded in this period yet.")}</span></div>`;
+  const W = 760, H = opts.height || 260, padL = 60, padR = 12, padT = 24, padB = 32;
+  // Counts (orders, units) keep whole-number steps; peso amounts can use 2.5 steps.
+  const raw = niceStep(Math.max(...vals) / 4), step = opts.money ? raw : Math.max(1, Math.ceil(raw));
+  const top = Math.ceil(Math.max(...vals) / step) * step;
+  const plotH = H - padT - padB, plotW = W - padL - padR;
+  const y = (v) => padT + plotH - (v / top) * plotH;
+  const money = (v) => (opts.money ? peso(v) : num(v));
+  let out = "";
+  for (let v = 0; v <= top + step / 2; v += step) {
+    out += `<line class="${v ? "grid" : "axis"}" x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}"/>` +
+      `<text class="ytick" x="${padL - 10}" y="${y(v) + 4}" text-anchor="end">${esc(axisLabel(v, opts.money))}</text>`;
+  }
+  const slot = plotW / points.length, n = series.length, gap = 4;
+  const bw = Math.min(n > 1 ? 26 : 34, (slot * 0.72 - gap * (n - 1)) / n);
+  const showValues = n === 1 && points.length <= 8;
   points.forEach((p, i) => {
     const cx = padL + slot * i + slot / 2;
-    const hA = hOf(p.a), xA = two ? cx - bw - 2 : cx - bw / 2;
-    bars += `<rect x="${xA}" y="${H - padB - hA}" width="${bw}" height="${Math.max(hA, 1)}" rx="5" fill="url(#gA)"><title>${esc(p.sub || p.label)}: ${esc(fmtV(p.a))}</title></rect>`;
-    if (two) {
-      const hB = hOf(p.b);
-      bars += `<rect x="${cx + 2}" y="${H - padB - hB}" width="${bw}" height="${Math.max(hB, 1)}" rx="5" fill="url(#gB)"><title>${esc(p.label)} procurement: ${esc(fmtV(p.b))}</title></rect>`;
-    }
-    if ((p.a || 0) > 0 && points.length <= 8) bars += `<text x="${two ? xA + bw / 2 : cx}" y="${H - padB - hA - 5}" text-anchor="middle" font-size="10" fill="#4b5b4b">${esc(fmtV(p.a))}</text>`;
-    bars += `<text x="${cx}" y="${H - 8}" text-anchor="middle" font-size="11" fill="#6b7a6b">${esc(p.label)}</text>`;
+    series.forEach((sr, j) => {
+      const v = Number(p[sr.key] || 0), x = cx - (bw * n + gap * (n - 1)) / 2 + j * (bw + gap);
+      const h = v ? Math.max(y(0) - y(v), 2) : 0;
+      const cls = p.highlight && n === 1 ? "s-amber" : sr.cls;
+      out += `<rect class="${cls}" x="${x.toFixed(1)}" y="${(y(0) - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="4"><title>${esc(p.sub || p.label)}${sr.name ? " · " + esc(sr.name) : ""}: ${esc(money(v))}</title></rect>`;
+      if (showValues && v) out += `<text class="vlabel" x="${(x + bw / 2).toFixed(1)}" y="${(y(0) - h - 6).toFixed(1)}" text-anchor="middle">${esc(opts.money ? pesoShort(v) : num(v))}</text>`;
+    });
+    out += `<text class="xtick${p.highlight ? " now" : ""}" x="${cx.toFixed(1)}" y="${H - 10}" text-anchor="middle">${esc(p.label)}</text>`;
   });
-  const grid = [0.25, 0.5, 0.75, 1].map((f) => { const y = H - padB - f * (H - padB - padT); return `<line x1="0" x2="${W}" y1="${y}" y2="${y}" stroke="#eef2ee"/>`; }).join("");
-  const defs = `<defs><linearGradient id="gA" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6fa86d"/><stop offset="1" stop-color="#9ec49d"/></linearGradient><linearGradient id="gB" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f2a97f"/><stop offset="1" stop-color="#f9ccb0"/></linearGradient></defs>`;
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || "Bar chart")}">${defs}${grid}<line x1="0" x2="${W}" y1="${H - padB}" y2="${H - padB}" stroke="#e3e9e3"/>${bars}</svg>`;
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || "Bar chart")}">${out}</svg>`;
+}
+
+// Horizontal bars: one row per item with its value at the end. Each item can carry a
+// second, thinner bar (value2) to compare against, such as stock against forecast.
+function hbars(items, opts = {}) {
+  if (!items.some((i) => (i.value || 0) > 0 || (i.value2 || 0) > 0)) return empty(opts.empty || "Nothing to show for this period.", "chart");
+  const max = Math.max(1, ...items.map((i) => Math.max(i.value || 0, i.value2 || 0)));
+  const fmt = opts.format || ((v) => (opts.money ? peso(v) : num(v)));
+  const pct = (v) => (((v || 0) / max) * 100).toFixed(1) + "%";
+  return `<div class="hbars">${items.map((i) => `<div class="hbar">
+    <div class="hl"><span class="t">${esc(i.label)}</span>${i.sub ? `<small>${esc(i.sub)}</small>` : ""}</div>
+    <div class="htrack"><span class="hfill ${i.cls || opts.cls || "s-leaf"}" style="width:${pct(i.value)}"></span>${i.value2 !== undefined ? `<span class="hfill thin ${opts.cls2 || "s-navy"}" style="width:${pct(i.value2)}"></span>` : ""}</div>
+    <div class="hv">${esc(fmt(i.value || 0))}${i.value2 !== undefined ? `<small>${esc(opts.label2 || "")} ${esc(fmt(i.value2 || 0))}</small>` : ""}</div></div>`).join("")}</div>`;
 }
 
 /* =====================================================================
@@ -385,6 +423,7 @@ ROUTES.dashboard = async () => {
   const delayedPo = d.open_pos.filter((p) => p.status !== "Draft" && p.eta < todayISO()).length;
   const pendingOrders = d.recent.filter((o) => !["Completed", "Cancelled"].includes(o.status));
   const chartLabel = (t) => asDate(t.date).toLocaleDateString("en-PH", { day: "numeric", ...TZ });
+  const daily = (key) => d.trend.map((t, i) => ({ label: chartLabel(t), sub: i === d.trend.length - 1 ? `Today (so far), ${day(t.date)}` : day(t.date), a: t[key], highlight: i === d.trend.length - 1 }));
   return head("Supply Chain Dashboard", "Overview of inventory, orders and procurement",
       mgr ? link("Reports", "/reports", "secondary", "chart") + btn("New purchase order", "po-new", { cls: "primary", icon: "plus" }) : link("Receive deliveries", "/purchase-orders", "primary", "clip")) +
     stats(
@@ -398,8 +437,8 @@ ROUTES.dashboard = async () => {
     card("Pending Customer Orders", table(["Order #", "Customer", "Total", "Status"], pendingOrders.map((o) => ({ go: "/orders/" + o.id, cells: [ordNo(o.id), esc(o.farmer_name), peso(o.total), orderBadge(o)] })), { empty: "No pending orders." }), link("All orders", "/orders", "ghost")) +
     `</div><div class="grid-wide">` +
     (mgr
-      ? card("Sales, last 14 days", `<div class="chart">${barChart(d.trend.map((t) => ({ label: chartLabel(t), sub: day(t.date), a: t.sales })), { money: true, label: "Daily sales" })}</div>`, `<span class="legend">${peso(d.sales_14d)} total</span>`)
-      : card("Completed orders, last 14 days", `<div class="chart">${barChart(d.trend.map((t) => ({ label: chartLabel(t), sub: day(t.date), a: t.orders })), { label: "Daily orders" })}</div>`)) +
+      ? card("Sales, last 14 days", `<div class="chart">${barChart(daily("sales"), { money: true, label: "Daily sales in pesos, last 14 days", empty: "No completed sales in the last 14 days." })}</div>`, `<span class="legend">${swatch("s-leaf", "Completed sales")}${swatch("s-amber", "Today so far")}<strong>${peso(d.sales_14d)} total</strong></span>`)
+      : card("Completed orders, last 14 days", `<div class="chart">${barChart(daily("orders"), { label: "Completed orders per day, last 14 days", empty: "No completed orders in the last 14 days." })}</div>`, `<span class="legend">${swatch("s-leaf", "Orders")}${swatch("s-amber", "Today so far")}</span>`)) +
     card("Open Purchase Orders", d.open_pos.length ? `<div class="list">${d.open_pos.map((p) => `<a class="item" href="#/purchase-orders/${p.id}"><div><div class="t">${poNo(p.id)} · ${esc(p.supplier)}</div><small>Expected ${dayYear(p.eta)} · ${num(p.received)}/${num(p.qty)} received</small></div>${poBadge(p)}</a>`).join("")}</div>` : empty("No open purchase orders.", "clip"), link("View all", "/purchase-orders", "ghost")) +
     `</div>` +
     (d.top.length ? card("Top-selling products", table(["Product", "Units sold ", ...(mgr ? ["Sales "] : [])], d.top.map((t) => [esc(t.name), num(t.units), ...(mgr ? [peso(t.sales)] : [])]))) : "");
@@ -433,7 +472,9 @@ function adminHome(d) {
     `<div class="grid-wide">` +
     card("Stores", table(["Store", "Location", "Products ", "Orders ", "Sales ", "Status"], d.stores.map((s) => ({ go: "/stores", cells: [`<span class="strong">${esc(s.name)}</span>`, esc(s.location), num(s.products), num(s.orders), peso(s.sales), s.active ? badge("Active", "ok") : badge("Disabled", "bad")] })))) +
     card("Recent activity", d.recent_audit.length ? `<div class="list">${d.recent_audit.map((a) => `<div class="item"><div><div class="t">${esc(a.entity)} ${esc(a.action)}</div><small>${esc(a.actor)} · ${stamp(a.created)}</small></div></div>`).join("")}</div>` : empty("No activity yet.", "list"), link("Activity log", "/activity", "ghost")) +
-    `</div>` + card("Sales across stores, last 14 days", `<div class="chart">${barChart(d.trend.map((t) => ({ label: asDate(t.date).toLocaleDateString("en-PH", { day: "numeric", ...TZ }), sub: day(t.date), a: t.sales })), { money: true, label: "Daily sales" })}</div>`);
+    `</div>` + card("Sales across stores, last 14 days", `<div class="chart">${barChart(d.trend.map((t, i) => ({ label: asDate(t.date).toLocaleDateString("en-PH", { day: "numeric", ...TZ }), sub: i === d.trend.length - 1 ? `Today (so far), ${day(t.date)}` : day(t.date), a: t.sales, highlight: i === d.trend.length - 1 })), { money: true, label: "Daily sales across all stores in pesos, last 14 days", empty: "No completed sales in the last 14 days." })}</div>`, `<span class="legend">${swatch("s-leaf", "Completed sales")}${swatch("s-amber", "Today so far")}<strong>${peso(d.trend.reduce((a, t) => a + t.sales, 0))} total</strong></span>`) +
+    `<div class="grid2">` + card("Sales by store", hbars(d.stores.map((st) => ({ label: st.name, sub: `${num(st.orders)} orders`, value: Number(st.sales || 0), cls: st.active ? "s-leaf" : "s-muted" })), { money: true, empty: "No completed sales yet." }), "", "All completed sales") +
+    card("Users by role", hbars(d.users.map((r) => ({ label: { manager: "Store managers", staff: "Store staff", farmer: "Farmers", admin: "Platform admins" }[r.role] || r.role, value: r.n, cls: "s-navy" }))), "", "Active users, including counter customers") + `</div>`;
 }
 
 /* =====================================================================
@@ -761,11 +802,13 @@ ROUTES.forecast = async () => {
       stat("Suggested Orders", num(f.stats.suggested), "Ready for procurement", "clip", "info"),
       stat("Overstock Risk", num(f.stats.overstock), "Slow-moving products", "layers", f.stats.overstock ? "warn" : "")
     ) +
+    card("Next month: forecast demand against stock", hbars(f.items.slice().sort((a, b) => b.forecast - a.forecast).slice(0, 8).map((x) => ({ label: x.name, sub: x.unit, value: x.forecast, value2: x.available + x.incoming, cls: x.available + x.incoming < x.forecast ? "s-amber" : "s-leaf" })), { label2: "Stock + on order", format: num, empty: "No sales history to forecast from yet." }),
+      `<span class="legend">${swatch("s-leaf", "Forecast, covered")}${swatch("s-amber", "Forecast, short")}${swatch("s-navy", "Stock + on order")}</span>`, "Top 8 products by forecast demand") +
     `<div class="grid-wide">` +
     card("Demand Forecast & Procurement Recommendations", table(["Product", "Category", "Avg monthly sales ", "Forecast (next month) ", "Current stock ", "On order ", "Suggested order ", "Demand"], f.items.map((x) => [
       `<span class="strong">${esc(x.name)}</span><small>${esc(x.supplier || "No supplier")}</small>`, esc(x.category), `${num(x.avg_monthly)} ${esc(x.unit)}`, `${num(x.forecast)} ${esc(x.unit)}`, num(x.available), num(x.incoming),
       x.suggested ? `<span class="strong">${num(x.suggested)} ${esc(x.unit)}</span>` : "None", demandBadge(x.demand)]))) +
-    card("Seasonal Demand Outlook", `<div class="list outlook">${f.categories.map((c) => `<div class="item"><div><div class="t">${esc(c.category)}</div><small>${num(c.last30)} sold in the last 30 days · forecast ${num(c.forecast)}</small></div>${badge(c.trend, c.trend === "Rising" ? "bad" : c.trend === "Falling" ? "info" : "ok")}</div>`).join("")}</div><div class="cardbody"><p class="fineprint">${esc(f.method)}</p></div>`, "", "Based on sales history by category") +
+    card("Seasonal Demand Outlook", `<div class="list outlook">${f.categories.map((c) => `<div class="item"><div><div class="t">${esc(c.category)}</div><small>${num(c.last30)} sold in the last 30 days · forecast ${num(c.forecast)}</small></div>${badge(c.trend, c.trend === "Rising" ? "warn" : c.trend === "Falling" ? "info" : "ok")}</div>`).join("")}</div><div class="cardbody"><p class="fineprint">${esc(f.method)}</p></div>`, "", "Based on sales history by category") +
     `</div>`;
 };
 
@@ -792,15 +835,15 @@ ROUTES.reports = async () => {
       stat("Order Fulfilment", orders ? Math.round((completed / orders) * 100) + "%" : "—", `${num(completed)} of ${num(orders)} orders completed`, "truck")
     ) +
     `<div class="grid-wide">` +
-    card("Monthly Sales vs Procurement", `<div class="chart">${barChart(r.monthly.map((m) => ({ label: m.label, a: m.sales, b: m.procurement })), { money: true, height: 300, label: "Monthly sales and procurement" })}</div>`, `<span class="legend"><span><i style="background:#6fa86d"></i>Sales</span><span><i style="background:#f2a97f"></i>Procurement</span></span>`, "Last 6 months, all categories") +
-    (fc ? card("Seasonal Demand Outlook", `<div class="list outlook">${fc.items.slice(0, 7).map((x) => `<div class="item"><div class="t">${esc(x.name)}</div>${demandBadge(x.demand)}</div>`).join("")}</div>`, link("Forecast", "/forecast", "ghost"), "Based on sales history and planting season")
-      : card("Sales by category", r.by_category.length ? `<div class="list">${r.by_category.map((c) => `<div class="item"><div><div class="t">${esc(c.category)}</div><small>${num(c.units)} units</small></div><strong>${peso(c.sales)}</strong></div>`).join("")}</div>` : empty("No sales in this range."))) +
+    card("Monthly Sales vs Procurement", `<div class="chart">${barChart(r.monthly.map((m) => ({ label: m.label, sub: m.sub, sales: m.sales, procurement: m.procurement })), { money: true, height: 300, label: "Sales and procurement per month in pesos, last 6 months", series: [{ key: "sales", name: "Sales", cls: "s-leaf" }, { key: "procurement", name: "Procurement", cls: "s-navy" }], empty: "No sales or deliveries in the last 6 months." })}</div>`, `<span class="legend">${swatch("s-leaf", "Sales")}${swatch("s-navy", "Procurement")}</span>`, "Last 6 months, all categories. The filters above don't change this chart.") +
+    card("Sales by category", hbars(r.by_category.map((c) => ({ label: c.category, sub: `${num(c.units)} units · ${r.sales ? Math.round((c.sales / r.sales) * 100) : 0}% of sales`, value: c.sales })), { money: true, empty: "No completed sales in this range." }), "", `${dayYear(r.start)} – ${dayYear(r.end)}`) +
     `</div><div class="grid2">` +
     card("Top products", table(["Product", "Category", "Units ", "Sales "], r.top_products.map((t) => [esc(t.name), esc(t.category), num(t.units), peso(t.sales)]), { empty: "No completed sales in this range." })) +
     card("Procurement by status", table(["Status", "POs ", "Ordered ", "Received ", "Value "], r.procurement.map((p) => [poBadge({ status: p.status }), num(p.count), num(p.ordered), num(p.received), peso(p.value)]), { empty: "No purchase orders in this range." })) +
     `</div><div class="grid2">` +
-    card("Orders by status", table(["Status", "Orders "], r.orders.map((o) => [esc(statusLabel[o.status] || o.status), num(o.count)]), { empty: "No orders in this range." })) +
-    card("Sales by category", table(["Category", "Units ", "Sales "], r.by_category.map((c) => [esc(c.category), num(c.units), peso(c.sales)]), { empty: "No sales in this range." })) +
+    card("Orders by status", hbars(["Submitted", "Confirmed", "Ready", "Dispatched", "Completed", "Cancelled"].map((st) => ({ label: statusLabel[st], value: (r.orders.find((o) => o.status === st) || {}).count || 0, cls: st === "Completed" ? "s-leaf" : st === "Cancelled" ? "s-muted" : st === "Dispatched" ? "s-navy" : "s-amber" })), { empty: "No orders in this range." }), "", `${num(orders)} orders in this range`) +
+    (fc ? card("Seasonal Demand Outlook", `<div class="list outlook">${fc.items.slice(0, 7).map((x) => `<div class="item"><div class="t">${esc(x.name)}</div>${demandBadge(x.demand)}</div>`).join("")}</div>`, link("Forecast", "/forecast", "ghost"), "Based on sales history and planting season")
+      : card("Stock value by category", hbars(Object.entries(r.inventory.reduce((m, l) => ((m[l.category] = (m[l.category] || 0) + l.on_hand * l.price), m), {})).sort((a, b) => b[1] - a[1]).map(([cat, v]) => ({ label: cat, value: v, cls: "s-navy" })), { money: true, empty: "No stock on hand." }), "", "On hand, at selling price")) +
     `</div>` +
     card("Inventory report", table(["Product", "SKU", "Category", "On hand ", "Available ", "Reorder level ", "Stock value ", "Status"], r.inventory.map((l) => [esc(l.name), esc(l.sku), esc(l.category), num(l.on_hand), num(l.available), num(l.threshold), peso(l.on_hand * l.price), stockBadge(l)])));
 };

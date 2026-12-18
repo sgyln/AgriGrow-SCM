@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,store_id INTEGER,actor T
 CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),message TEXT,created TEXT,read INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS idempotency(user_id INTEGER,operation TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(user_id,operation,key));
 CREATE TABLE IF NOT EXISTS auth_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL CHECK(count>=0),window_start INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '');
 """
 # Columns added after the first schema. Older local databases are upgraded in place.
 SQLITE_COLUMNS={"stores":[("contact","TEXT NOT NULL DEFAULT ''"),("hours","TEXT NOT NULL DEFAULT ''")],
@@ -70,30 +71,55 @@ def backfill_po_lines(c):
     c.execute("INSERT INTO po_lines(po_id,listing_id,qty,cost,received) SELECT p.id,p.listing_id,p.qty,p.cost,p.received FROM pos p WHERE NOT EXISTS(SELECT 1 FROM po_lines pl WHERE pl.po_id=p.id)")
     c.execute("UPDATE receipts SET line_id=(SELECT MIN(pl.id) FROM po_lines pl WHERE pl.po_id=receipts.po_id) WHERE line_id IS NULL")
 
-# The four AgriGrow accounts. Their starting password is never stored in the code:
-# it comes from the AGRIGROW_SEED_PASSWORD environment variable (set it in Vercel's
-# project settings). Until it is set, the accounts exist but cannot sign in.
+# The four AgriGrow accounts. Their starting password is never stored in the code or the
+# starting data. The owner types it into the starting_password row of the settings table
+# (Supabase: Table Editor, schema agrigrow, table settings). The next page load sets it on
+# the accounts that are still waiting and then clears the row, so it is not kept as text.
+# AGRIGROW_SEED_PASSWORD is a fallback for local development and tests only.
 SEED_PASSWORD_ENV="AGRIGROW_SEED_PASSWORD"
+PASSWORD_SETTING="starting_password"
+PASSWORD_NOTE="Type the starting password for the AgriGrow accounts in value (12 characters or more), save, then reload the sign-in page. AgriGrow sets it on the accounts and clears this value."
 UNSET_HASH="unset"        # account waiting for the starting password
 NO_LOGIN_HASH="no-login"  # customer record without an online account
 ACCOUNTS=[("kaye@agrigrow.ph","Kaye Villanueva","manager","0917 552 1101",""),
     ("symon@agrigrow.ph","Symon Dela Cruz","staff","0917 552 1102",""),
     ("asha@agrigrow.ph","Asha Bautista","farmer","0918 734 2210","Purok 5, Brgy. Alijis, Bacolod City"),
     ("sapugay@agrigrow.ph","Ren Sapugay","admin","0917 552 1100","")]
-def seed_password():
-    return os.environ.get(SEED_PASSWORD_ENV) or None
+def has_settings(c):
+    if backend()!="supabase": return True
+    return c.execute("SELECT to_regclass('agrigrow.settings') IS NOT NULL AS ok").fetchone()["ok"]
+def ensure_password_row(c):
+    if has_settings(c):
+        c.execute("INSERT INTO settings(key,value,note) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",(PASSWORD_SETTING,"",PASSWORD_NOTE))
 def starting_hash():
-    p=seed_password()
-    return password(p) if p else UNSET_HASH
+    return UNSET_HASH
+def waiting_accounts(c):
+    return bool(c.execute("SELECT 1 FROM users WHERE hash=? LIMIT 1",(UNSET_HASH,)).fetchone())
 def sync_seed_accounts(c):
-    """Give the four accounts their starting password once AGRIGROW_SEED_PASSWORD is set."""
-    if not seed_password(): return
+    """Give the accounts that are still waiting the starting password from the settings row
+    (or, for local development, AGRIGROW_SEED_PASSWORD), then clear the row."""
+    if not waiting_accounts(c): return False
+    typed=None
+    if has_settings(c):
+        r=c.execute("SELECT value FROM settings WHERE key=?",(PASSWORD_SETTING,)).fetchone()
+        typed=(r["value"] or "").strip() if r else None
+    value=typed or os.environ.get(SEED_PASSWORD_ENV) or None
+    if not value: return False
     for email,*_ in ACCOUNTS:
-        c.execute("UPDATE users SET hash=? WHERE email=? AND hash=?",(password(seed_password()),email,UNSET_HASH))
+        c.execute("UPDATE users SET hash=? WHERE email=? AND hash=?",(password(value),email,UNSET_HASH))
+    if typed:
+        stamp=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%b %d, %Y %I:%M %p")
+        c.execute("UPDATE settings SET value='',note=? WHERE key=?",(f"Set on the AgriGrow accounts on {stamp} (Philippine time) and cleared from here. "+PASSWORD_NOTE,PASSWORD_SETTING))
+    return True
 def accounts_ready():
+    """True once no account is waiting for its starting password. Applies a password
+    that was just typed into the settings row."""
     try:
         with db() as c:
-            return not c.execute("SELECT 1 FROM users WHERE hash=? LIMIT 1",(UNSET_HASH,)).fetchone()
+            if not waiting_accounts(c): return True
+        with db(True) as c:
+            sync_seed_accounts(c)
+            return not waiting_accounts(c)
     except Exception:
         return True
 
@@ -266,7 +292,9 @@ def init():
             # instance loads the data when several start at once.
             with db(True) as c:
                 if not c.execute("SELECT id FROM users LIMIT 1").fetchone(): seed_postgres(c)
-        with db(True) as c: sync_seed_accounts(c)
+        with db(True) as c:
+            ensure_password_row(c)
+            sync_seed_accounts(c)
         return
     DB.parent.mkdir(parents=True,exist_ok=True)
     with db(True) as c:
@@ -277,6 +305,7 @@ def init():
                 if name not in have: c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         backfill_po_lines(c)
         if seed_enabled() and not c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: seed(c)
+        ensure_password_row(c)
         sync_seed_accounts(c)
 
 def apply_schema():
@@ -339,9 +368,10 @@ async def db_integrity(request, exc):
     return JSONResponse(status_code=409,content={"detail":"Operation conflicts with database constraints."})
 @app.get("/api/v1/config")
 def public_config():
-    if demo_fallback(): label="Demo data (resets; set DATABASE_URL to use Supabase)"
-    else: label="Supabase PostgreSQL" if backend()=="supabase" else "Local SQLite"
-    return {"database":label,"accounts_ready":accounts_ready()}
+    # "connect": the site has no database yet; "password": accounts wait for their starting password.
+    if demo_fallback(): setup="connect"
+    else: setup="" if accounts_ready() else "password"
+    return {"setup":setup,"accounts_ready":setup==""}
 @app.get("/api/v1/health")
 def health():
     with db() as c:
@@ -474,7 +504,10 @@ def sign_in(data,request):
         row=c.execute("SELECT count,window_start FROM auth_attempts WHERE key=?",(attempt_key,)).fetchone()
         if row and row["window_start"]>current-300 and row["count"]>=6:
             fail(429,"Too many sign-in attempts. Please try again later.")
-        u=c.execute("SELECT * FROM users WHERE email=? AND active=1 AND (role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=users.store_id AND st.active=1))",(email,)).fetchone()
+        find="SELECT * FROM users WHERE email=? AND active=1 AND (role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=users.store_id AND st.active=1))"
+        u=c.execute(find,(email,)).fetchone()
+        if u and u["hash"]==UNSET_HASH and sync_seed_accounts(c):
+            u=c.execute(find,(email,)).fetchone()
         # Equal-cost password derivation for unknown or disabled users.
         # Accounts without a usable password (waiting for the starting password, or
         # customer records) are checked against a dummy salt and always fail.
@@ -971,15 +1004,22 @@ def deliveries(u=Depends(auth)):
         ids=rows(c,"SELECT id FROM orders WHERE store_id=? AND fulfillment='Delivery' AND status<>'Cancelled' ORDER BY CASE status WHEN 'Dispatched' THEN 0 WHEN 'Ready' THEN 1 WHEN 'Confirmed' THEN 2 WHEN 'Submitted' THEN 3 ELSE 4 END, id DESC LIMIT 100",(sid,))
         return [order(c,x["id"],u) for x in ids]
 
+# Charts group by the calendar day in the Philippines, where the stores are, not by UTC.
+MANILA=datetime.timezone(datetime.timedelta(hours=8))
+def local_day(ts):
+    t=datetime.datetime.fromisoformat(str(ts).replace("Z","+00:00"))
+    if t.tzinfo is None: t=t.replace(tzinfo=datetime.timezone.utc)
+    return t.astimezone(MANILA).date()
+def manila_today(): return datetime.datetime.now(MANILA).date()
 def daily_series(c,where,args,days=14):
-    start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=days-1)).date()
-    data=rows(c,f"SELECT substr(o.completed_at,1,10) AS date,SUM((ol.qty-ol.returned)*ol.price) AS sales,COUNT(DISTINCT o.id) AS orders FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND {where} AND substr(o.completed_at,1,10)>=? GROUP BY substr(o.completed_at,1,10)",args+(str(start),))
-    by={r["date"]:r for r in data}
-    out=[]
-    for i in range(days):
-        d=str(start+datetime.timedelta(days=i)); r=by.get(d,{})
-        out.append({"date":d,"sales":int(r.get("sales") or 0),"orders":int(r.get("orders") or 0)})
-    return out
+    today=manila_today(); start=today-datetime.timedelta(days=days-1)
+    data=rows(c,f"SELECT o.id,o.completed_at,SUM((ol.qty-ol.returned)*ol.price) AS sales FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND {where} AND substr(o.completed_at,1,10)>=? GROUP BY o.id,o.completed_at",args+(str(start-datetime.timedelta(days=1)),))
+    by={}
+    for r in data:
+        d=local_day(r["completed_at"])
+        if d<start or d>today: continue
+        b=by.setdefault(d,{"sales":0,"orders":0}); b["sales"]+=int(r["sales"] or 0); b["orders"]+=1
+    return [{"date":str(d),"sales":by.get(d,{}).get("sales",0),"orders":by.get(d,{}).get("orders",0)} for d in (start+datetime.timedelta(days=i) for i in range(days))]
 
 @app.get("/api/v1/dashboard")
 def dashboard(u=Depends(auth)):
@@ -1044,18 +1084,23 @@ def export(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-sales.csv"})
 
 def month_starts(n=6):
-    today=datetime.date.today(); y,m=today.year,today.month; out=[]
+    today=manila_today(); y,m=today.year,today.month; out=[]
     for _ in range(n):
         out.append(datetime.date(y,m,1)); m-=1
         if m==0: y,m=y-1,12
     return list(reversed(out))
 def monthly_series(c,sid):
     """Sales (completed orders) and procurement (accepted receipts at PO cost) per month, last 6 months."""
-    months=month_starts(); first=str(months[0])
-    sales=rows(c,"SELECT substr(o.completed_at,1,7) AS m,SUM((ol.qty-ol.returned)*ol.price) AS v FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND (CAST(? AS BIGINT) IS NULL OR o.store_id=?) AND substr(o.completed_at,1,10)>=? GROUP BY substr(o.completed_at,1,7)",(sid,sid,first))
-    proc=rows(c,"SELECT substr(r.created,1,7) AS m,SUM(r.accepted*pl.cost) AS v FROM receipts r JOIN po_lines pl ON pl.id=r.line_id JOIN pos p ON p.id=r.po_id WHERE (CAST(? AS BIGINT) IS NULL OR p.store_id=?) AND substr(r.created,1,10)>=? GROUP BY substr(r.created,1,7)",(sid,sid,first))
-    s={r["m"]:int(r["v"] or 0) for r in sales}; pr={r["m"]:int(r["v"] or 0) for r in proc}
-    return [{"month":str(m)[:7],"label":m.strftime("%b"),"sales":s.get(str(m)[:7],0),"procurement":pr.get(str(m)[:7],0)} for m in months]
+    months=month_starts(); first=str(months[0]-datetime.timedelta(days=1))
+    sales=rows(c,"SELECT o.completed_at AS t,SUM((ol.qty-ol.returned)*ol.price) AS v FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND (CAST(? AS BIGINT) IS NULL OR o.store_id=?) AND substr(o.completed_at,1,10)>=? GROUP BY o.id,o.completed_at",(sid,sid,first))
+    proc=rows(c,"SELECT r.created AS t,SUM(r.accepted*pl.cost) AS v FROM receipts r JOIN po_lines pl ON pl.id=r.line_id JOIN pos p ON p.id=r.po_id WHERE (CAST(? AS BIGINT) IS NULL OR p.store_id=?) AND substr(r.created,1,10)>=? GROUP BY r.id,r.created",(sid,sid,first))
+    def bucket(data):
+        out={}
+        for r in data:
+            k=str(local_day(r["t"]))[:7]; out[k]=out.get(k,0)+int(r["v"] or 0)
+        return out
+    s=bucket(sales); pr=bucket(proc)
+    return [{"month":str(m)[:7],"label":m.strftime("%b"),"sub":m.strftime("%B %Y"),"sales":s.get(str(m)[:7],0),"procurement":pr.get(str(m)[:7],0)} for m in months]
 
 @app.get("/api/v1/movements")
 def store_movements(limit:int=50,u=Depends(auth)):
