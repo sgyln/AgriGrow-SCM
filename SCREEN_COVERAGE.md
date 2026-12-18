@@ -101,3 +101,14 @@ The frontend component smoke harness uses synthetic response fixtures and a mini
 | Fail/recovery AT-01–10 | Mock 401/403/404/409/422/429/5xx/offline/timeouts; preserve safe input and correct server state; do not silently generate a new key for uncertain irreversible submissions. |
 
 Release is not verified by frontend coverage or component tests alone. Staging connectivity, API/data completeness, role/tenant controls, production operational tests, visual review, backups/restore and stakeholder acceptance remain required.
+
+
+### Browser acceptance automation (18 December)
+
+The opt-in `tests/test_browser.py` gate runs actual Chromium on a disposable local app. At 360, 390, 768 and 1440 px it covers primary navigation for all roles, selected details, farmer checkout, staff goods receipt, report filters/drill-down, guarded reload and keyboard controls. Horizontal document overflow and uncaught browser errors are failures. To run locally with an installed Chromium:
+```sh
+python -m pip install playwright==1.62.0
+python -m playwright install chromium
+AGRIGROW_BROWSER_TEST=1 python -m unittest discover -s tests -p test_browser.py -v
+```
+The browser test does not accept a production URL. It starts its own loopback-only server using a fresh synthetic SQLite database and removes it after the test. Local Chromium is unavailable; the new CI step must pass before marking automated browser smoke coverage verified. Representative screenshots, real device testing, comprehensive keyboard/contrast audits and Figma fidelity remain separate outstanding checks.
