@@ -854,4 +854,8 @@ test("manager dashboard distinguishes failed, malformed and out-of-scope queue f
  assert.match(invalid,/Low-stock listings<\/p><strong>Unavailable<\/strong>/);
  assert.match(invalid,/Open purchase orders<\/p><strong>Unavailable<\/strong>/);
  assert.match(invalid,/Stock data unavailable/);
+ assert.match(invalid,/Purchase order data unavailable/);
+ assert.doesNotMatch(invalid,/No matching purchase orders/);
+ h.fixture.dashboardReport={procurement:[{status:"Approved",count:2,ordered:1,received:2}]};
+ assert.match(await h.render("Overview"),/Purchase order data unavailable/);
 });
