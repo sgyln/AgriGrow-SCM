@@ -95,9 +95,14 @@ class BrowserAcceptance(unittest.TestCase):
         self.no_page_overflow(page)
 
     def no_page_overflow(self, page):
-        self.assertTrue(page.evaluate(
-            "() => document.documentElement.scrollWidth <= window.innerWidth + 1"
-        ), f"Horizontal document overflow at {page.viewport_size['width']}px on {page.url}")
+        width = page.evaluate("() => ({viewport: innerWidth, document: document.documentElement.scrollWidth})")
+        if width["document"] > width["viewport"] + 1:
+            # Report likely layout sources without weakening the overflow assertion.
+            overflowing = page.evaluate("""() => [...document.querySelectorAll('#app *')]
+              .filter(el => !el.closest('.tablebox') && el.getBoundingClientRect().right > innerWidth + 1)
+              .slice(0, 12).map(el => ({tag: el.tagName, id: el.id, classes: el.className,
+                right: Math.round(el.getBoundingClientRect().right)}))""")
+            self.fail(f"Horizontal document overflow on {page.url}: {width}; {overflowing}")
 
     def go(self, page, name, width):
         if page.locator(".farmer-shell").count():
