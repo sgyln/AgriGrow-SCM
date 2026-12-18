@@ -235,8 +235,8 @@ class BrowserAcceptance(unittest.TestCase):
         self.go(manager, "Purchase orders", 1024)
         manager.get_by_role("button", name="Create purchase order", exact=True).click()
         self.ready(manager, "Create purchase order")
-        manager.get_by_label("Supplier", exact=True).select_option(label="QA synthetic supplier")
-        manager.get_by_label("Product / SKU").select_option(value="4")
+        manager.locator('#procurementDraft select[name="supplier_id"]').select_option(label="QA synthetic supplier")
+        manager.locator('#procurementDraft select[name="listing_id"]').select_option(value="4")
         manager.get_by_label("Expected delivery date").fill("2027-01-10")
         manager.get_by_label("Ordered quantity").fill("4")
         manager.get_by_label("Unit cost (PHP)").fill("75")
@@ -410,9 +410,11 @@ class BrowserAcceptance(unittest.TestCase):
         page.get_by_label("Accepted quantity").fill("1")
         page.get_by_role("button", name="Post receipt", exact=True).click()
         self.ready(page, "Goods receipt recorded")
+        receipt_ref = page.locator(".procurement-success h2").inner_text()
+        self.assertRegex(receipt_ref, r"^REC-\d+$")
         page.get_by_role("button", name="View purchase order", exact=True).click()
         self.ready(page, "PO-0001")
-        self.expect(page.locator("#main")).to_contain_text("REC-1")
+        self.expect(page.locator("#main tbody tr").filter(has_text=receipt_ref)).to_have_count(1)
 
     def test_admin_mobile_and_desktop_navigation(self):
         page = self.start_role("admin", 390)
