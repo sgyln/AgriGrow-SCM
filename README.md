@@ -54,7 +54,7 @@ All local fixtures are synthetic. Do not expose the local demo service to the pu
 
 1. Sign in as farmer. Browse products, search/filter, add items from one store, change quantity, select pickup/manual delivery and offline payment, and submit. View the submitted order.
 2. Sign out and sign in as a manager or staff. Confirm the order, mark ready, record handover, and record the payment independently. Reservation converts to an issue exactly once at handover. Cancelling before issue releases the reservation. Managers can post eligible accepted returns.
-3. As manager, create a listing or supplier; draft and approve a purchase order; receive goods partially or in full. Only accepted quantities increase stock. Check the movement ledger and audit trail.
+3. As manager, create a listing or supplier; draft and approve a purchase order; receive goods partially or in full. Only accepted quantities increase stock. Check the movement ledger and Audit: select scoped entity/action/actor or UTC date filters, page through the read-only history, and open individual authorized events.
 4. Open Reports, select date/category filters, inspect sales/stock/procurement and stock-movement data, and export scoped sales or movement CSV. Platform admin sees aggregate reporting, can narrow reports to a registered store, and can create a store.
 5. Sign in as second-store manager and confirm first-store private inventory and orders are not listed.
 
@@ -68,7 +68,7 @@ All local fixtures are synthetic. Do not expose the local demo service to the pu
 
 The proposed React/Tailwind and Django/DRF frontend/API have not been ported. The application retains the existing FastAPI and JavaScript implementation while aligning the database target with PostgreSQL through Supabase. Final technical, design, security and UAT approvals remain pending.
 
-UX tokens follow the handoff (green #245A42, white surfaces, #F5F7F5 background, muted text). Figma draft node 38:930 was not inspected or measured, so the UI is an original implementation based on written screen requirements, not verified pixel fidelity. Designer review remains necessary.
+UX tokens follow the handoff (green #245A42, white surfaces, #F5F7F5 background, muted text). The original Figma draft is now accessible; node 38:930 is the landing Benefits section, and Dashboard (2:26) and Login (10:349) were also inspected. See SCREEN_COVERAGE.md for the 12 draft frame references. The UI remains an original implementation based on written screen requirements; rendered-screen comparison and designer review remain necessary. Prototype sample metrics are not live data.
 
 ## Verify
 
@@ -77,6 +77,6 @@ python -m unittest discover -s tests -v
 node --check static/app.js
 ```
 
-The local workflow and QA regression tests validate authentication, tenant scope, role access, reservations, concurrent last-stock orders, idempotency, partial/over-receipt handling, lifecycle/payment/return, price snapshots, ledger balance, and basic report/export scope. Local tests use an isolated temporary database. GitHub CI additionally defines a disposable PostgreSQL transaction test; no live Supabase test is claimed.
+The local workflow and QA regression tests validate authentication, tenant scope, role access, reservations, concurrent last-stock orders, idempotency, partial/over-receipt handling, lifecycle/payment/return, price snapshots, ledger balance, and basic report/export scope. Local tests use an isolated temporary database. GitHub CI additionally runs a disposable PostgreSQL integration and real Chromium role/responsive workflows; no live Supabase test is claimed.
 
 See `IMPLEMENTATION_STATUS.md` and `DELIVERY_PLAN.md` for traceability and release blockers. Browser visual QA, real-device testing, performance/security tests, backup/restore and UAT remain pending.
