@@ -231,15 +231,41 @@ def seed(c):
     notify(c,users["manager"],f"{low} products at AgriGrow Bacolod are at or below their low-stock level.")
     notify(c,users["staff"],"2 purchase orders are expected this week. Check Receiving when they arrive.")
 
+SEED_TABLES=("stores","users","suppliers","listings","pos","po_lines","receipts","orders",
+    "order_lines","order_events","movements","audit","notifications")
+def seed_enabled():
+    return os.environ.get("AGRIGROW_SEED_DATA","1").lower() not in ("0","false","no")
+def seed_postgres(c):
+    """Load the starting data into an empty Supabase schema in a few round trips.
+    The data is built with seed() in memory, then copied table by table with the same ids."""
+    mem=sqlite3.connect(":memory:"); mem.row_factory=sqlite3.Row
+    mem.executescript(SQLITE_SCHEMA)
+    seed(mem)
+    for table in SEED_TABLES:
+        target={r["column_name"] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='agrigrow' AND table_name=?",(table,))}
+        cols=[r["name"] for r in mem.execute(f"PRAGMA table_info({table})") if r["name"] in target]
+        data=[tuple(r[k] for k in cols) for r in mem.execute(f"SELECT {','.join(cols)} FROM {table} ORDER BY id")]
+        if not data: continue
+        # Table and column names come from the fixed list above and the database catalog.
+        with c.conn.cursor() as cur:
+            cur.executemany(f"INSERT INTO agrigrow.{table}({','.join(cols)}) VALUES({','.join(['%s']*len(cols))})",data)
+        # Move the id sequence past the copied rows. nextval needs only USAGE, so this
+        # also works for the least-privilege agrigrow_app login.
+        top=max(r[0] for r in data)
+        c.execute(f"SELECT max(nextval(pg_get_serial_sequence('agrigrow.{table}','id'))) AS n FROM generate_series(1,?)",(top,))
+    mem.close()
+
 def init():
     if backend() == "supabase":
         if os.environ.get("AGRIGROW_AUTO_MIGRATE","").lower() in ("1","true","yes"):
             apply_schema()
         with db() as c:
             c.execute("SELECT id FROM stores LIMIT 1")
-        if os.environ.get("AGRIGROW_SEED_DEMO","").lower() in ("1","true","yes"):
+        if seed_enabled():
+            # The write transaction holds the shared write lock, so only one
+            # instance loads the data when several start at once.
             with db(True) as c:
-                if not c.execute("SELECT id FROM users LIMIT 1").fetchone(): seed(c)
+                if not c.execute("SELECT id FROM users LIMIT 1").fetchone(): seed_postgres(c)
         with db(True) as c: sync_seed_accounts(c)
         return
     DB.parent.mkdir(parents=True,exist_ok=True)
@@ -250,7 +276,7 @@ def init():
             for name,decl in cols:
                 if name not in have: c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         backfill_po_lines(c)
-        if not c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: seed(c)
+        if seed_enabled() and not c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: seed(c)
         sync_seed_accounts(c)
 
 def apply_schema():

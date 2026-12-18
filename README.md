@@ -38,7 +38,7 @@ Open http://127.0.0.1:8000. The first start creates `agrigrow.db` with the AgriG
 AGRIGROW_DB_BACKEND=supabase
 DATABASE_URL="postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/postgres?sslmode=require"
 AGRIGROW_AUTO_MIGRATE=1   # creates or upgrades the agrigrow schema on start
-AGRIGROW_SEED_DEMO=1      # optional: fills an empty database with the starting data
+AGRIGROW_SEED_DATA=0      # optional: don't load the starting data into an empty database
 AGRIGROW_SEED_PASSWORD=   # starting password for the four AgriGrow accounts
 python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```

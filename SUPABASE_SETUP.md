@@ -25,7 +25,7 @@ DATABASE_URL=postgresql://postgres.<project-ref>:<password>@<pooler-host>:5432/p
 Optional:
 
 - `AGRIGROW_SEED_PASSWORD` is the starting password for the four AgriGrow accounts (kaye, symon, asha and sapugay @agrigrow.ph). The app sets it on any of those accounts that is still waiting for one each time it starts.
-- `AGRIGROW_SEED_DEMO=1` fills an empty database with the starting data: three branches, suppliers, products and six months of orders and purchases. Instead, you can paste `supabase_seed.sql` into the SQL Editor after `supabase_schema.sql`; it holds the same data and no passwords.
+- The first time the app starts on an empty `agrigrow` schema, it loads the starting data by itself: three branches, suppliers, products and six months of orders and purchases. Set `AGRIGROW_SEED_DATA=0` to start empty instead. `supabase_seed.sql` holds the same data with no passwords, if you'd rather load it in the SQL Editor.
 - Without sample data, run `python bootstrap_admin.py` once to create the first platform admin, then add stores and users from the app.
 
 A separate least-privilege login (`agrigrow_app`) is described at the end of `supabase_schema.sql` if you want the app to run without the `postgres` user.

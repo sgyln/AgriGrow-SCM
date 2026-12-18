@@ -18,7 +18,6 @@ DO $$ BEGIN
   END IF;
 END $$;
 SET LOCAL search_path = agrigrow, pg_catalog;
-\restrict OqdFCJJYQD4Z9kQZD4113htCM7wDLUg3dNv0pTKi5fP2rR2g79Re9y6ybvTPD6i
 INSERT INTO agrigrow.stores (id, name, location, active, contact, hours) VALUES (1, 'AgriGrow Bacolod', 'Lacson St., Bacolod City', 1, '034 433 5101', 'Mon–Sat 7:00–18:00');
 INSERT INTO agrigrow.stores (id, name, location, active, contact, hours) VALUES (2, 'AgriGrow Silay', 'Rizal St., Silay City', 1, '034 495 5202', 'Mon–Sun 6:00–17:00');
 INSERT INTO agrigrow.stores (id, name, location, active, contact, hours) VALUES (3, 'AgriGrow Kabankalan', 'Guanzon St., Kabankalan City', 1, '034 471 5303', 'Mon–Sat 7:00–17:30');
@@ -1669,5 +1668,4 @@ SELECT pg_catalog.setval('agrigrow.receipts_id_seq', 94, true);
 SELECT pg_catalog.setval('agrigrow.stores_id_seq', 3, true);
 SELECT pg_catalog.setval('agrigrow.suppliers_id_seq', 7, true);
 SELECT pg_catalog.setval('agrigrow.users_id_seq', 10, true);
-\unrestrict OqdFCJJYQD4Z9kQZD4113htCM7wDLUg3dNv0pTKi5fP2rR2g79Re9y6ybvTPD6i
 COMMIT;
