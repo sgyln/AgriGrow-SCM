@@ -9,7 +9,7 @@ const dlgBody = document.querySelector("#modalbody");
 
 let token = sessionStorage.getItem("agri_token");
 let user = null;
-let config = { demo: false, database: "" };
+let config = { database: "", accounts_ready: true };
 let cart = JSON.parse(sessionStorage.getItem("agri_cart") || "[]");
 let renderSeq = 0;
 const view = {}; // per-page UI state (filters, selected rows, loaded data)
@@ -335,8 +335,7 @@ async function renderLogin() {
     ${fld("Password", "password", "", "password", 'placeholder="Enter your password" autocomplete="current-password" required')}
     <p class="error" data-error></p>
     <button class="btn primary block" type="submit">Sign in</button>
-    ${config.demo ? `<div class="demo"><p>Try a demo account (sample data)</p><div class="grid">
-      ${btn("Store manager", "demo", { arg: "manager" })}${btn("Store staff", "demo", { arg: "staff" })}${btn("Farmer", "demo", { arg: "farmer" })}${btn("Platform admin", "demo", { arg: "admin" })}</div></div>` : ""}
+    ${config.accounts_ready === false ? `<div class="setupnote"><strong>Starting password not set yet.</strong> Add <code>AGRIGROW_SEED_PASSWORD</code> in the Vercel project settings, then redeploy to sign in.</div>` : ""}
     <p class="fineprint">Authorized AgriGrow Solutions staff and registered farmers only.${config.database ? " · " + esc(config.database) : ""}</p>
   </form></section></div>`;
   document.title = "Sign in · AgriGrow SCM";
@@ -973,7 +972,6 @@ const ACTIONS = {
   menu: () => { document.querySelector("#sidebar")?.classList.toggle("open"); document.querySelector(".scrim")?.classList.toggle("open"); },
   signout: async () => { try { await api("/auth/sign-out", "POST"); } catch { /* already signed out */ } signOutLocal(); cart = []; saveCart(); go("/"); },
   scroll: (el) => document.getElementById(el.dataset.arg)?.scrollIntoView({ behavior: "smooth" }),
-  demo: async (el) => { const r = await api("/auth/demo-sign-in", "POST", { role: el.dataset.arg }); await startSession(r.token); },
   "prod-filter": (el) => { view.prodFilter = el.dataset.arg; render(); },
   "inv-filter": (el) => { view.invFilter = el.dataset.arg; render(); },
   "po-filter": (el) => { view.poFilter = el.dataset.arg; render(); },

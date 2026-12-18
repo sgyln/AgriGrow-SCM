@@ -10,6 +10,11 @@ from fastapi.testclient import TestClient
 import app
 import database
 
+# Test-only starting password for the seeded accounts (read from the environment, as in production).
+SEED_SECRET = "Test-only-seed-secret-2026"
+EMAIL = {"manager": "kaye@agrigrow.ph", "staff": "symon@agrigrow.ph", "farmer": "asha@agrigrow.ph",
+         "admin": "sapugay@agrigrow.ph", "manager2": "manager2@test.invalid", "farmer2": "farmer2@test.invalid"}
+
 
 class BackendConfiguration(unittest.TestCase):
     def test_default_is_supabase_and_missing_url_fails_closed(self):
@@ -40,7 +45,8 @@ class SecurityRegressions(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.original_db = app.DB
-        cls.env = patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "sqlite", "AGRIGROW_ENV": "test"})
+        cls.env = patch.dict(os.environ, {"AGRIGROW_DB_BACKEND": "sqlite", "AGRIGROW_ENV": "test",
+                                         app.SEED_PASSWORD_ENV: SEED_SECRET})
         cls.env.start()
         cls.addClassCleanup(cls.env.stop)
         cls.addClassCleanup(cls.temp.cleanup)
@@ -50,16 +56,20 @@ class SecurityRegressions(unittest.TestCase):
         cls.client.__enter__()
         cls.addClassCleanup(cls.client.__exit__, None, None, None)
         with app.db(True) as c:
-            farmer = app.one(c, "SELECT name,hash FROM users WHERE email=?", ("farmer@demo.test",))
+            farmer = app.one(c, "SELECT name,hash FROM users WHERE email=?", (EMAIL["farmer"],))
             c.execute(
                 "INSERT INTO users(name,email,hash,role) VALUES(?,?,?,?)",
-                ("Second test farmer", "farmer2@demo.test", farmer["hash"], "farmer"),
+                ("Second test farmer", EMAIL["farmer2"], farmer["hash"], "farmer"),
+            )
+            c.execute(
+                "INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",
+                ("Second store test manager", EMAIL["manager2"], farmer["hash"], "manager", 2),
             )
         cls.auth = {}
         for role in ("manager", "manager2", "farmer", "farmer2", "staff", "admin"):
             response = cls.client.post(
                 "/api/v1/auth/sign-in",
-                json={"email": role + "@demo.test", "password": "AgriDemo!2026"},
+                json={"email": EMAIL[role], "password": SEED_SECRET},
             )
             assert response.status_code == 200, response.text
             cls.auth[role] = {"Authorization": "Bearer " + response.json()["token"]}
@@ -95,10 +105,10 @@ class SecurityRegressions(unittest.TestCase):
         with patch.dict(os.environ, {"DATABASE_URL": secret_uri}):
             config = self.get("/config")
             self.assertEqual(config.status_code, 200)
-            self.assertTrue(config.json()["demo"])
+            self.assertTrue(config.json()["accounts_ready"])
             self.assertNotIn("user-secret", config.text)
             self.assertNotIn("DATABASE_URL", config.text)
-            self.assertEqual(set(config.json()), {"demo", "database"})
+            self.assertEqual(set(config.json()), {"accounts_ready", "database"})
             health = self.get("/health")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
@@ -126,7 +136,7 @@ class SecurityRegressions(unittest.TestCase):
             self.assertEqual(existing.status_code, 401)
             login = self.client.post(
                 "/api/v1/auth/sign-in",
-                json={"email": "manager2@demo.test", "password": "AgriDemo!2026"},
+                json={"email": EMAIL["manager2"], "password": SEED_SECRET},
             )
             self.assertEqual(login.status_code, 401)
             listings = self.get("/listings", "farmer").json()
@@ -302,17 +312,33 @@ class SecurityRegressions(unittest.TestCase):
             )
         self.assertEqual(self.stock()["available"], before["available"])
 
-    def test_demo_login_is_local_only(self):
-        result = self.post("/auth/demo-sign-in", None, {"role": "farmer"})
-        self.assertEqual(result.status_code, 200)
-        self.assertIn("token", result.json())
-        self.assertEqual(self.post("/auth/demo-sign-in", None, {"role": "manager2"}).status_code, 422)
-        # Verify production guard before any DB access; do not contact a remote database.
-        with patch.object(app, "backend", return_value="supabase"):
-            self.assertEqual(self.get("/config").json()["demo"], False)
-            result = self.post("/auth/demo-sign-in", None, {"role": "admin"})
-            self.assertEqual(result.status_code, 404)
-            self.assertNotIn("token", result.json())
+    def test_demo_sign_in_is_gone(self):
+        self.assertEqual(self.post("/auth/demo-sign-in", None, {"role": "farmer"}).status_code, 404)
+        self.assertNotIn("demo", self.get("/config").json())
+
+    def test_seed_accounts_wait_for_starting_password(self):
+        with app.db(True) as c:
+            c.execute("INSERT INTO users(name,email,hash,role) VALUES(?,?,?,?)",
+                      ("Pending account", "pending@test.invalid", app.UNSET_HASH, "farmer"))
+            c.execute("INSERT INTO users(name,email,hash,role) VALUES(?,?,?,?)",
+                      ("Counter customer", "counter@test.invalid", app.NO_LOGIN_HASH, "farmer"))
+        try:
+            self.assertFalse(self.get("/config").json()["accounts_ready"])
+            for email in ("pending@test.invalid", "counter@test.invalid"):
+                self.assertEqual(self.login(email, SEED_SECRET).status_code, 401)
+                self.assertEqual(self.login(email, app.UNSET_HASH).status_code, 401)
+            # The seeded accounts get the password from the environment, not the code.
+            with app.db(True) as c:
+                c.execute("UPDATE users SET hash=? WHERE email=?", (app.UNSET_HASH, EMAIL["staff"]))
+                with patch.dict(os.environ, {app.SEED_PASSWORD_ENV: ""}):
+                    app.sync_seed_accounts(c)
+                self.assertEqual(app.one(c, "SELECT hash FROM users WHERE email=?", (EMAIL["staff"],))["hash"], app.UNSET_HASH)
+                app.sync_seed_accounts(c)
+            self.assertEqual(self.login(EMAIL["staff"], SEED_SECRET).status_code, 200)
+        finally:
+            with app.db(True) as c:
+                c.execute("DELETE FROM users WHERE email IN (?,?)", ("pending@test.invalid", "counter@test.invalid"))
+        self.assertTrue(self.get("/config").json()["accounts_ready"])
 
     def provision(self, role, email, store_id=None, actor="admin"):
         payload = {"name": "Isolated QA account", "email": email, "role": role,
@@ -680,7 +706,7 @@ class SecurityRegressions(unittest.TestCase):
 
     def test_invalid_password_is_not_echoed_in_validation_errors(self):
         secret_probe = "not-a-real-secret-" * 20
-        result = self.login("farmer@demo.test", secret_probe)
+        result = self.login(EMAIL["farmer"], secret_probe)
         self.assertEqual(result.status_code, 422)
         self.assertNotIn(secret_probe, result.text)
 
@@ -728,7 +754,7 @@ class SecurityRegressions(unittest.TestCase):
         self.assertIn("script-src 'self'", result.headers.get("content-security-policy", ""))
         result = self.client.get("/")
         self.assertEqual(result.status_code, 200)
-        self.assertNotIn("AgriDemo!2026", result.text)
+        self.assertNotIn(SEED_SECRET, result.text)
         script = self.client.get("/static/app.js")
         self.assertEqual(script.status_code, 200)
-        self.assertNotIn("AgriDemo!2026", script.text)
+        self.assertNotIn(SEED_SECRET, script.text)
