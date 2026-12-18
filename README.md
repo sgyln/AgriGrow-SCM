@@ -55,7 +55,7 @@ All local fixtures are synthetic. Do not expose the local demo service to the pu
 1. Sign in as farmer. Browse products, search/filter, add items from one store, change quantity, select pickup/manual delivery and offline payment, and submit. View the submitted order.
 2. Sign out and sign in as a manager or staff. Confirm the order, mark ready, record handover, and record the payment independently. Reservation converts to an issue exactly once at handover. Cancelling before issue releases the reservation. Managers can post eligible accepted returns.
 3. As manager, create a listing or supplier; draft and approve a purchase order; receive goods partially or in full. Only accepted quantities increase stock. Check the movement ledger and audit trail.
-4. Open Reports, select date/category filters, inspect sales/stock/procurement data, and export the sales CSV. Platform admin sees aggregate reporting and can create a store.
+4. Open Reports, select date/category filters, inspect sales/stock/procurement and stock-movement data, and export scoped sales or movement CSV. Platform admin sees aggregate reporting, can narrow reports to a registered store, and can create a store.
 5. Sign in as second-store manager and confirm first-store private inventory and orders are not listed.
 
 ## Architecture
@@ -63,7 +63,7 @@ All local fixtures are synthetic. Do not expose the local demo service to the pu
 - **Frontend:** semantic HTML, responsive CSS and JavaScript; role-based nav, dialog forms, filters, dashboard charts and tables.
 - **Backend:** FastAPI/Pydantic JSON endpoints under `/api/v1`, server-side authentication and authorization, hashed credentials and expiring hashed bearer tokens.
 - **Database:** Supabase PostgreSQL via a private schema and transactional server connection; SQLite only for explicit local tests. Foreign keys, uniqueness, checks and transactional write serialization. Inventory balances and immutable movement history reconcile. Quantities are integer base packs; monetary values are integer PHP centavos.
-- **BI:** synchronous transaction-derived reports, sales grouped by completion date, accepted returns retrospectively reduce original order net sales; current inventory is a snapshot. Date/category filters scope sales, orders, procurement; CSV exports sales only. No forecasts.
+- **BI:** synchronous transaction-derived reports, sales grouped by completion date, accepted returns retrospectively reduce original order net sales; current inventory is a snapshot. Date/category filters scope sales, orders, procurement and posted stock movements; administrators can narrow by store. CSV exports sales and stock movement summaries (grouped by category, unit and movement type). No forecasts.
 - **Source files:** `app.py`, `static/index.html`, `static/style.css`, `static/app.js`, `tests/test_workflows.py`.
 
 The proposed React/Tailwind and Django/DRF frontend/API have not been ported. The application retains the existing FastAPI and JavaScript implementation while aligning the database target with PostgreSQL through Supabase. Final technical, design, security and UAT approvals remain pending.
