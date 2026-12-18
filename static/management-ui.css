@@ -32,3 +32,7 @@
 
 .mg-write-warning{border-color:#e4c997;background:#fffaf0}
 .mg-write-warning p{line-height:1.55}
+
+/* Long audit filters and error strings must wrap within the mobile workspace. */
+.mg-audit .mg-notice,.mg-audit .error{overflow-wrap:anywhere}
+.mg-audit select{min-width:0;max-width:100%}

@@ -281,19 +281,117 @@ function mgAdminBind(main){
   }finally{if("password" in payload)delete payload.password;}
  });
 }
-const mgAuditRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["actor","entity","action","reason","ref"])&&(!f.entity||x.entity===f.entity)&&(!f.action||x.action===f.action)&&(!f.store||String(x.store_id??"")===f.store)&&(!f.start||mgDay(x.created)>=f.start)&&(!f.end||mgDay(x.created)<=f.end));
-const mgAuditTable=rows=>table(["Timestamp","Actor",...(user.role==="admin"?["Store"]:[]),"Record","Action","Reason","Details"],rows.map(x=>[e(mgTime(x.created)),e(x.actor),...(user.role==="admin"?[e(x.store_id||"Platform")]:[]),e(x.entity)+" #"+e(x.ref),e(x.action),e(x.reason||"—"),btn("Details","mg-audit:"+x.id,"secondary","Audit event "+x.id)]));
+const mgAuditKeys=["q","entity","action","store_id","start","end"];
+const mgAuditDefault=()=>Object.fromEntries(mgAuditKeys.map(k=>[k,""]));
+const mgAuditAllowed=()=>["manager","admin"].includes(user?.role);
+const mgAuditState=()=>managementState().auditHistory||(managementState().auditHistory={filters:mgAuditDefault(),cursors:[null],loaded:null,options:{entities:[],actions:[],stores:[]}});
+const mgAuditID=id=>Number.isSafeInteger(id)&&id>0;
+const mgAuditStoreOK=(x,f)=>user.role==="manager"?x.store_id===user.store_id:(!f.store_id||String(x.store_id)===f.store_id);
+function mgAuditRecordOK(x,f={}){
+ return !!x&&mgAuditID(x.id)&&mgAuditID(x.ref)&&(x.store_id===null||mgAuditID(x.store_id))&&
+  ["actor","entity","action","reason","created"].every(k=>typeof x[k]==="string")&&
+  !Number.isNaN(Date.parse(x.created))&&mgAuditStoreOK(x,f);
+}
+function mgAuditURL(filters,before){
+ const q=new URLSearchParams();q.set("limit","50");
+ for(const k of mgAuditKeys)if(filters[k]&&(k!=="store_id"||user.role==="admin"))q.set(k,filters[k]);
+ if(before!==null)q.set("before_id",String(before));
+ return "/audit/history?"+q.toString();
+}
+function mgAuditResponseOK(result,f,before){
+ if(!result||!result.filters||!mgAuditKeys.every(k=>result.filters[k]===f[k])||
+  !Array.isArray(result.items)||result.items.length>50||
+  !result.options||!Array.isArray(result.options.entities)||!Array.isArray(result.options.actions)||
+  !result.options.entities.every(x=>typeof x==="string"&&x.length>0)||
+  !result.options.actions.every(x=>typeof x==="string"&&x.length>0)||
+  !Array.isArray(result.options.stores)||!result.options.stores.every(mgAuditID)||
+  user.role==="manager"&&result.options.stores.length!==0)return false;
+ const items=result.items;
+ if(!items.every((x,i)=>mgAuditRecordOK(x,f)&&
+  (before===null||x.id<before)&&(i===0||x.id<items[i-1].id)&&
+  (!f.entity||x.entity===f.entity)&&(!f.action||x.action===f.action)&&
+  (!f.start||x.created.slice(0,10)>=f.start)&&(!f.end||x.created.slice(0,10)<=f.end)))return false;
+ return result.next_before_id===null||
+  (items.length===50&&mgAuditID(result.next_before_id)&&result.next_before_id===items[items.length-1].id);
+}
+const mgAuditTable=rows=>table(["Timestamp (PHT)","Actor",...(user.role==="admin"?["Store"]:[]),"Record","Action","Reason","Details"],rows.map(x=>[e(mgTime(x.created)),e(x.actor),...(user.role==="admin"?[e(x.store_id??"Platform")]:[]),e(x.entity)+" #"+e(x.ref),e(x.action),e(x.reason||"—"),btn("Details","mg-audit:"+x.id,"secondary","Audit event "+x.id)]));
+function mgAuditOptions(values,selected,label){
+ // Keep an applied selection visible even if the option disappears while
+ // reading. Never invent a store name or select a different store implicitly.
+ return mgOptions([...values,...(selected?[selected]:[])],x=>String(x),label);
+}
+function mgAuditApplied(f){
+ const labels=[f.q?"Search: "+f.q:"",f.entity?"Entity: "+f.entity:"",f.action?"Action: "+f.action:"",f.store_id?"Store #"+f.store_id:"",f.start?"From "+f.start:"",f.end?"Through "+f.end:""].filter(Boolean);
+ return labels.length?"Applied filters: "+labels.join(" · "):"Showing all authorized audit events.";
+}
+function mgAuditForm(f,options){
+ return `<form class="mg-filter tools" data-mg-filter="audit" id="mg-audit-form">
+ ${field("Actor, record or reason","q","search",f.q,"maxlength=200 autocomplete=off")}
+ ${select("Entity","entity",mgAuditOptions(options.entities,f.entity,"All entities"),f.entity)}
+ ${select("Action","action",mgAuditOptions(options.actions,f.action,"All actions"),f.action)}
+ ${user.role==="admin"?select("Store","store_id",mgAuditOptions(options.stores,f.store_id,"All stores and platform"),f.store_id):""}
+ ${field("From (UTC)","start","date",f.start)}${field("Through (UTC)","end","date",f.end)}
+ <button type="submit">Apply filters</button>${btn("Clear filters","mg-clear:audit","secondary")}
+ </form><p class="error" role="alert" id="mg-audit-error"></p>
+ ${mgNotice("Filters apply to the full authorized history, not only this page. Date filters use UTC calendar dates; displayed timestamps use Philippine time (PHT). Applying filters resets to the newest matching events. Paging and refresh use applied filters and current server records.")}`;
+}
 async function mgAudit(){
- if(!["manager","admin"].includes(user.role))throw Error("Audit access is not available.");
- const current=mgReadCurrent(),rows=await api("/audit");if(!current())return null;managementState().audit=rows;const f=mgFilter("audit"),visible=mgAuditRows(rows,f);
- return title(user.role==="admin"?"Platform audit":"Audit trail","Read-only activity history, scoped to your authorized workspace.")+
- `<section class="card mg-page">${mgFilterBox("audit",mgSearch("Actor, record or reason","q",f.q)+select("Entity","entity",mgOptions(rows,x=>x.entity,"All entities"),f.entity)+select("Action","action",mgOptions(rows,x=>x.action,"All actions"),f.action)+(user.role==="admin"?select("Store","store",mgOptions(rows,x=>x.store_id,"All stores"),f.store):"")+field("From","start","date",f.start)+field("Through","end","date",f.end))}${mgTableBox("audit",mgAuditTable(visible),visible.length)}${mgNotice("Filters apply to the latest 300 audit events returned by the server.")}</section>`;
+ if(!mgAuditAllowed())throw Error("Audit access is not available.");
+ const current=mgReadCurrent(),a=mgAuditState(),f={...a.filters},before=a.cursors[a.cursors.length-1];
+ a.loaded=null;
+ let result,error="";
+ try{
+  result=await api(mgAuditURL(f,before));
+  if(!current())return null;
+  if(!mgAuditResponseOK(result,f,before))throw Error("The server returned an invalid or mismatched audit page.");
+  a.options=result.options;
+  a.loaded={version:renderId,next:result.next_before_id};
+ }catch(err){
+  if(!current())return null;
+  result=null;error=err.message||"Audit history could not be loaded.";
+ }
+ const count=result?.items.length??0;
+ return title(user.role==="admin"?"Platform audit":"Audit trail","Read-only activity history, scoped to your authorized workspace.",btn("Refresh audit","mg-audit-refresh","secondary"))+
+ `<section class="card mg-page mg-audit">${mgAuditForm(f,a.options)}
+ ${result?`${mgNotice(mgAuditApplied(f))}<p class="muted mg-results" role="status" data-mg-count="audit">Page ${a.cursors.length} · ${fmt(count)} ${count===1?"record":"records"} on this page</p>
+ <div data-mg-table="audit">${count?mgAuditTable(result.items):'<div class="empty">No matching audit events.</div>'}</div>`:
+ `<p class="error" role="alert">Could not load audit history: ${e(error)}</p>`}
+ <div class="actions">${a.cursors.length>1?btn("Newer events","mg-audit-newer","secondary"):""}${result&&result.next_before_id!==null?btn("Older events","mg-audit-older","secondary"):""}${result&&result.next_before_id===null&&count?'<span class="muted">No older matching events.</span>':""}</div>
+ ${mgNotice("Recorded actions are read-only. Before/after value snapshots are not stored by the current audit API.")}</section>`;
 }
 async function mgAuditDetail(){
- if(!["manager","admin"].includes(user.role))throw Error("Audit access is not available.");
- const current=mgReadCurrent(),selected=managementState().selected,rows=await api("/audit");if(!current())return null;managementState().audit=rows;const x=mgId(rows,selected);if(!x)throw Error("Audit event is no longer in the available records.");
+ if(!mgAuditAllowed())throw Error("Audit access is not available.");
+ const current=mgReadCurrent(),selected=managementState().selected;
+ if(!mgAuditID(selected))throw Error("Audit event was not found.");
+ const x=await api("/audit/history/"+selected);if(!current())return null;
+ if(!mgAuditRecordOK(x)||x.id!==selected)throw Error("Audit event could not be verified.");
  return mgBack("Audit trail","Audit")+title("Audit event #"+x.id,"Read-only audit event.")+
- `<section class="card mg-page"><h2>Activity details</h2>${mgDetails([["Timestamp",e(mgTime(x.created))],["Actor",e(x.actor)],["Store",e(x.store_id||"Platform")],["Record",e(x.entity)+" #"+e(x.ref)],["Action",e(x.action)],["Reason",e(x.reason||"—")]])}</section>`;
+ `<section class="card mg-page"><h2>Activity details</h2>${mgDetails([["Timestamp (PHT)",e(mgTime(x.created))],["Actor",e(x.actor)],["Store",e(x.store_id??"Platform")],["Record",e(x.entity)+" #"+e(x.ref)],["Action",e(x.action)],["Reason",e(x.reason||"—")]])}
+ ${mgNotice("Before/after value snapshots are not stored by the current audit API.")}</section>`;
+}
+async function mgAuditApply(values){
+ if(page!=="Audit"||!mgAuditAllowed())throw Error("Audit access is not available.");
+ const f=mgAuditDefault();for(const k of mgAuditKeys)f[k]=String(values[k]??"");
+ f.q=f.q.trim();
+ if(user.role!=="admin"&&f.store_id)throw Error("Store scope is fixed for store managers.");
+ if(f.q.length>200||f.entity.length>100||f.action.length>100||
+  f.store_id&&(!/^[1-9]\d*$/.test(f.store_id)||!mgAuditID(Number(f.store_id))||Number(f.store_id)>2147483647)||
+  f.start&&f.end&&f.start>f.end)throw Error("Check the audit filters and date range.");
+ const a=mgAuditState();a.filters=f;a.cursors=[null];a.loaded=null;await render(true);
+}
+async function mgAuditAction(op,val){
+ if(!["mg-audit-older","mg-audit-newer","mg-audit-refresh"].includes(op)&&!(op==="mg-clear"&&val==="audit"))return false;
+ if(page!=="Audit"||!mgAuditAllowed())throw Error("Audit access is not available.");
+ const a=mgAuditState();
+ if(op==="mg-clear")a.filters=mgAuditDefault();
+ if(op==="mg-audit-older"){
+  if(a.loaded?.version!==renderId||!mgAuditID(a.loaded.next))return true;
+  a.cursors.push(a.loaded.next);
+ }else if(op==="mg-audit-newer"){
+  if(a.cursors.length<=1)return true;
+  a.cursors.pop();
+ }else a.cursors=[null];
+ a.loaded=null;await render(true);return true;
 }
 async function managementScreen(){
  if(!managementPages.has(page))return null;
@@ -331,13 +429,12 @@ function mgRefresh(kind){
   case "suppliers":visible=mgSupplierRows(state.suppliers,f);html=mgSupplierTable(visible);break;
   case "stores":visible=mgStoreRows(state.stores,f);html=mgStoreTable(visible);break;
   case "staff": case "users":visible=mgAccountRows(state.accounts,f);html=mgAccountTable(visible);break;
-  case "audit":visible=mgAuditRows(m.audit,f);html=mgAuditTable(visible);break;
   default:return;
  }
  const root=document.querySelector('[data-mg-table="'+kind+'"]'),count=document.querySelector('[data-mg-count="'+kind+'"]');if(root&&count){root.innerHTML=html;count.textContent=fmt(visible.length)+" "+(visible.length===1?"record":"records");}
 }
 async function managementAction(op,val,other){
- if(await mgAdminAction(op,val))return true;
+ if(await mgAdminAction(op,val)||await mgAuditAction(op,val))return true;
  const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form","editsupplier":"Supplier form"};
  if(op==="mg-supplier-reviewed"){
   if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierPending()||mgSupplierPending().inFlight)throw Error("Review supplier records first.");
@@ -382,8 +479,17 @@ function mgForm(form,submit){
 function managementBind(){
  const main=document.querySelector("#main");if(!main)return;
  mgAdminBind(main);
+ const auditForm=main.querySelector("#mg-audit-form"),auditCurrent=mgReadCurrent();
+ if(auditForm)auditForm.addEventListener("submit",async ev=>{
+  ev.preventDefault();
+  const b=auditForm.querySelector('button[type="submit"]'),error=main.querySelector("#mg-audit-error");
+  if(!auditCurrent()||!auditForm.isConnected||page!=="Audit"||!mgAuditAllowed()||b.disabled||!auditForm.reportValidity())return;
+  error.textContent="";b.disabled=true;
+  try{await mgAuditApply(Object.fromEntries(new FormData(auditForm)));}
+  catch(err){if(auditCurrent()&&auditForm.isConnected){error.textContent=err.message||"Check the audit filters.";b.disabled=false;}}
+ });
  main.querySelectorAll("[data-mg-filter]").forEach(el=>{
-  const kind=el.dataset.mgFilter;
+  const kind=el.dataset.mgFilter;if(kind==="audit")return;
   const update=()=>{const f=mgFilter(kind);el.querySelectorAll("input,select").forEach(x=>f[x.name]=x.value);mgRefresh(kind);};
   el.addEventListener("input",update);
  });
