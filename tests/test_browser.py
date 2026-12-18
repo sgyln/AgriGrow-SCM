@@ -515,6 +515,154 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(moves.filter(has_text=partial_ref)).to_contain_text("+2")
         self.expect(moves.filter(has_text=final_ref)).to_contain_text("+2")
 
+    def test_manager_supplier_maintenance_and_existing_purchase_order(self):
+        manager = self.start_role("manager", 1024)
+        self.go(manager, "Suppliers", 1024)
+        name = "QA supplier maintenance " + secrets.token_hex(4)
+        updated = name + " updated"
+        manager.get_by_role("button", name="Add supplier", exact=True).click()
+        self.ready(manager, "New supplier")
+        manager.get_by_label("Supplier name").fill(name)
+        manager.get_by_label("Contact details").fill("Synthetic purchasing desk")
+        manager.get_by_label("Lead time (days)").fill("2")
+        manager.get_by_role("button", name="Create supplier", exact=True).click()
+        self.ready(manager, name)
+
+        headers = {"Authorization": "Bearer " + manager.evaluate("sessionStorage.getItem('agri_token')")}
+        supplier_url = self.url + "/api/v1/suppliers"
+        def supplier():
+            response = manager.request.get(supplier_url, headers=headers)
+            self.assertEqual(response.status, 200)
+            return next(s for s in response.json() if s["id"] == supplier_id)
+        initial = manager.request.get(supplier_url, headers=headers)
+        self.assertEqual(initial.status, 200)
+        supplier_id = next(s["id"] for s in initial.json() if s["name"] == name)
+
+        self.go(manager, "Purchase orders", 1024)
+        manager.get_by_role("button", name="Create purchase order", exact=True).click()
+        self.ready(manager, "Create purchase order")
+        manager.locator('#procurementDraft select[name="supplier_id"]').select_option(value=str(supplier_id))
+        manager.locator('#procurementDraft select[name="listing_id"]').select_option(value="4")
+        manager.get_by_label("Expected delivery date").fill("2027-02-10")
+        manager.get_by_label("Ordered quantity").fill("3")
+        manager.get_by_label("Unit cost (PHP)").fill("80")
+        manager.get_by_role("button", name="Save draft", exact=True).click()
+        # The draft save uses a real server response and navigates to the PO.
+        self.expect(manager.locator("#main:not([aria-busy='true']) h1")).to_have_text(re.compile(r"^PO-\d+$"))
+        ref = manager.locator("#main h1").inner_text()
+        po_id = int(ref.split("-")[1])
+        self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Draft")
+
+        self.go(manager, "Suppliers", 1024)
+        manager.get_by_role("button", name="Details for " + name, exact=True).click()
+        self.ready(manager, name)
+        manager.get_by_role("button", name="Edit supplier", exact=True).click()
+        self.ready(manager, "Edit supplier")
+        self.expect(manager.get_by_label("Supplier name")).to_have_value(name)
+        self.expect(manager.get_by_label("Lead time (days)")).to_have_value("2")
+        manager.get_by_label("Supplier name").fill(updated)
+        manager.get_by_label("Contact details").fill("Synthetic updated desk")
+        manager.get_by_label("Lead time (days)").fill("4")
+        manager.get_by_label("Supplier status").select_option(label="Inactive")
+        manager.get_by_role("button", name="Save changes", exact=True).click()
+        self.ready(manager, updated)
+        self.expect(manager.locator(".mg-details")).to_contain_text("Synthetic updated desk")
+        self.expect(manager.locator(".mg-details")).to_contain_text("4 days")
+        self.expect(manager.locator("#main").get_by_text("Inactive", exact=True)).to_be_visible()
+        self.expect(manager.locator("#main tbody tr").filter(has_text=ref)).to_have_count(1)
+        self.assertEqual(supplier()["active"], 0)
+
+        # A deactivated supplier is excluded from new drafts, but the old
+        # order remains linked to precisely the same supplier ID.
+        self.go(manager, "Purchase orders", 1024)
+        manager.get_by_role("button", name="Create purchase order", exact=True).click()
+        self.ready(manager, "Create purchase order")
+        self.expect(manager.locator(f'#procurementDraft select[name="supplier_id"] option[value="{supplier_id}"]')).to_have_count(0)
+        self.go(manager, "Purchase orders", 1024)
+        manager.get_by_role("button", name="View " + ref, exact=True).click()
+        self.ready(manager, ref)
+        self.expect(manager.locator(".procurement-summary")).to_contain_text(updated)
+        manager.get_by_role("button", name="Approve", exact=True).click()
+        self.ready(manager, "Approve " + ref)
+        manager.get_by_role("button", name="Approve purchase order", exact=True).click()
+        self.ready(manager, ref)
+        self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Approved")
+        persisted = manager.request.get(self.url + f"/api/v1/purchase-orders/{po_id}", headers=headers)
+        self.assertEqual(persisted.status, 200)
+        self.assertEqual(persisted.json()["supplier_id"], supplier_id)
+        self.assertEqual(persisted.json()["qty"], 3)
+
+        staff = self.start_role("staff", 768)
+        self.expect(staff.locator('#sidebar [data-act="nav:Suppliers"]')).to_have_count(0)
+        self.go(staff, "Purchase orders", 768)
+        staff.get_by_role("button", name="View " + ref, exact=True).click()
+        self.ready(staff, ref)
+        self.expect(staff.locator(".procurement-summary")).to_contain_text(updated)
+        self.expect(staff.locator("#main")).not_to_contain_text("Unit cost")
+        self.expect(staff.get_by_role("button", name="Receive", exact=True)).to_be_visible()
+        staff.goto(self.url + f"#/supplier-detail/{supplier_id}")
+        staff.reload()
+        self.ready(staff)
+        self.expect(staff.get_by_role("button", name="Edit supplier", exact=True)).to_have_count(0)
+        self.expect(staff.locator("#main")).not_to_contain_text("Synthetic updated desk")
+
+        # A fresh write by another tab changes the expected snapshot. The
+        # original form must not silently replace that concurrent change.
+        self.go(manager, "Suppliers", 1024)
+        manager.get_by_role("button", name="Details for " + updated, exact=True).click()
+        self.ready(manager, updated)
+        manager.get_by_role("button", name="Edit supplier", exact=True).click()
+        self.ready(manager, "Edit supplier")
+        previous = supplier()
+        expected = {field: previous[field] for field in ("name", "contact", "lead_days", "active")}
+        concurrent = dict(expected, contact="Synthetic concurrent desk")
+        second = manager.request.patch(supplier_url + f"/{supplier_id}", headers=headers,
+                                       data={**concurrent, "expected": expected})
+        self.assertEqual(second.status, 200)
+        manager.get_by_label("Contact details").fill("Stale form contact")
+        manager.get_by_role("button", name="Save changes", exact=True).click()
+        self.ready(manager, "Suppliers")
+        warning = manager.locator(".mg-write-warning")
+        self.expect(warning).to_contain_text("Supplier changed since editing")
+        self.expect(warning).to_contain_text("Synthetic concurrent desk")
+        self.assertEqual(supplier()["contact"], "Synthetic concurrent desk")
+        manager.get_by_role("button", name="I reviewed supplier records", exact=True).click()
+        self.ready(manager, "Suppliers")
+
+        # Commit the real reactivation, then substitute an uncertain gateway
+        # response. The app must review, not submit a second PATCH.
+        manager.get_by_role("button", name="Details for " + updated, exact=True).click()
+        self.ready(manager, updated)
+        manager.get_by_role("button", name="Edit supplier", exact=True).click()
+        self.ready(manager, "Edit supplier")
+        self.expect(manager.get_by_label("Contact details")).to_have_value("Synthetic concurrent desk")
+        manager.get_by_label("Supplier status").select_option(label="Active")
+        pattern = f"**/api/v1/suppliers/{supplier_id}"
+        writes = []
+        def lose_update(route):
+            if route.request.method != "PATCH":
+                route.continue_()
+                return
+            result = route.fetch()
+            writes.append(result.status)
+            route.fulfill(status=503, content_type="application/json",
+                          body='{"detail":"Synthetic gateway unavailable"}')
+        manager.route(pattern, lose_update)
+        manager.get_by_role("button", name="Save changes", exact=True).click()
+        self.ready(manager, "Suppliers")
+        self.expect(warning).to_contain_text("Supplier change not confirmed")
+        self.assertEqual(writes, [200])
+        self.assertEqual(supplier()["active"], 1)
+        self.expect(manager.get_by_role("button", name="Add supplier", exact=True)).to_have_count(0)
+        manager.get_by_role("button", name="I reviewed supplier records", exact=True).click()
+        self.ready(manager, "Suppliers")
+        manager.unroute(pattern, lose_update)
+        self.assertEqual(writes, [200])
+        self.go(manager, "Purchase orders", 1024)
+        manager.get_by_role("button", name="Create purchase order", exact=True).click()
+        self.ready(manager, "Create purchase order")
+        self.expect(manager.locator(f'#procurementDraft select[name="supplier_id"] option[value="{supplier_id}"]')).to_have_text(updated)
+
     def test_bi_scoped_report_and_csv_reconciliation(self):
         manager = self.start_role("manager", 1024)
         admin = self.start_role("admin", 390)

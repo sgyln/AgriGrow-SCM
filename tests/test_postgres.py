@@ -81,6 +81,45 @@ class PostgresIntegration(unittest.TestCase):
                 purchase=client.post("/api/v1/purchase-orders",headers=mh,json={"listing_id":product.json()["id"],"supplier_id":supplier.json()["id"],"qty":3,"cost":500,"eta":"2027-01-01"})
                 self.assertEqual(purchase.status_code,200,purchase.text)
                 po_path="/api/v1/purchase-orders/"+str(purchase.json()["id"])
+                supplier_id=supplier.json()["id"]
+                supplier_path=f"/api/v1/suppliers/{supplier_id}"
+                def current_supplier():
+                    return next(s for s in client.get("/api/v1/suppliers",headers=mh).json() if s["id"]==supplier_id)
+                def supplier_snapshot(row):
+                    return {k:row[k] for k in ("name","contact","lead_days","active")}
+                def supplier_audit_count():
+                    with transaction(app.DB) as db:
+                        return db.execute("SELECT COUNT(*) AS n FROM audit WHERE entity='Supplier' AND ref=?",(supplier_id,)).fetchone()["n"]
+                original_supplier=supplier_snapshot(current_supplier())
+                self.assertEqual(original_supplier,{"name":"CI supplier","contact":"","lead_days":2,"active":1})
+                original_supplier_audit_count=supplier_audit_count()
+                deactivated_supplier={"name":"CI updated supplier","contact":"Synthetic contact","lead_days":0,"active":0}
+                supplier_change={**deactivated_supplier,"expected":original_supplier}
+                self.assertEqual(client.patch(supplier_path,headers=fh,json=supplier_change).status_code,403)
+                self.assertEqual(client.patch(supplier_path,headers=mh,json={**supplier_change,"active":True}).status_code,422)
+                unchanged_supplier=client.patch(supplier_path,headers=mh,json={**original_supplier,"expected":original_supplier})
+                self.assertEqual(unchanged_supplier.status_code,200,unchanged_supplier.text)
+                self.assertEqual(supplier_audit_count(),original_supplier_audit_count)
+                # Both editors start from the same exact row: one transaction
+                # commits and the other cannot overwrite it with stale data.
+                def supplier_edit(days):
+                    return client.patch(supplier_path,headers=mh,json={**supplier_change,"lead_days":days})
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    edit_results=list(pool.map(supplier_edit,[0,1]))
+                self.assertEqual(sorted(r.status_code for r in edit_results),[200,409])
+                confirmed_supplier=next(r.json() for r in edit_results if r.status_code==200)
+                self.assertEqual(confirmed_supplier["id"],supplier_id)
+                self.assertEqual(confirmed_supplier["store_id"],store)
+                self.assertEqual(confirmed_supplier["active"],0)
+                self.assertEqual(confirmed_supplier["name"],deactivated_supplier["name"])
+                self.assertEqual(current_supplier(),confirmed_supplier)
+                self.assertEqual(supplier_audit_count(),original_supplier_audit_count+1)
+                self.assertEqual(client.patch(supplier_path,headers=mh,json=supplier_change).status_code,409)
+                self.assertEqual(supplier_audit_count(),original_supplier_audit_count+1)
+                blocked_purchase=client.post("/api/v1/purchase-orders",headers=mh,json={"listing_id":product.json()["id"],"supplier_id":supplier_id,"qty":1,"cost":500,"eta":"2027-01-01"})
+                self.assertEqual(blocked_purchase.status_code,404)
+                before_receipts=client.get(po_path,headers=mh).json()
+                self.assertEqual((before_receipts["supplier_id"],before_receipts["supplier"],before_receipts["status"]),(supplier_id,deactivated_supplier["name"],"Draft"))
                 self.assertEqual(client.post(po_path+"/approve",headers=mh).status_code,200)
                 self.assertEqual(client.get(po_path,headers=fh).status_code,403)
                 receipt={"accepted":2,"rejected":1,"lot":"CI lot","expiry":"2027-02-01","reason":"Damaged"}
@@ -96,7 +135,13 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(len(detail["receipt_history"]),1)
                 self.assertEqual(detail["receipt_history"][0]["id"],r.json()["receipt_id"])
                 self.assertEqual(client.post(po_path+"/receipts",headers={**mh,"Idempotency-Key":"ci-final-receipt"},json={"accepted":1}).status_code,200)
-                self.assertEqual(client.get(po_path,headers=mh).json()["status"],"Received")
+                historical_po=client.get(po_path,headers=mh).json()
+                self.assertEqual((historical_po["supplier_id"],historical_po["status"]),(supplier_id,"Received"))
+                self.assertTrue(historical_po["history_reconciled"])
+                saved_snapshot=supplier_snapshot(current_supplier())
+                reopened=client.patch(supplier_path,headers=mh,json={**saved_snapshot,"active":1,"expected":saved_snapshot})
+                self.assertEqual(reopened.status_code,200,reopened.text)
+                self.assertEqual(reopened.json()["active"],1)
                 inv=next(x for x in client.get("/api/v1/inventory",headers=mh).json() if x["id"]==product.json()["id"])
                 self.assertEqual(inv["on_hand"],3)
                 # Reauthorize idempotency replays after an assignment change.
@@ -138,6 +183,7 @@ class PostgresIntegration(unittest.TestCase):
                     db.execute("UPDATE users SET role='manager',store_id=? WHERE id=?",(second_store,manager))
                 mh=auth("ci-manager@test.invalid","CI-manager-test-password")
                 baseline=replay_state()
+                self.assertEqual(client.patch(supplier_path,headers=mh,json=supplier_change).status_code,404)
                 for op in operations+[(order_path+"/confirm",{},"ci-confirm"),
                                       (order_path+"/prepare",{},"ci-prepare"),
                                       (order_path+"/handover",{},"ci-handover")]:

@@ -684,6 +684,115 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(result.status_code, 422)
         self.assertNotIn(secret_probe, result.text)
 
+    def test_supplier_maintenance_is_scoped_validated_and_preserves_purchases(self):
+        def supplier_audit():
+            with app.db() as c:
+                return app.rows(c, "SELECT * FROM audit WHERE entity='Supplier' ORDER BY id")
+
+        before = self.get("/suppliers", "manager").json()
+        initial_audit = supplier_audit()
+        create = {"name": "Security supplier QA", "lead_days": 3}
+        invalid_create = (
+            {**create, "name": " "}, {**create, "name": 42},
+            {**create, "name": "x" * 501}, {**create, "contact": None},
+            {**create, "contact": []}, {**create, "contact": "x" * 501},
+            {**create, "lead_days": True}, {**create, "lead_days": "3"},
+            {**create, "lead_days": -1}, {**create, "lead_days": 2_147_483_648},
+            {**create, "store_id": 2}, {**create, "active": 0},
+        )
+        for payload in invalid_create:
+            with self.subTest(create=payload):
+                self.assertEqual(self.post("/suppliers", "manager", payload).status_code, 422)
+        for role, code in ((None, 401), ("staff", 403), ("farmer", 403), ("admin", 403)):
+            self.assertEqual(self.post("/suppliers", role, create).status_code, code)
+        self.assertEqual(self.get("/suppliers", "manager").json(), before)
+        self.assertEqual(supplier_audit(), initial_audit)
+
+        created = self.post("/suppliers", "manager", create)
+        self.assertEqual(created.status_code, 200, created.text)
+        sid = created.json()["id"]
+        path = f"/suppliers/{sid}"
+        self.assertNotIn(sid, {s["id"] for s in self.get("/suppliers", "manager2").json()})
+        def supplier():
+            return next(x for x in self.get("/suppliers", "manager").json() if x["id"] == sid)
+        def snapshot(row):
+            return {k: row[k] for k in ("name", "contact", "lead_days", "active")}
+        def patch_supplier(payload, role="manager"):
+            return self.client.patch("/api/v1" + path, headers=self.auth.get(role, {}), json=payload)
+
+        original = snapshot(supplier())
+        self.assertEqual(original, {"name": create["name"], "contact": "", "lead_days": 3, "active": 1})
+        audit_after_create = supplier_audit()
+        updated = {"name": "Security supplier updated QA", "contact": "Synthetic contact",
+                   "lead_days": 0, "active": 0}
+        change = {**updated, "expected": original}
+        for role, code in ((None, 401), ("staff", 403), ("farmer", 403), ("admin", 403), ("manager2", 404)):
+            with self.subTest(role=role):
+                self.assertEqual(patch_supplier(change, role).status_code, code)
+        malformed = (
+            {k: v for k, v in change.items() if k != "expected"},
+            {k: v for k, v in change.items() if k != "contact"},
+            {**change, "name": " "}, {**change, "contact": None},
+            {**change, "lead_days": 1.0}, {**change, "active": True},
+            {**change, "active": 2}, {**change, "store_id": 2},
+            {**change, "expected": {"name": original["name"]}},
+            {**change, "expected": {**original, "active": True}},
+            {**change, "expected": {**original, "unknown": 1}},
+        )
+        for payload in malformed:
+            with self.subTest(update=payload):
+                self.assertEqual(patch_supplier(payload).status_code, 422)
+        self.assertEqual(snapshot(supplier()), original)
+        self.assertEqual(supplier_audit(), audit_after_create)
+
+        unchanged = patch_supplier({**original, "expected": original})
+        self.assertEqual(unchanged.status_code, 200, unchanged.text)
+        self.assertEqual(snapshot(unchanged.json()), original)
+        self.assertEqual(supplier_audit(), audit_after_create)
+        product = self.post("/listings", "manager", {"sku": "QA-SUPPLIER-MAINT", "name": "QA seeds",
+                        "category": "Seeds", "unit": "bag", "price": 50, "threshold": 1})
+        self.assertEqual(product.status_code, 200, product.text)
+        purchase = {"supplier_id": sid, "listing_id": product.json()["id"], "qty": 3,
+                    "cost": 25, "eta": "2027-01-01"}
+        po = self.post("/purchase-orders", "manager", purchase)
+        self.assertEqual(po.status_code, 200, po.text)
+        po_path = f"/purchase-orders/{po.json()['id']}"
+
+        edited = patch_supplier(change)
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(snapshot(edited.json()), updated)
+        self.assertEqual((edited.json()["id"], edited.json()["store_id"]), (sid, 1))
+        self.assertEqual(len(supplier_audit()), len(audit_after_create) + 1)
+        after_edit = supplier_audit()
+        stale = patch_supplier({**change, "lead_days": 8})
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(snapshot(supplier()), updated)
+        self.assertEqual(supplier_audit(), after_edit)
+
+        # Historical POs retain their supplier ID and remain operational even
+        # though the supplier is unavailable to new purchase drafts.
+        blocked = self.post("/purchase-orders", "manager", purchase)
+        self.assertEqual(blocked.status_code, 404, blocked.text)
+        detail = self.get(po_path, "manager").json()
+        self.assertEqual((detail["supplier_id"], detail["supplier"], detail["status"]),
+                         (sid, updated["name"], "Draft"))
+        approved = self.post(po_path + "/approve", "manager", {})
+        self.assertEqual(approved.status_code, 200, approved.text)
+        received = self.post(po_path + "/receipts", "staff", {"accepted": 3}, "supplier-maint-receipt")
+        self.assertEqual(received.status_code, 200, received.text)
+        historical = self.get(po_path, "manager").json()
+        self.assertEqual((historical["supplier_id"], historical["status"], historical["received"]),
+                         (sid, "Received", 3))
+        self.assertTrue(historical["history_reconciled"])
+        self.assertEqual(self.get(po_path, "manager2").status_code, 404)
+
+        reactivated = patch_supplier({**updated, "active": 1, "expected": updated})
+        self.assertEqual(reactivated.status_code, 200, reactivated.text)
+        self.assertEqual(reactivated.json()["active"], 1)
+        new_po = self.post("/purchase-orders", "manager", purchase)
+        self.assertEqual(new_po.status_code, 200, new_po.text)
+        self.assertEqual(new_po.json()["supplier_id"], sid)
+
     def test_oversized_path_ids_and_invalid_status_rejected(self):
         invalid_id = 2**100
         for path in (f"/inventory/{invalid_id}/movements",):

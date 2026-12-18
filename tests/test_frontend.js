@@ -35,7 +35,7 @@ function response(value,status=200){return {ok:status>=200&&status<300,status,js
 async function harness(role){
  const elements=new Map(),storage=new Map(),requests=[];
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
- const fixture={timeoutCheckout:false,notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
+ const fixture={timeoutCheckout:false,suppliers:[{...supplier}],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
  async function fetch(url,opts={}){
   const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0],query=Object.fromEntries(new URLSearchParams(String(url).split("?")[1]||""));
   const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body,query});
@@ -76,7 +76,7 @@ async function harness(role){
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
   const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
    "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
-   "/suppliers":[supplier],"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
+   "/suppliers":fixture.suppliers,"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
    "/orders":[order,completed],"/notifications":fixture.notifications,"/health":{status:"ok",database:"sqlite"},
    "/audit":[audit],"/admin/stores":[store],"/admin/users":[account],"/staff":[account],"/reports":report};
   if(!Object.hasOwn(endpoints,endpoint))throw Error("Unexpected fixture endpoint "+endpoint);
@@ -488,4 +488,39 @@ test("explicit sign-out clears local session even when server confirmation is lo
  assert.equal(h.storage.has("agri_token"),false);
  assert.match(h.run("app.innerHTML"),/Server sign-out could not be confirmed/);
  assert.doesNotMatch(h.run("app.innerHTML"),/QA manager/);
+});
+
+
+test("supplier editor preserves snapshot and blocks unauthorized deep links",async()=>{
+ const h=await harness("manager");
+ assert.match(await h.action("mg-supplier:301"),/data-act="editsupplier:301"/);
+ const markup=await h.action("editsupplier:301");
+ assert.match(markup,/Edit supplier/);assert.match(markup,/name="name"[^>]*value="Supply &lt;unsafe&gt;"/);
+ assert.match(markup,/name="active"/);assert.match(markup,/Inactive/);
+ assert.deepEqual(JSON.parse(h.run("JSON.stringify(managementState().supplierExpected)")),{name:supplier.name,contact:supplier.contact,lead_days:3,active:1});
+ assert.equal(h.run("routePath()"),"#/supplier-form/301");
+ assert.equal(h.run('applyRoute("#/supplier-form/301")'),true);
+ assert.equal(h.run("page"),"Supplier detail");
+ const staff=await harness("staff");
+ await assert.rejects(staff.action("editsupplier:301"),/Store manager access is required/);
+ assert.equal(staff.run('applyRoute("#/supplier-form/301")'),false);
+});
+test("supplier uncertain or stale change requires current record review; inactive partners excluded from new PO",async()=>{
+ const h=await harness("manager");
+ h.run('managementState().supplierWrite={id:301,payload:{name:"New <unsafe>",contact:"Contact <unsafe>",lead_days:4,active:0},inFlight:true}');
+ assert.match(await h.render("Suppliers"),/Supplier submission in progress/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="newsupplier"|mg-supplier-reviewed/);
+ await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
+ h.run("managementState().supplierWrite.inFlight=false;managementState().supplierWrite.conflict=true");
+ assert.match(await h.render("Suppliers"),/Supplier changed since editing/);
+ assert.match(h.context.lastMarkup,/New &lt;unsafe&gt;/);
+ assert.match(h.context.lastMarkup,/Supply &lt;unsafe&gt;/);
+ assert.match(await h.action("editsupplier:301"),/Review supplier changes/);
+ await h.render("Suppliers");await h.action("mg-supplier-reviewed");
+ assert.match(h.context.lastMarkup,/data-act="newsupplier"/);
+ h.fixture.suppliers=[{...supplier,active:0},{...supplier,id:302,name:"Active vendor"}];
+ await h.render("Purchase orders");const draft=await h.action("newpo");
+ assert.doesNotMatch(draft,/Supply &lt;unsafe&gt;/);assert.match(draft,/Active vendor/);
+ const detail=await h.action("mg-supplier:301");assert.match(detail,/PO-0401/);
+ assert.match(detail,/Inactive/);
 });
