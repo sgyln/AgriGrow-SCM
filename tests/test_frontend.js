@@ -35,10 +35,29 @@ function response(value,status=200){return {ok:status>=200&&status<300,status,js
 async function harness(role){
  const elements=new Map(),storage=new Map(),requests=[];
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
- const fixture={timeoutCheckout:false},downloads=[];
+ const fixture={timeoutCheckout:false,notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
  async function fetch(url,opts={}){
   const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0],query=Object.fromEntries(new URLSearchParams(String(url).split("?")[1]||""));
   const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body,query});
+  if(method==="POST"&&["/auth/sign-in","/auth/demo-sign-in"].includes(endpoint)){
+   const result=fixture.invalidCredentials?response({detail:"Invalid credentials"},401):response({token:"fixture-new-session"});
+   if(fixture.holdSignIn){fixture.holdSignIn=false;return await new Promise(resolve=>fixture.releaseSignIn=()=>resolve(result));}
+   return result;
+  }
+  if(method==="POST"&&endpoint==="/auth/sign-out"){
+   if(fixture.failSignOut)return response({detail:"Service unavailable"},503);
+   return response({ok:true});
+  }
+  if(method==="POST"&&endpoint==="/notifications/read"){
+   const finish=()=>{if(fixture.failRead)return response({detail:"Unavailable"},503);fixture.notifications=fixture.notifications.map(n=>({...n,read:1}));return response({ok:true});};
+   if(fixture.holdRead){fixture.holdRead=false;return await new Promise(resolve=>fixture.releaseRead=()=>resolve(finish()));}
+   return finish();
+  }
+  if(endpoint==="/notifications"&&method==="GET"){
+   const result=response(fixture.notifications);
+   if(fixture.holdNotice){fixture.holdNotice=false;return await new Promise(resolve=>fixture.releaseNotice=()=>resolve(result));}
+   return result;
+  }
   if(method==="POST"&&endpoint==="/orders"){
    if(fixture.timeoutCheckout){fixture.timeoutCheckout=false;throw Error("Synthetic network timeout");}
    return response({...order,id:203,status:"Submitted"});
@@ -58,7 +77,7 @@ async function harness(role){
   const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
    "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
    "/suppliers":[supplier],"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
-   "/orders":[order,completed],"/notifications":[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}],"/health":{status:"ok",database:"sqlite"},
+   "/orders":[order,completed],"/notifications":fixture.notifications,"/health":{status:"ok",database:"sqlite"},
    "/audit":[audit],"/admin/stores":[store],"/admin/users":[account],"/staff":[account],"/reports":report};
   if(!Object.hasOwn(endpoints,endpoint))throw Error("Unexpected fixture endpoint "+endpoint);
   return response(endpoints[endpoint]);
@@ -403,4 +422,70 @@ test("CSV export uses applied filters, locks duplicates and discards obsolete re
  const staff=await harness("staff");
  await assert.rejects(staff.action("export"),/unavailable for your role/);
  assert.equal(staff.requests.filter(r=>r.endpoint==="/reports/export").length,0);
+});
+
+
+test("shared sign-in serializes credentials and demo requests and keeps recovery closed until complete",async()=>{
+ const h=await harness("farmer");
+ h.run("clearSession();login()");
+ h.fixture.holdSignIn=true;
+ const pending=h.run('runSignIn("/auth/sign-in",{email:"qa@example.invalid",password:"synthetic-only"})');
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseSignIn,"function");
+ assert.equal(h.run("!!authFlight"),true);
+ await h.run('action("demo:manager")');
+ await h.run('commonAction("forgot-password")');
+ assert.equal(h.requests.filter(r=>r.endpoint==="/auth/demo-sign-in").length,0);
+ assert.doesNotMatch(h.run("app.innerHTML"),/Self-service password reset/);
+ h.fixture.releaseSignIn();await pending;
+ assert.equal(h.run("user.role"),"farmer");
+ assert.equal(h.run("!!authFlight"),false);
+ assert.equal(h.storage.get("agri_token"),"fixture-new-session");
+ h.run("clearSession();login()");
+ h.fixture.invalidCredentials=true;
+ await h.run('runSignIn("/auth/sign-in",{email:"qa@example.invalid",password:"wrong"})');
+ assert.equal(h.run("user"),null);
+ assert.equal(h.run("!!authFlight"),false);
+ assert.equal(h.run('document.querySelector("#loginerror").textContent'),"Invalid credentials");
+ assert.equal(h.storage.has("agri_token"),false);
+ await h.run('commonAction("forgot-password")');
+ assert.match(h.run("app.innerHTML"),/Self-service password reset is not connected/);
+});
+test("inbox ignores obsolete loads and only confirms mark-read after server response",async()=>{
+ const h=await harness("farmer");
+ await h.render("Notifications");
+ h.fixture.holdNotice=true;
+ const old=h.run("render()");
+ await new Promise(setImmediate);
+ h.fixture.notifications=[{id:2,message:"ORD-0202 new",created:date,read:0}];
+ await h.render("Notifications");
+ h.fixture.releaseNotice();await old;
+ assert.equal(h.run("state.notifications[0].id"),2);
+ h.fixture.failRead=true;
+ await h.run("markNotificationsRead()");
+ assert.equal(h.run("state.notifications[0].read"),0);
+ assert.match(h.run("state.noticeMessage"),/could not be confirmed/);
+ h.fixture.failRead=false;h.fixture.holdRead=true;
+ const read=h.run("markNotificationsRead()");
+ await new Promise(setImmediate);
+ await h.run("markNotificationsRead()");
+ assert.equal(h.requests.filter(r=>r.endpoint==="/notifications/read").length,2);
+ await h.render("Account");
+ h.fixture.releaseRead();await read;
+ assert.equal(h.run("page"),"Account");
+ assert.equal(h.run("state.notifications[0].read"),0);
+ assert.match(await h.render("Notifications"),/0 unread · 1 total/);
+ assert.match(h.run('notificationRows([],"unread")'),/No unread notifications/);
+ assert.match(h.run('notificationRows([],"read")'),/No read notifications/);
+});
+test("explicit sign-out clears local session even when server confirmation is lost",async()=>{
+ const h=await harness("manager");
+ h.storage.set("agri_token","test-only");
+ h.fixture.failSignOut=true;
+ await h.run("commonSignOut()");
+ assert.equal(h.run("user"),null);
+ assert.equal(h.run("token"),null);
+ assert.equal(h.storage.has("agri_token"),false);
+ assert.match(h.run("app.innerHTML"),/Server sign-out could not be confirmed/);
+ assert.doesNotMatch(h.run("app.innerHTML"),/QA manager/);
 });

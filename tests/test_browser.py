@@ -666,6 +666,279 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(export(manager), [["Date", "Net sales PHP", "Units"]])
         self.no_page_overflow(manager)
 
+    def test_shared_account_recovery_and_private_notifications(self):
+        admin = self.start_role("admin", 390)
+        manager = self.start_role("manager", 1024)
+        staff = self.start_role("staff", 768)
+        suffix = secrets.token_hex(6)
+        email = f"qa-shared-{suffix}@example.invalid"
+        other_email = f"qa-shared-other-{suffix}@example.invalid"
+        credential, replacement, other_credential = (secrets.token_urlsafe(24) for _ in range(3))
+        name, other_name = "QA shared farmer", "QA other shared farmer"
+
+        # Create only isolated synthetic accounts. Generate inbox events by
+        # submitting real orders and advancing their existing workflow, not by
+        # inserting notification rows or mocking successful responses.
+        def session(p):
+            return p.evaluate("sessionStorage.getItem('agri_token')")
+
+        def api(p, path, method="GET", data=None, bearer=None, expected=200):
+            headers = {"Authorization": "Bearer "+(bearer or session(p))}
+            if method == "POST":
+                headers["Idempotency-Key"] = secrets.token_urlsafe(18)
+                result = p.request.post(self.url+"/api/v1"+path, headers=headers, data=data)
+            else:
+                result = p.request.get(self.url+"/api/v1"+path, headers=headers)
+            self.assertEqual(result.status, expected, "Disposable shared-workflow API call: "+path)
+            return result.json()
+
+        for full_name, address, password in ((name, email, credential), (other_name, other_email, other_credential)):
+            api(admin, "/admin/users", "POST", {"name": full_name, "email": address,
+                "password": password, "role": "farmer", "store_id": None})
+
+        def login_page(width):
+            p = self.browser.new_page(viewport={"width": width, "height": 900})
+            self.addCleanup(p.close)
+            errors = []
+            p.on("pageerror", lambda error: errors.append(str(error)))
+            self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
+            p.goto(self.url)
+            self.expect(p.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+            self.no_page_overflow(p)
+            return p
+
+        def signin(p, address, password, accepted=True):
+            p.get_by_label("Email address", exact=True).fill(address)
+            p.locator('#loginform input[name="password"]').fill(password)
+            p.get_by_role("button", name="Sign in", exact=True).click()
+            if accepted:
+                self.ready(p, "Browse farm supplies")
+            else:
+                self.expect(p.locator("#loginerror")).to_have_text("Invalid credentials")
+                self.expect(p.get_by_role("button", name="Sign in", exact=True)).to_be_enabled()
+                self.assertIsNone(session(p))
+
+        farmer = login_page(360)
+        self.expect(farmer.get_by_role("button", name="Forgot password?", exact=True)).to_be_visible()
+        farmer.get_by_role("button", name="Forgot password?", exact=True).click()
+        self.expect(farmer.get_by_role("heading", name="Reset your password", exact=True)).to_be_visible()
+        self.expect(farmer.locator("#recoveryMain")).to_be_focused()
+        self.expect(farmer.locator("#recoveryMain")).to_contain_text("No recovery email can be sent")
+        self.expect(farmer.locator("#recoveryMain form")).to_have_count(0)
+        self.no_page_overflow(farmer)
+        farmer.get_by_role("button", name="Back to sign in", exact=True).click()
+        self.expect(farmer.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+
+        # Check the password visibility affordance and the rejected credential
+        # path. Inspect actual pending control state in the intercepted request
+        # before allowing the genuine sign-in endpoint to respond.
+        password_input = farmer.locator('#loginform input[name="password"]')
+        farmer.get_by_label("Email address", exact=True).fill(email)
+        password_input.fill("Synthetic rejected credential")
+        visibility = farmer.get_by_role("button", name="Toggle password visibility")
+        visibility.click()
+        self.expect(password_input).to_have_attribute("type", "text")
+        self.expect(visibility).to_have_attribute("aria-pressed", "true")
+        visibility.click()
+        self.expect(password_input).to_have_attribute("type", "password")
+        pending = []
+        sign_pattern = "**/api/v1/auth/sign-in"
+        def inspect_signin(route):
+            pending.append(farmer.evaluate("""() => ({
+              sign: document.querySelector('#loginform button[type=submit]').disabled,
+              forgot: document.querySelector('[data-act=\"forgot-password\"]').disabled,
+              demos: [...document.querySelectorAll('[data-act^=\"demo:\"]')].every(el => el.disabled),
+              status: document.querySelector('#loginStatus').textContent
+            })"""))
+            route.continue_()
+        farmer.route(sign_pattern, inspect_signin)
+        signin(farmer, email, "Synthetic rejected credential", accepted=False)
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(all(pending[0][control] for control in ("sign", "forgot", "demos")))
+        self.assertIn("Signing in", pending[0]["status"])
+        signin(farmer, email, credential)
+        self.assertEqual(len(pending), 2)
+        farmer.unroute(sign_pattern, inspect_signin)
+        second_session = login_page(390)
+        signin(second_session, email, credential)
+        other = login_page(360)
+        signin(other, other_email, other_credential)
+        self.go(farmer, "Account", 360)
+        self.ready(farmer, "Account settings")
+        self.expect(farmer.locator(".account-facts")).to_contain_text(email)
+        self.expect(farmer.locator(".account-profile")).to_contain_text(name)
+        self.expect(farmer.locator(".account-facts")).to_contain_text("Farmer")
+        self.expect(farmer.locator(".account-facts")).not_to_contain_text(other_email)
+        self.expect(farmer.locator(".account-facts")).not_to_contain_text(credential)
+        old_token, second_token = session(farmer), session(second_session)
+        self.assertNotEqual(old_token, second_token)
+
+        listing = next(x for x in api(farmer, "/listings") if x["store_id"] == 1 and x["available"] >= 2)
+        def order_for(p):
+            order = api(p, "/orders", "POST", {"store_id": 1,
+                "lines": [{"listing_id": listing["id"], "quantity": 1,
+                           "expected_unit_price": listing["price"]}],
+                "fulfillment": "Pickup", "payment_method": "Cash", "contact": "Synthetic shared QA"})
+            api(manager, f"/orders/{order['id']}/confirm", "POST", {})
+            api(manager, f"/orders/{order['id']}/cancel", "POST", {"reason": "Synthetic shared QA cancellation"})
+            return f"ORD-{order['id']:04d}"
+        own_ref, other_ref = order_for(farmer), order_for(other)
+        self.assertNotEqual(own_ref, other_ref)
+        self.go(farmer, "Notifications", 360)
+        notices = farmer.locator("#noticeList .notification-item")
+        self.expect(notices).to_have_count(3)
+        self.expect(notices.filter(has_text=own_ref)).to_have_count(3)
+        self.expect(notices.filter(has_text=other_ref)).to_have_count(0)
+        self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(3)
+        filters = farmer.get_by_role("group", name="Filter notifications")
+        filters.get_by_role("button", name="Read", exact=True).click()
+        self.expect(notices).to_have_count(0)
+        self.expect(farmer.locator("#noticeList")).to_contain_text("No read notifications")
+        filters.get_by_role("button", name="Unread", exact=True).click()
+        self.expect(notices).to_have_count(3)
+        notices.first.get_by_role("button", name="View "+own_ref, exact=True).click()
+        self.ready(farmer, own_ref)
+        self.expect(farmer.locator(".ou-detail-top .pill")).to_have_text("Cancelled")
+        self.go(farmer, "Notifications", 360)
+        self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
+        self.expect(notices).to_have_count(3)
+
+        # Unavailable service must not fabricate success or remove unread
+        # rows; the same account can retry, and the actual API confirms reads.
+        mark_pattern = "**/api/v1/notifications/read"
+        mark_calls = []
+        def fail_mark_read(route):
+            mark_calls.append(route.request.method)
+            if len(mark_calls) == 1:
+                route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic notification service failure"}')
+            else:
+                route.continue_()
+        farmer.route(mark_pattern, fail_mark_read)
+        mark = farmer.get_by_role("button", name="Mark all read", exact=True)
+        mark.click()
+        self.expect(farmer.locator("#noticeStatus")).to_contain_text("Read status could not be confirmed")
+        self.expect(mark).to_be_enabled()
+        self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(3)
+        self.assertEqual([n["read"] for n in api(farmer, "/notifications")], [0, 0, 0])
+        mark.click()
+        self.expect(farmer.locator("#noticeList")).to_contain_text("No unread notifications")
+        self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(mark_calls, ["POST", "POST"])
+        self.assertEqual([n["read"] for n in api(farmer, "/notifications")], [1, 1, 1])
+        farmer.unroute(mark_pattern, fail_mark_read)
+        filters.get_by_role("button", name="Read", exact=True).click()
+        self.expect(notices).to_have_count(3)
+        self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(0)
+        farmer.get_by_role("button", name="Refresh inbox", exact=True).click()
+        self.ready(farmer, "Notifications")
+        self.expect(filters.get_by_role("button", name="Read", exact=True)).to_have_attribute("aria-pressed", "true")
+        self.expect(notices).to_have_count(3)
+        self.go(other, "Notifications", 360)
+        self.expect(other.locator("#noticeList .notification-unread")).to_have_count(3)
+        self.expect(other.locator("#noticeList")).to_contain_text(other_ref)
+        self.expect(other.locator("#noticeList")).not_to_contain_text(own_ref)
+        self.assertEqual([n["read"] for n in api(other, "/notifications")], [0, 0, 0])
+        for p, width in ((manager, 1024), (staff, 768), (admin, 390)):
+            self.go(p, "Notifications", width)
+            self.expect(p.locator("#noticeList")).not_to_contain_text(own_ref)
+            self.expect(p.locator("#noticeList")).not_to_contain_text(other_ref)
+            self.go(p, "Account", width)
+            self.expect(p.locator(".account-facts")).not_to_contain_text(email)
+        self.no_page_overflow(farmer)
+
+        # Verify client mismatch validation, real current-password rejection,
+        # successful change, all-session revocation and device sign-out.
+        self.go(farmer, "Account", 360)
+        farmer.get_by_role("button", name="Change password", exact=True).click()
+        modal = farmer.get_by_role("dialog", name="Change password")
+        current = modal.get_by_label("Current password", exact=True)
+        new = modal.get_by_label("New password", exact=True)
+        confirm = modal.get_by_label("Confirm new password", exact=True)
+        submit = modal.get_by_role("button", name="Change password", exact=True)
+        current.fill(credential)
+        new.fill(replacement)
+        confirm.fill("Synthetic different password")
+        submit.click()
+        self.expect(modal.locator("#ferror")).to_have_text("New passwords do not match.")
+        current.fill("Synthetic rejected credential")
+        confirm.fill(replacement)
+        submit.click()
+        self.expect(modal.locator("#ferror")).to_have_text("Current password is incorrect.")
+        self.expect(submit).to_be_enabled()
+        current.fill(credential)
+        new.fill(replacement)
+        confirm.fill(replacement)
+        submit.click()
+        self.expect(farmer.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        self.expect(farmer.locator("#loginNotice")).to_contain_text("Password changed. Sign in with your new password.")
+        self.expect(modal).to_be_hidden()
+        self.assertIsNone(session(farmer))
+        for old in (old_token, second_token):
+            api(farmer, "/me", bearer=old, expected=401)
+        # An already-open device loses authorization at its next API call.
+        second_session.locator('.farmer-bottom-nav [data-act="nav:Notifications"]').click()
+        self.expect(second_session.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        self.expect(second_session.locator("#loginNotice")).to_contain_text("Your session is no longer valid")
+        self.assertIsNone(session(second_session))
+        second_session.reload()
+        self.expect(second_session.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        signin(farmer, email, credential, accepted=False)
+        signin(farmer, email, replacement)
+        self.go(farmer, "Notifications", 360)
+        self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(0)
+        self.go(farmer, "Account", 360)
+        active_token = session(farmer)
+        farmer.locator("#main").get_by_role("button", name="Sign out", exact=True).click()
+        self.expect(farmer.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        self.expect(farmer.locator("#loginNotice")).to_contain_text("Signed out on this device.")
+        self.assertIsNone(session(farmer))
+        api(farmer, "/me", bearer=active_token, expected=401)
+        self.assertFalse(farmer.evaluate("(secret) => Object.values(sessionStorage).some(v => v.includes(secret))", replacement))
+        self.no_page_overflow(farmer)
+
+        # A second isolated account exercises a committed password change
+        # whose response is lost. Do not retry the credential mutation or
+        # claim success; use the real sign-in endpoint to resolve uncertainty.
+        self.go(other, "Account", 360)
+        other_token = session(other)
+        other_replacement = secrets.token_urlsafe(24)
+        other.get_by_role("button", name="Change password", exact=True).click()
+        other_modal = other.get_by_role("dialog", name="Change password")
+        other_modal.get_by_label("Current password", exact=True).fill(other_credential)
+        other_modal.get_by_label("New password", exact=True).fill(other_replacement)
+        other_modal.get_by_label("Confirm new password", exact=True).fill(other_replacement)
+        password_pattern = "**/api/v1/auth/change-password"
+        lost_password_responses = []
+        def lose_password_response(route):
+            lost_password_responses.append(route.fetch().status)
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic lost password response"}')
+        other.route(password_pattern, lose_password_response)
+        other_modal.get_by_role("button", name="Change password", exact=True).click()
+        self.expect(other.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        self.expect(other.locator("#loginNotice")).to_contain_text("Password change could not be confirmed")
+        self.assertEqual(lost_password_responses, [200])
+        self.assertIsNone(session(other))
+        api(other, "/me", bearer=other_token, expected=401)
+        other.unroute(password_pattern, lose_password_response)
+        signin(other, other_email, other_credential, accepted=False)
+        signin(other, other_email, other_replacement)
+        self.go(other, "Account", 360)
+        other_token = session(other)
+        signout_pattern = "**/api/v1/auth/sign-out"
+        def lose_signout_response(route):
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic sign-out failure"}')
+        other.route(signout_pattern, lose_signout_response)
+        other.locator("#main").get_by_role("button", name="Sign out", exact=True).click()
+        self.expect(other.locator("#loginNotice")).to_contain_text("Server sign-out could not be confirmed")
+        self.assertIsNone(session(other))
+        other.unroute(signout_pattern, lose_signout_response)
+        # The unavailable request did not reach the server. Explicitly revoke
+        # the captured synthetic test token instead of interpreting local
+        # sign-out as evidence of server revocation.
+        api(other, "/me", bearer=other_token)
+        api(other, "/auth/sign-out", "POST", {}, bearer=other_token)
+        api(other, "/me", bearer=other_token, expected=401)
+
     def test_manager_workspace_navigation_and_reports(self):
         page = self.start_role("manager", 1440)
         for name in ("Inventory", "Catalog", "Stock alerts", "Orders", "Suppliers",
