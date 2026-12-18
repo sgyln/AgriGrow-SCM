@@ -5,7 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from fastapi.testclient import TestClient
 os.environ["AGRIGROW_DB_BACKEND"]="sqlite"
+SEED_SECRET="Test-only-seed-secret-2026"
+os.environ["AGRIGROW_SEED_PASSWORD"]=SEED_SECRET
 import app
+EMAIL={"manager":"kaye@agrigrow.ph","staff":"symon@agrigrow.ph","farmer":"asha@agrigrow.ph","admin":"sapugay@agrigrow.ph","manager2":"manager2@test.invalid"}
 
 class Workflows(unittest.TestCase):
     @classmethod
@@ -14,9 +17,12 @@ class Workflows(unittest.TestCase):
         app.DB=Path(cls.temp.name)/"test.db"
         cls.client=TestClient(app.app)
         cls.client.__enter__()
+        with app.db(True) as c:
+            kaye=app.one(c,"SELECT hash FROM users WHERE email=?",(EMAIL["manager"],))
+            c.execute("INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",("Second store test manager",EMAIL["manager2"],kaye["hash"],"manager",2))
         cls.auth={}
         for role in ("manager","manager2","farmer","staff","admin"):
-            response=cls.client.post("/api/v1/auth/sign-in",json={"email":role+"@demo.test","password":"AgriDemo!2026"})
+            response=cls.client.post("/api/v1/auth/sign-in",json={"email":EMAIL[role],"password":SEED_SECRET})
             assert response.status_code==200,response.text
             cls.auth[role]={"Authorization":"Bearer "+response.json()["token"]}
     @classmethod

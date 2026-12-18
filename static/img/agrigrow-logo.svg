@@ -1,35 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="105 86 290 326" width="290" height="326">
-  
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    
-    
-    <path d="M 262 275 C 295 305, 345 288, 345 245 C 345 202, 295 188, 265 220" stroke="#f9df97" stroke-width="11" />
-
-    
-    <path d="M 230 222 C 202 198, 178 216, 178 242 C 178 268, 208 278, 236 250 L 264 222 C 292 194, 322 204, 322 230 C 322 256, 298 274, 270 250" stroke="#b8d8cc" stroke-width="9" />
-
-    
-    <path d="M 228 214 C 195 185, 148 202, 148 245 C 148 288, 198 308, 235 268 C 248 253, 250 232, 250 185" stroke="#9ec49d" stroke-width="11" />
-
-    
-    <path d="M 250 185 C 250 132, 275 102, 315 102 C 315 148, 290 176, 250 185 Z" stroke="#f9ccb0" stroke-width="10" />
-    
-    <path d="M 255 178 C 272 155, 286 138, 298 124" stroke="#f9ccb0" stroke-width="5" />
-
-    
-    <path d="M 250 198 C 218 198, 195 174, 195 140 C 228 140, 248 164, 250 198 Z" stroke="#9ec49d" stroke-width="9" />
-    
-    <path d="M 244 192 C 232 176, 222 164, 212 154" stroke="#9ec49d" stroke-width="4.5" />
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="125 118 350 345" width="350" height="345" role="img" aria-label="AgriGrow Supply Chain Solutions">
+  <title>AgriGrow Supply Chain Solutions</title>
+  <g transform="translate(0, 5)">
+    <path d="M 296 230 C 296 195 290 170 290 170 C 290 170 270 142 245 152 C 245 152 235 180 262 205 C 275 217 285 224 290 230" fill="#14532D" />
+    <path d="M 252 173 C 265 181 278 193 283 203" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" fill="none" />
+    <path d="M 304 230 C 304 185 308 145 345 125 C 345 125 365 150 348 185 C 336 210 318 225 308 230 Z" fill="#22C55E" />
+    <path d="M 314 212 C 324 195 338 175 346 160" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" fill="none" />
+    <path d="M 297 232 C 285 215 258 195 225 195 C 172 195 155 235 155 260 C 155 295 185 315 225 315 C 262 315 288 288 300 272" fill="none" stroke="#14532D" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M 235 204 C 270 220 290 242 320 275" fill="none" stroke="#22C55E" stroke-width="26" stroke-linecap="round" />
+    <path d="M 295 260 C 315 235 340 195 375 195 C 428 195 445 235 445 260 C 445 272 438 290 422 305" fill="none" stroke="#1E3A5F" stroke-width="26" stroke-linecap="round" />
+    <path d="M 425 302 C 405 314 388 315 375 315 C 340 315 318 292 295 260" fill="none" stroke="#F59E0B" stroke-width="26" stroke-linecap="round" />
+    <text x="300" y="412" text-anchor="middle" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, &#39;Helvetica Neue&#39;, Arial, sans-serif" font-size="64" font-weight="800" letter-spacing="-1.5">
+      <tspan fill="#14532D">Agri</tspan><tspan fill="#F59E0B">Grow</tspan>
+    </text>
+    <text x="300" y="446" text-anchor="middle" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, &#39;Helvetica Neue&#39;, Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="5" fill="#14532D">
+      SUPPLY CHAIN SOLUTIONS
+    </text>
   </g>
-
-  
-  <text x="250" y="368" text-anchor="middle" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="60" font-weight="700" letter-spacing="-1">
-    <tspan fill="#9ec49d">Agri</tspan><tspan fill="#f9ccb0">Grow</tspan>
-  </text>
-
-  
-  <text x="250" y="400" text-anchor="middle" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="500" letter-spacing="5" fill="#7e8f81">
-    SUPPLY CHAIN
-  </text>
 </svg>

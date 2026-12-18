@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,store_id INTEGER,actor T
 CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),message TEXT,created TEXT,read INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS idempotency(user_id INTEGER,operation TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(user_id,operation,key));
 CREATE TABLE IF NOT EXISTS auth_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL CHECK(count>=0),window_start INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '');
 """
 # Columns added after the first schema. Older local databases are upgraded in place.
 SQLITE_COLUMNS={"stores":[("contact","TEXT NOT NULL DEFAULT ''"),("hours","TEXT NOT NULL DEFAULT ''")],
@@ -70,23 +71,90 @@ def backfill_po_lines(c):
     c.execute("INSERT INTO po_lines(po_id,listing_id,qty,cost,received) SELECT p.id,p.listing_id,p.qty,p.cost,p.received FROM pos p WHERE NOT EXISTS(SELECT 1 FROM po_lines pl WHERE pl.po_id=p.id)")
     c.execute("UPDATE receipts SET line_id=(SELECT MIN(pl.id) FROM po_lines pl WHERE pl.po_id=receipts.po_id) WHERE line_id IS NULL")
 
-def demo_enabled():
-    return backend()=="sqlite" or os.environ.get("AGRIGROW_DEMO","").lower() in ("1","true","yes")
+# The four AgriGrow accounts. Their starting password is never stored in the code or the
+# starting data. The owner types it into the starting_password row of the settings table
+# (Supabase: Table Editor, schema agrigrow, table settings). The next page load sets it on
+# the accounts that are still waiting and then clears the row, so it is not kept as text.
+# AGRIGROW_SEED_PASSWORD is a fallback for local development and tests only.
+SEED_PASSWORD_ENV="AGRIGROW_SEED_PASSWORD"
+PASSWORD_SETTING="starting_password"
+PASSWORD_NOTE="Type the starting password for the AgriGrow accounts in value (12 characters or more), save, then reload the sign-in page. AgriGrow sets it on the accounts and clears this value."
+UNSET_HASH="unset"        # account waiting for the starting password
+NO_LOGIN_HASH="no-login"  # customer record without an online account
+ACCOUNTS=[("kaye@agrigrow.ph","Kaye Villanueva","manager","0917 552 1101",""),
+    ("symon@agrigrow.ph","Symon Dela Cruz","staff","0917 552 1102",""),
+    ("asha@agrigrow.ph","Asha Bautista","farmer","0918 734 2210","Purok 5, Brgy. Alijis, Bacolod City"),
+    ("sapugay@agrigrow.ph","Ren Sapugay","admin","0917 552 1100","")]
+def has_settings(c):
+    if backend()!="supabase": return True
+    return c.execute("SELECT to_regclass('agrigrow.settings') IS NOT NULL AS ok").fetchone()["ok"]
+def ensure_password_row(c):
+    if has_settings(c):
+        c.execute("INSERT INTO settings(key,value,note) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",(PASSWORD_SETTING,"",PASSWORD_NOTE))
+def starting_hash():
+    return UNSET_HASH
+def waiting_accounts(c):
+    return bool(c.execute("SELECT 1 FROM users WHERE hash=? LIMIT 1",(UNSET_HASH,)).fetchone())
+def sync_seed_accounts(c):
+    """Give the accounts that are still waiting the starting password from the settings row
+    (or, for local development, AGRIGROW_SEED_PASSWORD), then clear the row."""
+    if not waiting_accounts(c): return False
+    typed=None
+    if has_settings(c):
+        r=c.execute("SELECT value FROM settings WHERE key=?",(PASSWORD_SETTING,)).fetchone()
+        typed=(r["value"] or "").strip() if r else None
+    value=typed or os.environ.get(SEED_PASSWORD_ENV) or None
+    if not value: return False
+    for email,*_ in ACCOUNTS:
+        c.execute("UPDATE users SET hash=? WHERE email=? AND hash=?",(password(value),email,UNSET_HASH))
+    if typed:
+        stamp=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%b %d, %Y %I:%M %p")
+        c.execute("UPDATE settings SET value='',note=? WHERE key=?",(f"Set on the AgriGrow accounts on {stamp} (Philippine time) and cleared from here. "+PASSWORD_NOTE,PASSWORD_SETTING))
+    return True
+def accounts_ready():
+    """True once no account is waiting for its starting password. Applies a password
+    that was just typed into the settings row."""
+    try:
+        with db() as c:
+            if not waiting_accounts(c): return True
+        with db(True) as c:
+            sync_seed_accounts(c)
+            return not waiting_accounts(c)
+    except Exception:
+        return True
 
-DEMO_PASSWORD="AgriDemo!2026"
 def seed(c):
-    """Synthetic sample data so every screen has something to show."""
+    """Starting data for AgriGrow: three branches in Negros Occidental, their suppliers,
+    products, purchase orders and six months of farmer orders."""
     stamp=lambda days,hours=0:(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=days,hours=hours)).isoformat()
-    s1=insert_id(c,"INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",("AgriGrow Bacolod","Lacson St., Bacolod City","0917 555 0101","Mon–Sat 7:00–18:00"))
-    s2=insert_id(c,"INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",("Harvest Point","Rizal St., Silay City","0917 555 0202","Mon–Sun 6:00–17:00"))
+    s1=insert_id(c,"INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",("AgriGrow Bacolod","Lacson St., Bacolod City","034 433 5101","Mon–Sat 7:00–18:00"))
+    s2=insert_id(c,"INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",("AgriGrow Silay","Rizal St., Silay City","034 495 5202","Mon–Sun 6:00–17:00"))
+    s3=insert_id(c,"INSERT INTO stores(name,location,contact,hours) VALUES(?,?,?,?)",("AgriGrow Kabankalan","Guanzon St., Kabankalan City","034 471 5303","Mon–Sat 7:00–17:30"))
     users={}
-    for key,name,email,role,sid,phone,address in [("manager","Maria Santos","manager@demo.test","manager",s1,"0917 100 0001",""),("farmer","Juan Reyes","farmer@demo.test","farmer",None,"0918 200 0002","Purok 3, Brgy. Alijis, Bacolod City"),("staff","Alex Cruz","staff@demo.test","staff",s1,"0917 100 0003",""),("admin","System Admin","admin@demo.test","admin",None,"",""),("manager2","Lina Flores","manager2@demo.test","manager",s2,"0917 300 0004",""),("farmer2","Rosa Villanueva","rosa@demo.test","farmer",None,"0919 400 0005","Brgy. Guimbala-on, Silay City")]:
-        users[key]=insert_id(c,"INSERT INTO users(name,email,hash,role,store_id,phone,address) VALUES(?,?,?,?,?,?,?)",(name,email,password(DEMO_PASSWORD),role,sid,phone,address))
+    for email,name,role,phone,address in ACCOUNTS:
+        users[role]=insert_id(c,"INSERT INTO users(name,email,hash,role,store_id,phone,address) VALUES(?,?,?,?,?,?,?)",(name,email,starting_hash(),role,s1 if role in ("manager","staff") else None,phone,address))
+    staff_name=next(a[1] for a in ACCOUNTS if a[2]=="staff")
+    # Regular customers who order through the store counter (no online account).
+    customers=[("Ramil Gatdula","ramil.gatdula@farmers.example","0919 410 3301","Brgy. Taculing, Bacolod City"),
+        ("Liza Ocampo","liza.ocampo@farmers.example","0927 118 4402","Brgy. Granada, Bacolod City"),
+        ("Nonoy Abellar","nonoy.abellar@farmers.example","0916 552 7703","Brgy. Ma-ao, Bago City"),
+        ("Marites Lacson","marites.lacson@farmers.example","0918 664 2204","Brgy. Concepcion, Talisay City"),
+        ("Dodong Villaflor","dodong.villaflor@farmers.example","0915 330 8805","Brgy. Guimbala-on, Silay City"),
+        ("Gina Tupas","gina.tupas@farmers.example","0939 271 5506","Brgy. Tampalon, Kabankalan City")]
+    farmer_info={users["farmer"]:(ACCOUNTS[2][3],ACCOUNTS[2][4])}
+    cust=[]
+    for name,email,phone,address in customers:
+        uid=insert_id(c,"INSERT INTO users(name,email,hash,role,store_id,phone,address) VALUES(?,?,?,?,?,?,?)",(name,email,NO_LOGIN_HASH,"farmer",None,phone,address))
+        cust.append(uid); farmer_info[uid]=(phone,address)
+    buyers=[users["farmer"]]+cust[:4]
     suppliers=[insert_id(c,"INSERT INTO suppliers(store_id,name,contact,lead_days,email,phone,address) VALUES(?,?,?,?,?,?,?)",x) for x in [
         (s1,"GreenFields Agricultural Supply","Ramon Dela Cruz",5,"orders@greenfields.example","034 433 1100","Mandalagan, Bacolod City"),
         (s1,"Negros Seed Cooperative","Elena Gomez",7,"coop@negrosseed.example","034 709 2211","Talisay City"),
         (s2,"Visayas Farm Inputs","Carlo Tan",4,"hello@vfi.example","034 495 3300","Silay City"),
-        (s1,"AgriTools Visayas","Paolo Lim",10,"sales@agritools.example","032 255 8800","Mandaue City, Cebu")]]
+        (s1,"AgriTools Visayas","Paolo Lim",10,"sales@agritools.example","032 255 8800","Mandaue City, Cebu"),
+        (s1,"Western Visayas Agro Chemicals","Grace Uy",6,"orders@wvagrochem.example","033 320 4410","Mandurriao, Iloilo City"),
+        (s1,"Bacolod Agrivet Trading","Jerome Sison",3,"sales@bacolodagrivet.example","034 434 6620","Araneta St., Bacolod City"),
+        (s3,"Southern Negros Farm Supply","Teresita Moreno",4,"orders@snfarmsupply.example","034 471 2290","Kabankalan City")]]
     products=[(s1,"SD-001","Hybrid corn seeds","Seeds","bag",75000,34,20,"High-yield yellow hybrid corn, 18 kg bag. Suited for wet and dry season planting.",0),
         (s1,"FT-002","Complete fertilizer 14-14-14","Fertilizers","50 kg bag",185000,24,15,"Balanced NPK fertilizer for basal application on rice, corn and vegetables.",0),
         (s1,"SD-003","Certified rice seeds","Seeds","20 kg bag",145000,8,15,"PSB-certified inbred rice seeds with 85% minimum germination.",1),
@@ -97,13 +165,26 @@ def seed(c):
         (s2,"FT-007","Organic fertilizer","Fertilizers","bag",55000,30,10,"Chicken-manure based organic fertilizer, 40 kg.",2),
         (s1,"FT-008","Urea 46-0-0","Fertilizers","50 kg bag",160000,22,20,"Nitrogen top-dress fertilizer for leafy growth.",0),
         (s1,"CP-009","Herbicide 1 L","Crop protection","bottle",68000,0,8,"Pre-emergence herbicide for rice and corn. Follow label directions.",0),
-        (s2,"TL-010","Bolo knife","Tools","piece",38000,14,5,"Hand-forged carbon steel bolo with wooden handle.",2)]
+        (s2,"TL-010","Bolo knife","Tools","piece",38000,14,5,"Hand-forged carbon steel bolo with wooden handle.",2),
+        (s1,"SD-012","Ampalaya seeds","Seeds","pack",18000,40,15,"Bitter gourd hybrid seeds, 50 g pack. Early maturing variety.",1),
+        (s1,"FT-013","Ammonium sulfate 21-0-0","Fertilizers","50 kg bag",98000,18,12,"Nitrogen and sulfur fertilizer for rice and sugarcane.",0),
+        (s1,"FT-014","Muriate of potash 0-0-60","Fertilizers","50 kg bag",175000,12,8,"Potassium fertilizer for grain filling and fruit quality.",0),
+        (s1,"CP-015","Insecticide 1 L","Crop protection","bottle",52000,16,6,"Cypermethrin-based insecticide for stem borers and armyworms.",4),
+        (s1,"CP-016","Fungicide 1 kg","Crop protection","pack",45000,4,8,"Mancozeb wettable powder for leaf spot and blight.",4),
+        (s1,"AV-017","Hog grower feeds","Feeds","50 kg sack",168000,25,10,"Complete grower ration for hogs from 25 to 60 kg.",5),
+        (s1,"AV-018","Layer mash","Feeds","50 kg sack",152000,9,10,"Complete feed for laying hens, 17% protein.",5),
+        (s1,"TL-019","Pruning shears","Tools","piece",32000,20,5,"Bypass pruning shears with carbon steel blades.",3),
+        (s1,"EQ-020","Water hose 1 in, 50 m","Equipment","roll",210000,5,2,"Heavy-duty HDPE irrigation hose, 1 inch, 50 m roll.",3),
+        (s1,"SD-021","Tomato seeds","Seeds","pack",26000,30,10,"Heat-tolerant hybrid tomato seeds, 10 g pack.",1),
+        (s3,"KB-001","Hybrid corn seeds","Seeds","bag",76000,40,15,"High-yield yellow hybrid corn, 18 kg bag.",6),
+        (s3,"KB-002","Complete fertilizer 14-14-14","Fertilizers","50 kg bag",186000,30,12,"Balanced NPK fertilizer for basal application.",6),
+        (s3,"KB-003","Urea 46-0-0","Fertilizers","50 kg bag",161000,26,12,"Nitrogen top-dress fertilizer.",6),
+        (s3,"KB-004","Knapsack sprayer","Tools","piece",43000,8,4,"16-liter knapsack sprayer.",6)]
     lids=[]
     for sid,sku,name,cat,unit,price,qty,thr,desc,sup in products:
         lid=insert_id(c,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold,description,supplier_id) VALUES(?,?,?,?,?,?,?,?,?,?)",(sid,sku,name,cat,unit,price,qty,thr,desc,suppliers[sup]))
         lids.append(lid)
-        if qty: c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(lid,qty,"Opening","Opening balance","System","Sample data",stamp(200)))
-    # Purchase orders: one open with two lines, one received earlier, one draft.
+        if qty: c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(lid,qty,"Opening","Opening balance","System","Opening stock count",stamp(200)))
     def make_po(sid,sup,lines,status,eta,days,received=False):
         qty=sum(q for _,q,_ in lines)
         pid=insert_id(c,"INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) VALUES(?,?,?,?,?,?,?,?,?)",(sid,sup,lines[0][0],qty,lines[0][2],qty if received else 0,status,eta,stamp(days)))
@@ -111,17 +192,16 @@ def seed(c):
             line=insert_id(c,"INSERT INTO po_lines(po_id,listing_id,qty,cost,received) VALUES(?,?,?,?,?)",(pid,lid,q,cost,q if received else 0))
             if received:
                 rid=insert_id(c,"INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created,line_id) VALUES(?,?,?,?,?,?,?,?)",(pid,q,0,"LOT-"+str(pid*100+line),"","",stamp(days-3),line))
-                move(c,{"name":"Alex Cruz"},{"id":lid},q,"Receipt",f"REC-{rid}",at=stamp(days-3))
+                move(c,{"name":staff_name},{"id":lid},q,"Receipt",f"REC-{rid}",at=stamp(days-3))
         return pid
     today=datetime.date.today()
     stamp_date=lambda d:str(today-datetime.timedelta(days=d))
     make_po(s1,suppliers[1],[(lids[2],50,110000),(lids[0],40,58000)],"Approved",str(today+datetime.timedelta(days=4)),2)
     make_po(s1,suppliers[0],[(lids[1],20,150000),(lids[8],30,130000)],"Received",str(today-datetime.timedelta(days=6)),12,True)
     make_po(s1,suppliers[0],[(lids[4],40,25000)],"Draft",str(today+datetime.timedelta(days=7)),0)
+    make_po(s1,suppliers[4],[(lids[15],30,36000),(lids[9],24,54000)],"Approved",str(today+datetime.timedelta(days=5)),1)
+    make_po(s1,suppliers[5],[(lids[17],20,125000)],"Draft",str(today+datetime.timedelta(days=3)),0)
     make_po(s2,suppliers[2],[(lids[7],25,40000)],"Approved",str(today+datetime.timedelta(days=3)),1)
-    # Completed sales spread over the last two weeks for charts.
-    history=[(1,users["farmer"],[(0,2),(3,1)],"Pickup"),(2,users["farmer2"],[(1,1)],"Delivery"),(3,users["farmer"],[(8,2)],"Pickup"),(4,users["farmer2"],[(0,3),(5,1)],"Delivery"),(8,users["farmer"],[(1,2),(8,1)],"Pickup"),(8,users["farmer2"],[(3,2)],"Pickup"),(9,users["farmer"],[(0,1)],"Delivery"),(11,users["farmer"],[(5,1),(1,1)],"Pickup"),(13,users["farmer2"],[(8,3)],"Pickup")]
-    farmer_info={users["farmer"]:("0918 200 0002","Purok 3, Brgy. Alijis, Bacolod City"),users["farmer2"]:("0919 400 0005","Brgy. Guimbala-on, Silay City")}
     def make_order(fid,items,fulfillment,status,days,sid=s1,paid=False):
         contact,address=farmer_info[fid]
         if fulfillment=="Pickup": address=""
@@ -131,45 +211,75 @@ def seed(c):
         for i,q in items:
             p=products[i]
             c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",(oid,lids[i],p[2],p[1],p[4],q,p[5]))
-            if status=="Completed": move(c,{"name":"Alex Cruz"},{"id":lids[i]},-q,"Issue",f"ORD-{oid}","Handover",at=done)
+            if status=="Completed": move(c,{"name":staff_name},{"id":lids[i]},-q,"Issue",f"ORD-{oid}","Handover",at=done)
             elif status!="Cancelled": c.execute("UPDATE listings SET reserved=reserved+? WHERE id=?",(q,lids[i]))
         flow=["Submitted","Confirmed","Ready"]+(["Dispatched"] if fulfillment=="Delivery" else [])+["Completed"]
         steps=flow[:flow.index(status)+1] if status in flow else ["Submitted",status]
         for n,st in enumerate(steps):
             c.execute("INSERT INTO order_events(order_id,status,note,actor,created) VALUES(?,?,?,?,?)",(oid,st,"","System",stamp(days,max(0,4-n))))
         return oid
-    # Six months of older sales, each month restocked by a received purchase order,
+    # Six months of sales, each month restocked by received purchase orders,
     # so reports and the demand forecast have history to work from.
     import random
     rng=random.Random(7)
-    sellable=[0,1,2,3,4,5,8]
-    for bucket in range(5,-1,-1):
-        days_in=[d for d in range(15,180,3) if (d-15)//28==bucket]
-        if not days_in: continue
-        season=1.6 if bucket<=1 else 1.0
-        batch=[]
-        for d in days_in:
-            k=rng.choice([1,1,2])
-            picks=rng.sample(sellable,k)
-            items=[(i,max(1,int(rng.choice([1,1,2,2,3,4])*(season if i in (0,1,2,8) else 1)))) for i in picks]
-            batch.append((d,rng.choice([users["farmer"],users["farmer2"]]),items,rng.choice(["Pickup","Pickup","Delivery"])))
-        need={}
-        for _,_,items,_ in batch:
-            for i,q in items: need[i]=need.get(i,0)+q
-        by_supplier={}
-        for i,q in need.items(): by_supplier.setdefault(products[i][9],[]).append((lids[i],q,products[i][5]*8//10))
-        for sup,lines in by_supplier.items():
-            make_po(s1,suppliers[sup],lines,"Received",stamp_date(max(days_in)+1),max(days_in)+5,True)
-        for d,fid,items,ful in batch: make_order(fid,items,ful,"Completed",d,paid=True)
-    for days,fid,items,ful in history: make_order(fid,items,ful,"Completed",days,paid=True)
+    def history(sid,sellable,people,staple,from_day=15):
+        for bucket in range(5,-1,-1):
+            days_in=[d for d in range(from_day,180,2 if sid==s1 else 4) if (d-from_day)//28==bucket]
+            if not days_in: continue
+            season=1.6 if bucket<=1 else 1.0
+            batch=[]
+            for d in days_in:
+                picks=rng.sample(sellable,rng.choice([1,1,2,2,3]))
+                items=[(i,max(1,int(rng.choice([1,1,2,2,3,4])*(season if i in staple else 1)))) for i in picks]
+                batch.append((d,rng.choice(people),items,rng.choice(["Pickup","Pickup","Delivery"])))
+            need={}
+            for _,_,items,_ in batch:
+                for i,q in items: need[i]=need.get(i,0)+q
+            by_supplier={}
+            for i,q in need.items(): by_supplier.setdefault(products[i][9],[]).append((lids[i],q,products[i][5]*8//10))
+            for sup,lines in by_supplier.items():
+                make_po(sid,suppliers[sup],lines,"Received",stamp_date(max(days_in)+1),max(days_in)+5,True)
+            for d,fid,items,ful in batch: make_order(fid,items,ful,"Completed",d,sid=sid,paid=True)
+    history(s1,[0,1,2,3,4,5,8,11,12,13,14,16,17,18,20],buyers,(0,1,2,8,12,13))
+    history(s3,[21,22,23,24],[cust[5],cust[2]],(21,22,23))
+    # The last two weeks, for the dashboard charts.
+    recent=[(1,users["farmer"],[(0,2),(3,1)],"Pickup"),(2,cust[0],[(1,1),(12,2)],"Delivery"),(3,users["farmer"],[(8,2)],"Pickup"),(4,cust[1],[(0,3),(5,1)],"Delivery"),(5,cust[3],[(16,2)],"Pickup"),(6,cust[2],[(13,1),(14,1)],"Pickup"),(8,users["farmer"],[(1,2),(8,1)],"Pickup"),(8,cust[0],[(3,2)],"Pickup"),(9,users["farmer"],[(0,1),(20,2)],"Delivery"),(10,cust[1],[(17,3)],"Pickup"),(11,users["farmer"],[(5,1),(1,1)],"Pickup"),(12,cust[3],[(11,4),(18,1)],"Pickup"),(13,cust[0],[(8,3)],"Pickup")]
+    for days,fid,items,ful in recent: make_order(fid,items,ful,"Completed",days,paid=True)
     make_order(users["farmer"],[(1,1)],"Pickup","Submitted",0)
-    make_order(users["farmer2"],[(0,2),(8,1)],"Delivery","Confirmed",0)
-    o=make_order(users["farmer"],[(5,1)],"Delivery","Ready",1)
-    o2=make_order(users["farmer2"],[(3,1)],"Delivery","Dispatched",1)
+    make_order(cust[1],[(0,2),(8,1)],"Delivery","Confirmed",0)
+    make_order(cust[3],[(16,2),(12,1)],"Pickup","Submitted",0)
+    make_order(users["farmer"],[(5,1)],"Delivery","Ready",1)
+    o2=make_order(cust[0],[(3,1)],"Delivery","Dispatched",1)
     c.execute("UPDATE orders SET courier=?,vehicle=?,delivery_eta=?,dispatched_at=? WHERE id=?",("Store truck · Ben Ramos","ABC 1234",str(today),stamp(0,2),o2))
-    make_order(users["farmer"],[(6,4)],"Pickup","Confirmed",0,sid=s2)
+    make_order(cust[4],[(6,4)],"Pickup","Confirmed",0,sid=s2)
+    low=c.execute("SELECT COUNT(*) AS n FROM listings WHERE store_id=? AND on_hand-reserved<=threshold",(s1,)).fetchone()["n"]
     notify(c,users["farmer"],"Welcome to AgriGrow. Browse supplies from stores near you.")
-    notify(c,users["manager"],"3 products are at or below their low-stock threshold.")
+    notify(c,users["manager"],f"{low} products at AgriGrow Bacolod are at or below their low-stock level.")
+    notify(c,users["staff"],"2 purchase orders are expected this week. Check Receiving when they arrive.")
+
+SEED_TABLES=("stores","users","suppliers","listings","pos","po_lines","receipts","orders",
+    "order_lines","order_events","movements","audit","notifications")
+def seed_enabled():
+    return os.environ.get("AGRIGROW_SEED_DATA","1").lower() not in ("0","false","no")
+def seed_postgres(c):
+    """Load the starting data into an empty Supabase schema in a few round trips.
+    The data is built with seed() in memory, then copied table by table with the same ids."""
+    mem=sqlite3.connect(":memory:"); mem.row_factory=sqlite3.Row
+    mem.executescript(SQLITE_SCHEMA)
+    seed(mem)
+    for table in SEED_TABLES:
+        target={r["column_name"] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='agrigrow' AND table_name=?",(table,))}
+        cols=[r["name"] for r in mem.execute(f"PRAGMA table_info({table})") if r["name"] in target]
+        data=[tuple(r[k] for k in cols) for r in mem.execute(f"SELECT {','.join(cols)} FROM {table} ORDER BY id")]
+        if not data: continue
+        # Table and column names come from the fixed list above and the database catalog.
+        with c.conn.cursor() as cur:
+            cur.executemany(f"INSERT INTO agrigrow.{table}({','.join(cols)}) VALUES({','.join(['%s']*len(cols))})",data)
+        # Move the id sequence past the copied rows. nextval needs only USAGE, so this
+        # also works for the least-privilege agrigrow_app login.
+        top=max(r[0] for r in data)
+        c.execute(f"SELECT max(nextval(pg_get_serial_sequence('agrigrow.{table}','id'))) AS n FROM generate_series(1,?)",(top,))
+    mem.close()
 
 def init():
     if backend() == "supabase":
@@ -177,9 +287,14 @@ def init():
             apply_schema()
         with db() as c:
             c.execute("SELECT id FROM stores LIMIT 1")
-        if os.environ.get("AGRIGROW_SEED_DEMO","").lower() in ("1","true","yes"):
+        if seed_enabled():
+            # The write transaction holds the shared write lock, so only one
+            # instance loads the data when several start at once.
             with db(True) as c:
-                if not c.execute("SELECT id FROM users LIMIT 1").fetchone(): seed(c)
+                if not c.execute("SELECT id FROM users LIMIT 1").fetchone(): seed_postgres(c)
+        with db(True) as c:
+            ensure_password_row(c)
+            sync_seed_accounts(c)
         return
     DB.parent.mkdir(parents=True,exist_ok=True)
     with db(True) as c:
@@ -189,8 +304,9 @@ def init():
             for name,decl in cols:
                 if name not in have: c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         backfill_po_lines(c)
-        if c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: return
-        seed(c)
+        if seed_enabled() and not c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: seed(c)
+        ensure_password_row(c)
+        sync_seed_accounts(c)
 
 def apply_schema():
     """Create or upgrade the agrigrow schema with the owner connection in DATABASE_URL."""
@@ -252,9 +368,10 @@ async def db_integrity(request, exc):
     return JSONResponse(status_code=409,content={"detail":"Operation conflicts with database constraints."})
 @app.get("/api/v1/config")
 def public_config():
-    if demo_fallback(): label="Demo data (resets; set DATABASE_URL to use Supabase)"
-    else: label="Supabase PostgreSQL" if backend()=="supabase" else "Local SQLite"
-    return {"demo":demo_enabled(),"database":label}
+    # "connect": the site has no database yet; "password": accounts wait for their starting password.
+    if demo_fallback(): setup="connect"
+    else: setup="" if accounts_ready() else "password"
+    return {"setup":setup,"accounts_ready":setup==""}
 @app.get("/api/v1/health")
 def health():
     with db() as c:
@@ -387,9 +504,14 @@ def sign_in(data,request):
         row=c.execute("SELECT count,window_start FROM auth_attempts WHERE key=?",(attempt_key,)).fetchone()
         if row and row["window_start"]>current-300 and row["count"]>=6:
             fail(429,"Too many sign-in attempts. Please try again later.")
-        u=c.execute("SELECT * FROM users WHERE email=? AND active=1 AND (role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=users.store_id AND st.active=1))",(email,)).fetchone()
+        find="SELECT * FROM users WHERE email=? AND active=1 AND (role NOT IN ('manager','staff') OR EXISTS(SELECT 1 FROM stores st WHERE st.id=users.store_id AND st.active=1))"
+        u=c.execute(find,(email,)).fetchone()
+        if u and u["hash"]==UNSET_HASH and sync_seed_accounts(c):
+            u=c.execute(find,(email,)).fetchone()
         # Equal-cost password derivation for unknown or disabled users.
-        salt=u["hash"].split("$")[0] if u else "00000000000000000000000000000000"
+        # Accounts without a usable password (waiting for the starting password, or
+        # customer records) are checked against a dummy salt and always fail.
+        salt=u["hash"].split("$")[0] if u and "$" in u["hash"] else "00000000000000000000000000000000"
         candidate=password(data.password,salt)
         if not u or not hmac.compare_digest(u["hash"],candidate):
             invalid=True
@@ -408,13 +530,6 @@ def sign_in(data,request):
 @app.post("/api/v1/auth/sign-in")
 def signin(data:Credentials,request:Request):
     return sign_in(data,request)
-
-@app.post("/api/v1/auth/demo-sign-in")
-def demo_signin(p:dict,request:Request):
-    if not demo_enabled(): fail(404,"Not found")
-    role=p.get("role")
-    if role not in ("manager","farmer","staff","admin"): fail(422,"Invalid demo role")
-    return sign_in(Credentials(email=role+"@demo.test",password=DEMO_PASSWORD),request)
 
 class PasswordChange(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -437,7 +552,7 @@ def change_password(data:PasswordChange,u=Depends(auth)):
         if row and row["window_start"]>current-300 and row["count"]>=6:
             fail(429,"Too many password change attempts. Please try again later.")
         stored=one(c,"SELECT hash FROM users WHERE id=?",(u["id"],))["hash"]
-        if not hmac.compare_digest(stored,password(data.current_password,stored.split("$")[0])):
+        if "$" not in stored or not hmac.compare_digest(stored,password(data.current_password,stored.split("$")[0])):
             invalid=True
             count=row["count"]+1 if row and row["window_start"]>current-300 else 1
             start=row["window_start"] if count>1 else current
@@ -889,15 +1004,22 @@ def deliveries(u=Depends(auth)):
         ids=rows(c,"SELECT id FROM orders WHERE store_id=? AND fulfillment='Delivery' AND status<>'Cancelled' ORDER BY CASE status WHEN 'Dispatched' THEN 0 WHEN 'Ready' THEN 1 WHEN 'Confirmed' THEN 2 WHEN 'Submitted' THEN 3 ELSE 4 END, id DESC LIMIT 100",(sid,))
         return [order(c,x["id"],u) for x in ids]
 
+# Charts group by the calendar day in the Philippines, where the stores are, not by UTC.
+MANILA=datetime.timezone(datetime.timedelta(hours=8))
+def local_day(ts):
+    t=datetime.datetime.fromisoformat(str(ts).replace("Z","+00:00"))
+    if t.tzinfo is None: t=t.replace(tzinfo=datetime.timezone.utc)
+    return t.astimezone(MANILA).date()
+def manila_today(): return datetime.datetime.now(MANILA).date()
 def daily_series(c,where,args,days=14):
-    start=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=days-1)).date()
-    data=rows(c,f"SELECT substr(o.completed_at,1,10) AS date,SUM((ol.qty-ol.returned)*ol.price) AS sales,COUNT(DISTINCT o.id) AS orders FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND {where} AND substr(o.completed_at,1,10)>=? GROUP BY substr(o.completed_at,1,10)",args+(str(start),))
-    by={r["date"]:r for r in data}
-    out=[]
-    for i in range(days):
-        d=str(start+datetime.timedelta(days=i)); r=by.get(d,{})
-        out.append({"date":d,"sales":int(r.get("sales") or 0),"orders":int(r.get("orders") or 0)})
-    return out
+    today=manila_today(); start=today-datetime.timedelta(days=days-1)
+    data=rows(c,f"SELECT o.id,o.completed_at,SUM((ol.qty-ol.returned)*ol.price) AS sales FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND {where} AND substr(o.completed_at,1,10)>=? GROUP BY o.id,o.completed_at",args+(str(start-datetime.timedelta(days=1)),))
+    by={}
+    for r in data:
+        d=local_day(r["completed_at"])
+        if d<start or d>today: continue
+        b=by.setdefault(d,{"sales":0,"orders":0}); b["sales"]+=int(r["sales"] or 0); b["orders"]+=1
+    return [{"date":str(d),"sales":by.get(d,{}).get("sales",0),"orders":by.get(d,{}).get("orders",0)} for d in (start+datetime.timedelta(days=i) for i in range(days))]
 
 @app.get("/api/v1/dashboard")
 def dashboard(u=Depends(auth)):
@@ -962,18 +1084,23 @@ def export(start:str="2000-01-01",end:str="2099-12-31",category:str="",u=Depends
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-sales.csv"})
 
 def month_starts(n=6):
-    today=datetime.date.today(); y,m=today.year,today.month; out=[]
+    today=manila_today(); y,m=today.year,today.month; out=[]
     for _ in range(n):
         out.append(datetime.date(y,m,1)); m-=1
         if m==0: y,m=y-1,12
     return list(reversed(out))
 def monthly_series(c,sid):
     """Sales (completed orders) and procurement (accepted receipts at PO cost) per month, last 6 months."""
-    months=month_starts(); first=str(months[0])
-    sales=rows(c,"SELECT substr(o.completed_at,1,7) AS m,SUM((ol.qty-ol.returned)*ol.price) AS v FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND (CAST(? AS BIGINT) IS NULL OR o.store_id=?) AND substr(o.completed_at,1,10)>=? GROUP BY substr(o.completed_at,1,7)",(sid,sid,first))
-    proc=rows(c,"SELECT substr(r.created,1,7) AS m,SUM(r.accepted*pl.cost) AS v FROM receipts r JOIN po_lines pl ON pl.id=r.line_id JOIN pos p ON p.id=r.po_id WHERE (CAST(? AS BIGINT) IS NULL OR p.store_id=?) AND substr(r.created,1,10)>=? GROUP BY substr(r.created,1,7)",(sid,sid,first))
-    s={r["m"]:int(r["v"] or 0) for r in sales}; pr={r["m"]:int(r["v"] or 0) for r in proc}
-    return [{"month":str(m)[:7],"label":m.strftime("%b"),"sales":s.get(str(m)[:7],0),"procurement":pr.get(str(m)[:7],0)} for m in months]
+    months=month_starts(); first=str(months[0]-datetime.timedelta(days=1))
+    sales=rows(c,"SELECT o.completed_at AS t,SUM((ol.qty-ol.returned)*ol.price) AS v FROM orders o JOIN order_lines ol ON ol.order_id=o.id WHERE o.status='Completed' AND (CAST(? AS BIGINT) IS NULL OR o.store_id=?) AND substr(o.completed_at,1,10)>=? GROUP BY o.id,o.completed_at",(sid,sid,first))
+    proc=rows(c,"SELECT r.created AS t,SUM(r.accepted*pl.cost) AS v FROM receipts r JOIN po_lines pl ON pl.id=r.line_id JOIN pos p ON p.id=r.po_id WHERE (CAST(? AS BIGINT) IS NULL OR p.store_id=?) AND substr(r.created,1,10)>=? GROUP BY r.id,r.created",(sid,sid,first))
+    def bucket(data):
+        out={}
+        for r in data:
+            k=str(local_day(r["t"]))[:7]; out[k]=out.get(k,0)+int(r["v"] or 0)
+        return out
+    s=bucket(sales); pr=bucket(proc)
+    return [{"month":str(m)[:7],"label":m.strftime("%b"),"sub":m.strftime("%B %Y"),"sales":s.get(str(m)[:7],0),"procurement":pr.get(str(m)[:7],0)} for m in months]
 
 @app.get("/api/v1/movements")
 def store_movements(limit:int=50,u=Depends(auth)):

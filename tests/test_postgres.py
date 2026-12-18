@@ -39,7 +39,7 @@ class PostgresIntegration(unittest.TestCase):
             grant_sql=grant_sql[grant_sql.index("GRANT USAGE"):grant_sql.index("ALTER ROLE agrigrow_app SET search_path")+len("ALTER ROLE agrigrow_app SET search_path = agrigrow, pg_catalog;")]
             owner.execute(grant_sql,prepare=False)
             runtime=make_conninfo(TEST_URL,user="agrigrow_app",password=runtime_secret)
-        with patch.dict(os.environ,{"AGRIGROW_DB_BACKEND":"supabase","AGRIGROW_ENV":"ci","DATABASE_URL":runtime},clear=False):
+        with patch.dict(os.environ,{"AGRIGROW_DB_BACKEND":"supabase","AGRIGROW_ENV":"ci","DATABASE_URL":runtime,"AGRIGROW_SEED_DATA":"0"},clear=False):
             app.init()
             with transaction(app.DB,True) as db:
                 store=app.insert_id(db,"INSERT INTO stores(name,location) VALUES(?,?)",("CI Store","Synthetic"))
@@ -49,7 +49,7 @@ class PostgresIntegration(unittest.TestCase):
                 db.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(listing,5,"Opening","CI","CI","Fixture",app.now()))
             with TestClient(app.app) as client:
                 self.assertEqual(client.get("/api/v1/health").json()["database"],"supabase")
-                self.assertFalse(client.get("/api/v1/config").json()["demo"])
+                self.assertTrue(client.get("/api/v1/config").json()["accounts_ready"])
                 self.assertEqual(client.post("/api/v1/auth/demo-sign-in",json={"role":"admin"}).status_code,404)
                 def auth(email,secret):
                     r=client.post("/api/v1/auth/sign-in",json={"email":email,"password":secret})
