@@ -322,16 +322,66 @@ def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Ide
             move(c,u,l,delta,"Adjustment","Manual",reason); audit(c,u,sid,"Inventory",id,"Adjusted",reason)
             return listing(c,id,sid)
         return once(c,u,f"adjust:{id}",key,p,run)
+SUPPLIER_FIELDS=("name","contact","lead_days","active")
+def supplier_record(c,id,sid):
+    return one(c,"SELECT * FROM suppliers WHERE id=? AND store_id=?",(integer(id,"Supplier ID",1),sid))
+
+def supplier_fields(p,edit=False):
+    allowed={"name","contact","lead_days","active","expected"} if edit else {"name","contact","lead_days"}
+    if set(p)-allowed: fail(422,"Unsupported supplier fields")
+    v={"name":string(p.get("name"),"Name"),
+       "contact":optional_text(p.get("contact") if edit else p.get("contact",""),"Contact"),
+       "lead_days":integer(p.get("lead_days"),"Lead days")}
+    if edit:
+        active=p.get("active")
+        if type(active)!=int or active not in (0,1): fail(422,"Invalid active status")
+        v["active"]=active
+    return v
+
+def supplier_expected(p):
+    # The complete raw snapshot must match the record read by this editor.
+    # Do not trim these values: older records may contain surrounding spaces.
+    expected=p.get("expected")
+    if not isinstance(expected,dict) or set(expected)!=set(SUPPLIER_FIELDS):
+        fail(422,"Supplier snapshot is required")
+    if not isinstance(expected["name"],str) or not isinstance(expected["contact"],str):
+        fail(422,"Invalid supplier snapshot")
+    if len(expected["name"])>500 or len(expected["contact"])>500:
+        fail(422,"Invalid supplier snapshot")
+    integer(expected["lead_days"],"Previous lead days")
+    if type(expected["active"])!=int or expected["active"] not in (0,1):
+        fail(422,"Invalid supplier snapshot")
+    return expected
+
 @app.get("/api/v1/suppliers")
 def suppliers(u=Depends(auth)):
     require(u,"manager")
-    with authorized_db(u) as c: return rows(c,"SELECT * FROM suppliers WHERE store_id=?",(store(u),))
+    with authorized_db(u) as c: return rows(c,"SELECT * FROM suppliers WHERE store_id=? ORDER BY id",(store(u),))
 @app.post("/api/v1/suppliers")
 def supplier_create(p:dict,u=Depends(auth)):
-    require(u,"manager")
+    require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
-        id=insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(store(u),string(p.get("name"),"Name"),str(p.get("contact",""))[:500],integer(p.get("lead_days"),"Lead days")))
-        audit(c,u,store(u),"Supplier",id,"Created"); return {"id":id}
+        v=supplier_fields(p)
+        id=insert_id(c,"INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(sid,v["name"],v["contact"],v["lead_days"]))
+        audit(c,u,sid,"Supplier",id,"Created"); return {"id":id}
+
+@app.patch("/api/v1/suppliers/{id}")
+def supplier_update(id:int,p:dict,u=Depends(auth)):
+    require(u,"manager"); sid=store(u)
+    with authorized_db(u,True) as c:
+        current=supplier_record(c,id,sid)
+        v=supplier_fields(p,edit=True)
+        expected=supplier_expected(p)
+        if any(current[k]!=expected[k] for k in SUPPLIER_FIELDS):
+            fail(409,"Supplier changed since you opened the form. Review the current supplier before editing again.")
+        changed=[k for k in SUPPLIER_FIELDS if current[k]!=v[k]]
+        if not changed: return current
+        # Soft deactivation only: retain the supplier ID and every historical PO.
+        # New PO creation already requires an active, same-store supplier.
+        c.execute("UPDATE suppliers SET name=?,contact=?,lead_days=?,active=? WHERE id=? AND store_id=?",
+                  (v["name"],v["contact"],v["lead_days"],v["active"],id,sid))
+        audit(c,u,sid,"Supplier",id,"Updated","Fields: "+", ".join(changed))
+        return supplier_record(c,id,sid)
 @app.get("/api/v1/purchase-orders")
 def pos(u=Depends(auth)):
     sid=store(u)
