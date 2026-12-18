@@ -11,8 +11,8 @@ function navParent(){
  if(["Inventory detail","Stock adjustment"].includes(page))return state.management?.origin==="Stock alerts"?"Stock alerts":"Inventory";
  if(["Listing detail","Listing form"].includes(page))return "Catalog";
  if(["Supplier detail","Supplier form"].includes(page))return "Suppliers";
- if(page==="Store detail")return "Stores";
- if(page==="Account detail")return user?.role==="admin"?"Users":"Staff";
+ if(["Store detail","Store form","Store status"].includes(page))return "Stores";
+ if(["Account detail","Account form","Account status"].includes(page))return user?.role==="admin"?"Users":"Staff";
  if(page==="Audit detail")return "Audit";
  return page;
 }
@@ -22,7 +22,7 @@ function routePath(){
  else if(["Order detail","Order action"].includes(page))id=state.orderWorkspace?.orderId;
  else if(page==="Order confirmation")id=state.farmer?.confirmation?.id;
  else if(["Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page))id=state.procurementId;
- else if(["Inventory detail","Stock adjustment","Listing detail","Listing form","Supplier detail","Store detail","Account detail","Audit detail"].includes(page))id=state.management?.selected;
+ else if(["Inventory detail","Stock adjustment","Listing detail","Listing form","Supplier detail","Store detail","Store status","Account detail","Account status","Audit detail"].includes(page))id=state.management?.selected;
  return "#/"+routeSlug(page)+(Number.isSafeInteger(Number(id))&&Number(id)>0?"/"+Number(id):"");
 }
 function applyRoute(hash){
@@ -48,8 +48,10 @@ function applyRoute(hash){
    if(slug==="supplier-form"){managementState().selected=null;page="Supplier form";return true}
   }
  }
- if(user.role==="admin"&&slug==="store-detail"&&valid){managementState().selected=id;page="Store detail";return true}
- if(["manager","admin"].includes(user.role)&&["account-detail","audit-detail"].includes(slug)&&valid){managementState().selected=id;page=slug==="account-detail"?"Account detail":"Audit detail";return true}
+ if(user.role==="admin"&&slug==="store-form"){page="Stores";return true}
+ if(["manager","admin"].includes(user.role)&&slug==="account-form"){page=user.role==="admin"?"Users":"Staff";return true}
+ if(user.role==="admin"&&["store-detail","store-status"].includes(slug)&&valid){managementState().selected=id;page="Store detail";return true}
+ if(["manager","admin"].includes(user.role)&&["account-detail","account-status","audit-detail"].includes(slug)&&valid){managementState().selected=id;page=slug==="audit-detail"?"Audit detail":"Account detail";return true}
  return false;
 }
 function syncRoute(replace=false){

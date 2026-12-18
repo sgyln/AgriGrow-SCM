@@ -111,32 +111,6 @@ async function action(a){let [op,val,other]=a.split(":"),id=Number(val);
  }
  if(op==="modalclose"){dialog.close();return}
  if(op==="export"){const r=await fetch("/api/v1/reports/export?"+new URLSearchParams(state.filters||{}),{headers:{Authorization:"Bearer "+token}});if(!r.ok)throw Error("Export failed");const blob=await r.blob(),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="agrigrow-sales.csv";a.click();URL.revokeObjectURL(url);return}
- if(op==="newstore"){formModal("Onboard store",field("Store name","name","text","","required")+field("Location","location","text","","required"),v=>api("/admin/stores","POST",v));return}
- if(op==="storestatus"){
-  const store=state.stores.find(x=>String(x.id)===String(id)), active=store.active?0:1;
-  formModal((active?"Activate ":"Deactivate ")+store.name,active?"<p>Restore access to this store?</p>":"<p>Deactivated stores cannot be accessed by their staff. Existing records are retained.</p>",()=>api("/admin/stores/"+id,"PATCH",{active}),active?"Activate":"Deactivate");return
- }
- if(op==="newuser"){
-  const isAdmin=user.role==="admin", activeStores=(state.stores||[]).filter(s=>s.active);
-  const identityFields=field("Full name","name","text","","required autocomplete=name maxlength=120")+field("Email address","email","email","","required autocomplete=email")+field("Temporary password","password","password","","required minlength=12 autocomplete=new-password");
-  const assignmentFields=isAdmin?select("Account role","role",activeStores.length?[["farmer","Farmer"],["manager","Store manager"],["staff","Store staff"],["admin","Platform administrator"]]:[["farmer","Farmer"],["admin","Platform administrator"]])+select("Store assignment","store_id",[["","Not assigned"],...activeStores.map(x=>[x.id,x.name])]):"";
-  formModal(isAdmin?"Create user account":"Create staff account",identityFields+assignmentFields,async v=>{
-   if(isAdmin&&["manager","staff"].includes(v.role)&&!v.store_id)throw Error("Select a store for the manager or staff role.");
-   if(isAdmin&&["farmer","admin"].includes(v.role)&&v.store_id)throw Error("Farmer and platform administrator accounts do not require a store.");
-   await api(isAdmin?"/admin/users":"/staff","POST",isAdmin?{...v,store_id:v.store_id?Number(v.store_id):null}:v);
-  },"Create account");
-  if(isAdmin){
-   const role=mb.querySelector('[name="role"]'), store=mb.querySelector('[name="store_id"]');
-   const update=()=>{const needsStore=["manager","staff"].includes(role.value);store.disabled=!needsStore;store.required=needsStore;store.closest("label").hidden=!needsStore;if(!needsStore)store.value="";};
-   role.addEventListener("change",update);update();
-  }
-  return
- }
- if(op==="userstatus"){
-  const account=state.accounts.find(x=>String(x.id)===String(id)), active=account.active?0:1, base=user.role==="admin"?"/admin/users":"/staff";
-  if(String(id)===String(user.id))throw Error("You cannot change your own account status.");
-  formModal((active?"Activate ":"Deactivate ")+account.name,active?"<p>Allow this account to sign in again?</p>":"<p>This account will no longer be able to sign in. Existing records are retained.</p>",()=>api(base+"/"+id,"PATCH",{active}),active?"Activate":"Deactivate");return
- }
  if(op==="read"){await api("/notifications/read","POST");await render();return}
 }
 document.addEventListener("click",ev=>{const b=ev.target.closest("[data-act]");if(!b||b.disabled)return;ev.preventDefault();b.disabled=true;action(b.dataset.act).catch(err=>toast(err.message)).finally(()=>{if(b.isConnected)b.disabled=false;})});
