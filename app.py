@@ -644,12 +644,32 @@ def report_store_filter(c,u,request):
     one(c,"SELECT id FROM stores WHERE id=?",(sid,))
     return sid
 
-def report(c,u,start,end,category,store_id=None):
+def report_window(u,start,end,store_id):
     require(u,"manager","admin")
     try:
         if parse_date(start)>parse_date(end): fail(422,"Invalid report date range")
     except ValueError: fail(422,"Invalid report date")
-    sid=u["store_id"] if u["role"]=="manager" else store_id
+    return u["store_id"] if u["role"]=="manager" else store_id
+
+def movement_report(c,sid,start,end,category):
+    # Historical ledger entries remain reportable even when their listing is
+    # inactive. Group by recorded unit and category so unlike units never form
+    # a single quantity; return only aggregate values, not actor or source data.
+    result=rows(c,"""SELECT l.category,l.unit,m.kind,COUNT(*) AS count,
+        SUM(CASE WHEN m.delta>0 THEN m.delta ELSE 0 END) AS inbound,
+        SUM(CASE WHEN m.delta<0 THEN -CAST(m.delta AS NUMERIC) ELSE 0 END) AS outbound,
+        SUM(m.delta) AS net
+        FROM movements m JOIN listings l ON l.id=m.listing_id
+        WHERE (CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
+        AND substr(m.created,1,10)>=? AND substr(m.created,1,10)<=?
+        GROUP BY l.category,l.unit,m.kind ORDER BY l.category,l.unit,m.kind""",
+        (sid,sid,category,category,start,end))
+    for row in result:
+        for key in ("count","inbound","outbound","net"): row[key]=int(row[key])
+    return result
+
+def report(c,u,start,end,category,store_id=None,include_movements=True):
+    sid=report_window(u,start,end,store_id)
     w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
     inv=rows(c,f"SELECT l.id,l.name,l.category,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
     sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
@@ -659,13 +679,36 @@ def report(c,u,start,end,category,store_id=None):
         record["sales"]=int(record["sales"]); record["units"]=int(record["units"])
     for record in procurement:
         record["ordered"]=int(record["ordered"]); record["received"]=int(record["received"])
-    return {"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category,"store_id":store_id}
+    result={"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category,"store_id":store_id}
+    if include_movements: result["movements"]=movement_report(c,sid,start,end,category)
+    return result
 @app.get("/api/v1/reports")
 def reports(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
     with authorized_db(u) as c: return report(c,u,start,end,category,report_store_filter(c,u,request))
 @app.get("/api/v1/reports/export")
 def export(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
-    with authorized_db(u) as c: r=report(c,u,start,end,category,report_store_filter(c,u,request))
+    with authorized_db(u) as c: r=report(c,u,start,end,category,report_store_filter(c,u,request),include_movements=False)
     stream=io.StringIO(); writer=csv.writer(stream); writer.writerow(["Date","Net sales PHP","Units"])
     for x in r["trend"]:writer.writerow([x["date"],f'{x["sales"]/100:.2f}',x["units"]])
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-sales.csv"})
+
+
+def csv_text(value):
+    # Category/unit are store-entered text. Keep normal labels intact, but
+    # neutralize formula prefixes (including whitespace/control characters)
+    # before spreadsheet software interprets CSV cells.
+    if value and (value[0].isspace() or ord(value[0])<32 or value[0] in "=+-@\ufeff＝＋－＠"):
+        return "'"+value
+    return value
+
+@app.get("/api/v1/reports/export/movements")
+def export_movements(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
+    with authorized_db(u) as c:
+        selected=report_store_filter(c,u,request)
+        sid=report_window(u,start,end,selected)
+        result=movement_report(c,sid,start,end,category)
+    stream=io.StringIO(); writer=csv.writer(stream)
+    writer.writerow(["Category","Unit","Movement type","Entries","Inbound units","Outbound units","Net change"])
+    for x in result:
+        writer.writerow([csv_text(x["category"]),csv_text(x["unit"]),csv_text(x["kind"]),x["count"],x["inbound"],x["outbound"],x["net"]])
+    return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-movements.csv"})
