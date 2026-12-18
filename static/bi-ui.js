@@ -6,7 +6,7 @@
 "use strict";
 
 const biDefaultFilters=()=>({start:"2000-01-01",end:"2099-12-31",category:""});
-const biTabs=[["sales","Sales"],["orders","Orders"],["inventory","Inventory"],["purchasing","Purchasing"]];
+const biTabs=[["sales","Sales"],["orders","Orders"],["inventory","Inventory"],["purchasing","Purchasing"],["movements","Movements"]];
 const biArray=value=>Array.isArray(value)?value:[];
 const biSum=(items,field)=>biArray(items).reduce((total,item)=>total+(Number(item[field])||0),0);
 const biPct=(part,total)=>total>0?Math.min(100,Math.max(0,Number(part)/Number(total)*100)):0;
@@ -37,7 +37,17 @@ const biSameFilters=(a,b)=>!!a&&!!b&&["start","end","category"].every(k=>a[k]===
 // aggregate results under a selected-store label (or vice versa).
 const biReportMatches=(r,f)=>biSameFilters(r,f)&&r.store_id===(f.store_id??null);
 const biReportReady=()=>page==="Reports"&&["manager","admin"].includes(user?.role)&&state.biReportVersion===renderId&&!!state.report&&biReportMatches(state.report,state.filters);
-const biExportBusy=()=>state.biExportRequest?.version===renderId;
+// One request at a time even across section/filter changes in the same session.
+// A response for an obsolete report must finish (without downloading) before
+// either export control can start another request.
+const biExportBusy=()=>!!state.biExportRequest;
+const biExportNote="CSV exports use applied filters, not unsubmitted edits, and fetch current server data.";
+function biSetExportBusy(busy){
+ for(const op of ["export","bi-movements-export"]){
+  const button=document.querySelector('[data-act="'+op+'"]');
+  if(button)button.disabled=busy;
+ }
+}
 
 function biRange(kind,category=""){
  const now=new Date(), end=now.toISOString().slice(0,10), start=new Date(now);
@@ -135,8 +145,21 @@ function biPurchasePanel(r,compact=false){
    <p class="bi-note">Units combine recorded listing units without pack or weight conversion. Acceptance is measured against ordered quantity, not a supplier performance score.</p>`:biEmpty("No matching purchase orders","No purchase orders match the selected date range and category.")} 
  </section>`;
 }
+// An absent or malformed aggregate is not a verified empty period. Do not
+// substitute zeroes for missing metrics or combine unlike recorded units.
+function biMovementRows(r){
+ const rows=r?.movements;
+ return Array.isArray(rows)&&rows.every(x=>x&&typeof x.category==="string"&&typeof x.unit==="string"&&typeof x.kind==="string"&&Number.isSafeInteger(x.count)&&x.count>0&&Number.isSafeInteger(x.inbound)&&x.inbound>=0&&Number.isSafeInteger(x.outbound)&&x.outbound>=0&&Number.isSafeInteger(x.net)&&x.net===x.inbound-x.outbound)?rows:null;
+}
+function biMovementPanel(r,compact=false){
+ const rows=biMovementRows(r);
+ const action=compact?btn("View movement report","bi-open:movements","secondary"):rows!==null?'<button type="button" class="secondary" data-act="bi-movements-export" '+(biExportBusy()?"disabled":"")+'>Export movements CSV</button>':"";
+ const content=rows===null?biEmpty("Movement data unavailable","The report did not include valid stock movement totals. Refresh to try again."):!rows.length?biEmpty("No matching stock movements","No posted stock movement records match the applied date, category and store filters."):compact?'<p><strong>'+fmt(rows.length)+'</strong> category, unit and movement-type groups in scope.</p>':table(["Category","Unit","Movement type","Entries","Inbound units","Outbound units","Net change"],rows.map(x=>[e(x.category),e(x.unit),e(x.kind),fmt(x.count),fmt(x.inbound),fmt(x.outbound),fmt(x.net)]));
+ return `<section class="card">${biHead("Stock movements","Posted stock ledger entries within the selected UTC dates.",action)}
+ ${content}<p class="bi-note">Inbound adds stock; outbound removes stock (shown as a positive magnitude); net change is inbound less outbound. Entry counts are ledger records, not units. Totals are grouped by the listing’s current category and unit and by movement type, including history from inactive listings. Unlike units are not added or converted. This is period movement, not a historical stock balance or inventory accuracy measure.</p></section>`;
+}
 function biReportHeader(r,f,stores){
- const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...(state.biCategories||[]),...biArray(r.inventory).map(x=>x.category),...(f.category?[f.category]:[])].filter(Boolean))].sort();
+ const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...(state.biCategories||[]),...biArray(r.inventory).map(x=>x.category),...(biMovementRows(r)||[]).map(x=>x.category),...(f.category?[f.category]:[])].filter(Boolean))].sort();
  state.biCategories=categories;
  const admin=user.role==="admin";
  const storeOptions=[["","All stores (aggregate)"],...biArray(stores).map(x=>[x.id,biStoreLabel(x)])];
@@ -152,12 +175,12 @@ function biReportHeader(r,f,stores){
  </form>
  <div class="bi-scope-bar"><div><strong>${e(biScope(f,stores))}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>`;
 }
-function biReportSection(r,active){return active==="sales"?biSalesPanel(r):active==="orders"?biOrderPanel(r):active==="inventory"?biInventoryPanel(r):biPurchasePanel(r);}
+function biReportSection(r,active){return active==="sales"?biSalesPanel(r):active==="orders"?biOrderPanel(r):active==="inventory"?biInventoryPanel(r):active==="movements"?biMovementPanel(r):biPurchasePanel(r);}
 function biReportView(r,f,stores){
  const active=biSections();
  const tabs=biTabs.map(([id,label])=>`<button class="bi-tab" data-act="bi-tab:${id}" type="button" aria-pressed="${id===active}">${e(label)}</button>`).join("");
- return title("Business intelligence","Analyze sales, order fulfillment, inventory and procurement from transaction records.",'<button type="button" class="secondary" data-act="export" '+(biExportBusy()?"disabled":"")+'>Export sales CSV</button>')+
-  `<div class="bi-page">${biReportHeader(r,f,stores)}<p id="biExportStatus" class="bi-note" role="status">CSV export uses applied filters, not unsubmitted edits, and fetches current sales data.</p>${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
+ return title("Business intelligence","Analyze sales, order fulfillment, inventory, stock movements and procurement from transaction records.",'<button type="button" class="secondary" data-act="export" '+(biExportBusy()?"disabled":"")+'>Export sales CSV</button>')+
+  `<div class="bi-page">${biReportHeader(r,f,stores)}<p id="biExportStatus" class="bi-note" role="status">${e(biExportBusy()?"A CSV request is finishing. Exports are available when it completes.":biExportNote)}</p>${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
   <p class="bi-note">Stock accuracy, historical stockout rates, delivery service levels, supplier lead-time performance and forecasts require additional verified records. These metrics are not calculated here.</p></div>`;
 }
 function biOverviewView(r,f,orders,stores){
@@ -177,6 +200,7 @@ function biOverviewView(r,f,orders,stores){
   ${biSummary(r)}
   <div class="bi-grid-panels"><section class="card">${biHead("Net sales trend","Daily net sales by UTC completion date.",btn("View sales report","bi-open:sales","secondary"))}${biSalesBars(r,8)}</section>${biOrderPanel(r,true)}</div>
   <div class="bi-grid-panels">${biInventoryPanel(r,true)}${biPurchasePanel(r,true)}</div>
+  ${biMovementPanel(r,true)}
   ${blocks}
   <p class="bi-note">${fmt(total)} orders match the overview period. Inventory and operational queues are current snapshots; no forecasts or unsupported service-level estimates are shown.</p></div>`;
 }
@@ -211,35 +235,45 @@ function biSwitchTab(val){
  document.querySelectorAll(".bi-tab").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.act==="bi-tab:"+val)));
  biBindInventory();document.querySelector('[data-act="bi-tab:'+val+'"]')?.focus();return true;
 }
-async function biExport(){
+async function biExport(kind="sales"){
  if(!biReportReady())throw Error("Open a current authorized report before exporting.");
+ if(!["sales","movements"].includes(kind))throw Error("Unknown CSV export.");
  if(biExportBusy())return;
+ if(kind==="movements"&&biMovementRows(state.report)===null)throw Error("Refresh a report with valid movement data before exporting.");
+ const label=kind==="movements"?"Movements":"Sales",path=kind==="movements"?"/api/v1/reports/export/movements":"/api/v1/reports/export";
+ const filename="agrigrow-"+kind+".csv";
  const captured=state,actor=user,requestToken=token,report=state.report,version=renderId,filters={...state.filters};
- const req={version};state.biExportRequest=req;
+ const req={version,kind};state.biExportRequest=req;
  const current=()=>state===captured&&user===actor&&token===requestToken&&biReportReady()&&renderId===version&&state.report===report&&biSameFilters(state.filters,filters);
  const message=msg=>{if(current()){const n=document.querySelector("#biExportStatus");if(n)n.textContent=msg;}};
- const button=document.querySelector('[data-act="export"]');if(button)button.disabled=true;
- message("Preparing sales CSV for the applied filters…");
+ biSetExportBusy(true);
+ message("Preparing "+label.toLowerCase()+" CSV for the applied filters…");
  try{
-  const res=await fetch("/api/v1/reports/export?"+new URLSearchParams(filters),{headers:{Authorization:"Bearer "+requestToken}});
+  const res=await fetch(path+"?"+new URLSearchParams(filters),{headers:{Authorization:"Bearer "+requestToken}});
   if(state!==captured||user!==actor||token!==requestToken)return;
   if(res.status===401){clearSession();if(dialog.open)dialog.close();login();return;}
   if(!current())return;
   if(!res.ok)throw Error("CSV export failed. Try again after refreshing the report.");
-  if(!/^text\/csv(?:;|$)/i.test(res.headers.get("content-type")||""))throw Error("The server did not return a sales CSV. No file was downloaded.");
+  if(!/^text\/csv(?:;|$)/i.test(res.headers.get("content-type")||""))throw Error("The server did not return a "+label.toLowerCase()+" CSV. No file was downloaded.");
   const blob=await res.blob();if(!current())return;
-  const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="agrigrow-sales.csv";
-  try{a.click();message("Sales CSV download requested. The export uses current server data and the applied filters.");}
+  const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=filename;
+  try{a.click();message(label+" CSV download requested. The export uses current server data and the applied filters.");}
   finally{setTimeout(()=>URL.revokeObjectURL(url),30000);}
  }catch(ex){message(ex.message||"CSV export failed. No file was downloaded.");}
  finally{
-  if(state===captured&&state.biExportRequest===req){delete state.biExportRequest;if(current()){const b=document.querySelector('[data-act="export"]');if(b)b.disabled=false;}}
+  if(state===captured&&state.biExportRequest===req){
+   delete state.biExportRequest;
+   if(biReportReady()){
+    biSetExportBusy(false);
+    if(!current()){const n=document.querySelector("#biExportStatus");if(n)n.textContent=biExportNote;}
+   }
+  }
  }
 }
 async function biAction(op,val,other){
- if(!["bi-open","bi-tab","bi-range","export"].includes(op))return false;
+ if(!["bi-open","bi-tab","bi-range","export","bi-movements-export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
- if(op==="export"){await biExport();return true;}
+ if(op==="export"||op==="bi-movements-export"){await biExport(op==="bi-movements-export"?"movements":"sales");return true;}
  if(op==="bi-open"||op==="bi-tab"){
   if(!biTabs.some(([id])=>id===val))throw Error("Unknown report section.");
   if(page==="Reports"&&biSwitchTab(val))return true;
