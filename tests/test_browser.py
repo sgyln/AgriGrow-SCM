@@ -583,8 +583,9 @@ class BrowserAcceptance(unittest.TestCase):
             self.expect(p.locator(".bi-scope-bar")).to_contain_text(begin+" – "+finish)
             self.expect(p.locator(".bi-scope-bar")).to_contain_text(category)
         def tab(p, label):
-            p.get_by_role("button", name=label, exact=True).click()
-            self.expect(p.get_by_role("button", name=label, exact=True)).to_have_attribute("aria-pressed", "true")
+            control = p.get_by_role("group", name="Report sections").get_by_role("button", name=label, exact=True)
+            control.click()
+            self.expect(control).to_have_attribute("aria-pressed", "true")
             self.no_page_overflow(p)
         def sales_total(p, cents):
             self.expect(p.locator(".bi-metric").filter(has_text="Net sales").locator("strong")).to_have_text(f"₱{cents/100:,.2f}")
