@@ -73,3 +73,9 @@
  .ou-dl dd{text-align:left;max-width:100%;width:100%}
  .ou-operation .actions button{flex:1}
 }
+
+/* Recovery reviews contain actual server state and the unconfirmed request. */
+.ou-recovery{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+.ou-recovery p{line-height:1.55;color:var(--muted)}
+.ou-recovery .lineitem{flex-wrap:wrap}
+.ou-detail-left,.ou-detail-right{grid-template-columns:minmax(0,1fr)}

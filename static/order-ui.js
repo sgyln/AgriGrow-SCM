@@ -19,10 +19,16 @@ function orderUIState() {
 function orderUIStoreRole() {
   return user && ["manager", "staff"].includes(user.role);
 }
-function orderUIAllowed(o, operation, lineId = null) {
+function orderUIPermitted(o, operation, lineId = null) {
   if (!o || !user) return false;
-  if (operation === "cancel") return ["farmer", "manager", "staff"].includes(user.role) && orderUIOpen.includes(o.status);
-  if (!orderUIStoreRole()) return false;
+  if (operation === "cancel") return ["farmer", "manager", "staff"].includes(user.role);
+  if (operation === "return") return user.role === "manager" &&
+    o.lines.some(l => Number(l.id) === lineId);
+  return orderUIStoreRole() && ["confirm","prepare","handover","payment"].includes(operation);
+}
+function orderUIAllowed(o, operation, lineId = null) {
+  if (!orderUIPermitted(o,operation,lineId)) return false;
+  if (operation === "cancel") return orderUIOpen.includes(o.status);
   if (operation === "confirm") return o.status === "Submitted";
   if (operation === "prepare") return o.status === "Confirmed";
   if (operation === "handover") return o.status === "Ready";
@@ -32,6 +38,19 @@ function orderUIAllowed(o, operation, lineId = null) {
       o.lines.some(l => Number(l.id) === lineId && l.qty > l.returned);
   }
   return false;
+}
+const orderUIPendingKey=(id,operation,lineId)=>id+":"+operation+":"+(lineId||"");
+function orderUIPendings(o) {
+  return Object.values(orderUIState().pending).filter(p=>p.orderId===Number(o.id) &&
+    orderUIPermitted(o,p.operation,p.lineId));
+}
+function orderUIRecovery(o) {
+  const pending=orderUIPendings(o);
+  if(!pending.length)return "";
+  return '<section class="card ou-recovery"><h2>Unconfirmed order request</h2><p role="status">A previous request has no confirmed response. Review the current record, then retry the original request before taking another action. It cannot create a second operation with the same key.</p>'+
+    pending.map(p=>'<div class="lineitem"><strong>'+e(orderUIActions[p.operation])+'</strong>'+
+      (p.inFlight?'<span class="muted" role="status">Waiting for response…</span>':
+       btn("Recover "+orderUIActions[p.operation].toLowerCase(),p.operation==="return"?"return:"+o.id+":"+p.lineId:"transition:"+o.id+":"+p.operation,"secondary"))+'</div>').join("")+'</section>';
 }
 function orderUITime(value) {
   if (!value) return "Not recorded";
@@ -143,6 +162,7 @@ function orderUILines(o) {
     ]));
 }
 function orderUIActionButtons(o) {
+  if(orderUIPendings(o).length)return '<p class="muted">Resolve the unconfirmed request before starting a new action.</p>';
   const buttons = [];
   for (const operation of ["confirm","prepare","handover","payment","cancel"]) {
     if (!orderUIAllowed(o, operation)) continue;
@@ -154,7 +174,7 @@ function orderUIActionButtons(o) {
 function orderUIDetail(o) {
   const open = orderUIOpen.includes(o.status);
   const returned = (o.lines || []).filter(l => l.returned > 0);
-  const eligible = user.role === "manager" && o.status === "Completed" ?
+  const eligible = user.role === "manager" && o.status === "Completed" && !orderUIPendings(o).length ?
     (o.lines || []).filter(l => l.qty > l.returned) : [];
   const roleScope = orderUIStoreRole() ? "Farmer #" + o.farmer_id : "Store #" + o.store_id;
   const statusMessage = {
@@ -170,6 +190,7 @@ function orderUIDetail(o) {
       <section class="card ou-detail-top"><div><div class="ou-order-title"><h2>Current status</h2>${pill(o.status)}</div>
       <p>${e(statusMessage[o.status] || "See the latest status above.")}</p></div>
       <div class="ou-latest"><small>Last updated (PHT)</small><strong>${e(orderUITime(o.updated))}</strong></div></section>
+      ${orderUIRecovery(o)}
       <div class="ou-detail-grid">
         <div class="ou-detail-left">
           <section class="card"><div class="sectionhead"><h2>Order items</h2><span class="muted">${fmt(o.lines.length)} product lines</span></div>
@@ -205,6 +226,16 @@ function orderUITextarea(label, name, required = false) {
   return `<label class="field">${e(label)}<textarea name="${e(name)}" maxlength="500" ${required ? "required" : ""} rows="4"></textarea><small>Maximum 500 characters.</small></label>`;
 }
 function orderUIActionScreen(o, op, lineId) {
+  const p=orderUIState().pending[orderUIPendingKey(o.id,op,lineId)];
+  if(p && orderUIPermitted(o,op,lineId)){
+    const line=o.lines.find(l=>l.id===lineId), fields=Object.entries(p.payload).filter(([name])=>name!=="line_id")
+      .map(([name,value])=>'<div><dt>'+e(({qty:"Accepted quantity",reason:"Reason",notes:"Notes",payment_status:"Payment status"})[name]||name)+'</dt><dd>'+e(value||"—")+'</dd></div>').join("");
+    return title("Recover "+orderUIActions[op].toLowerCase(),orderRef(o.id),btn("Back to order","order:"+o.id,"secondary"))+
+      '<section class="card ou-recovery"><h2>Original request</h2><p role="status">The earlier response was not confirmed. The status shown is the current server record, not proof of that request. Retry the exact original request with the same key.</p><dl class="ou-dl"><div><dt>Current status</dt><dd>'+pill(o.status)+'</dd></div>'+
+      (line?'<div><dt>Product</dt><dd>'+e(line.name)+'</dd></div>':"")+fields+'</dl><form id="ou-operation-form" class="fields"><p id="ou-operation-error" class="error" role="alert"></p><div class="actions">'+btn("Go back","order:"+o.id,"secondary")+
+      '<button type="submit" '+(p.inFlight?'disabled':'')+'>'+(p.inFlight?"Waiting for response…":"Retry same request")+'</button></div></form></section>';
+  }
+  if (orderUIPendings(o).length) return title("Resolve prior request","Review the order’s unconfirmed request.",btn("Back to order","order:"+o.id,"secondary"))+orderUIRecovery(o);
   if (!orderUIAllowed(o, op, lineId)) return title("Action no longer available", "The order or your role may have changed.",
     btn("Back to " + orderRef(o.id), "order:"+o.id,"secondary")) +
     '<div class="card empty">Review the current order before attempting an action again.</div>';
@@ -309,12 +340,7 @@ function orderBind() {
   const form = document.querySelector("#ou-operation-form");
   if (!form) return;
   const view = orderUIState();
-  const savedKey = view.orderId + ":" + view.action + ":" + (view.lineId || "");
-  const savedDraft = view.pending[savedKey]?.payload;
-  // Preserve drafts in memory only; never save contact, address or free text to storage.
-  if (savedDraft) for (const [name,value] of Object.entries(savedDraft)) {
-    if (form.elements[name]) form.elements[name].value = value;
-  }
+  // Pending payloads are immutable and recovery uses a separate read-only form.
   const preview = form.querySelector("#ou-return-preview");
   if (preview) {
     const updateReturn = () => {
@@ -332,46 +358,56 @@ function orderBind() {
     const current = (state.orders || []).find(x => Number(x.id) === orderId);
     const error = form.querySelector("#ou-operation-error");
     error.textContent = "";
-    if (!orderUIAllowed(current,operation,lineId)) { error.textContent = "This action is no longer available.";return; }
-    const values = Object.fromEntries(new FormData(form));
-    let payload = {};
-    if (operation === "cancel") payload = {reason:values.reason};
-    if (operation === "handover") payload = {notes:values.notes || ""};
-    if (operation === "payment") payload = {payment_status:"Paid"};
-    if (operation === "return") payload = {line_id:lineId,qty:Number(values.qty),reason:values.reason};
-    const pendingKey = orderId + ":" + operation + ":" + (lineId || "");
-    // Keep a key for a failed/uncertain action while navigating this session.
-    // Reusing it with a changed payload cannot duplicate a committed write.
-    view.pending[pendingKey] ||= {key:key(),payload};
-    view.pending[pendingKey].payload = payload;
-    const requestKey = view.pending[pendingKey].key;
-    const submit = form.querySelector('[type="submit"]');
-    const controls = [...form.elements];
-    controls.forEach(c => c.disabled = true);
-    submit.textContent = "Saving…";
+    const pendingKey=orderUIPendingKey(orderId,operation,lineId);
+    const saved=view.pending[pendingKey];
+    if(saved?.inFlight)return;
+    if(!orderUIPermitted(current,operation,lineId) ||
+       (!saved && (!orderUIAllowed(current,operation,lineId) || orderUIPendings(current).length))){
+      error.textContent="This action is no longer available. Review the order.";return;
+    }
+    const values=Object.fromEntries(new FormData(form));
+    let payload={};
+    if(operation==="cancel")payload={reason:values.reason};
+    if(operation==="handover")payload={notes:values.notes||""};
+    if(operation==="payment")payload={payment_status:"Paid"};
+    if(operation==="return")payload={line_id:lineId,qty:Number(values.qty),reason:values.reason};
+    const request=saved||{orderId,operation,lineId,key:key(),payload};
+    view.pending[pendingKey]=request;request.inFlight=true;
+    const requestUser=user,requestState=state;
+    const sameSession=()=>user===requestUser&&state===requestState;
+    const sameDetail=()=>sameSession()&&page==="Order detail"&&view.orderId===orderId;
+    const submit=form.querySelector('[type="submit"]'),controls=[...form.elements],label=submit.textContent;
+    controls.forEach(c=>c.disabled=true);submit.textContent="Saving…";
     try {
-      await api("/orders/"+orderId+"/"+operation,"POST",payload,requestKey);
+      await api("/orders/"+orderId+"/"+operation,"POST",request.payload,request.key);
       delete view.pending[pendingKey];
-      if (!form.isConnected || !user) return;
-      page = "Order detail";
-      view.orderId = orderId;
-      view.action = null;
-      view.lineId = null;
-      toast(orderUIActions[operation] + " · saved");
-      await render(true);
-    } catch (err) {
-      if (!form.isConnected) return;
-      if (err.message === "Idempotency key already used for different data") {
-        // This key already has a committed response. Refresh and let the user
-        // explicitly review the order before beginning another operation.
+      if(!sameSession())return;
+      if(form.isConnected||sameDetail()){
+        page="Order detail";view.orderId=orderId;view.action=null;view.lineId=null;
+        toast(orderUIActions[operation]+" · saved");await render(true);
+      }else toast(orderUIActions[operation]+" · saved");
+    } catch(err) {
+      request.inFlight=false;
+      if(!sameSession())return;
+      const definitive=Number.isInteger(err.status)&&err.status>=400&&err.status<500&&![408,429].includes(err.status);
+      if(definitive){
         delete view.pending[pendingKey];
-        page = "Order detail";view.orderId = orderId;view.action = null;view.lineId = null;
-        toast("A previous request was recorded. Review the refreshed order before continuing.");
-        await render(true);return;
+        if(form.isConnected && !saved && err.status===422){
+          error.textContent=err.message;controls.forEach(c=>c.disabled=false);submit.textContent=label;return;
+        }
+        if(form.isConnected||sameDetail()){
+          page="Order detail";view.orderId=orderId;view.action=null;view.lineId=null;
+          toast("Request rejected. Review the refreshed order: "+err.message);await render(true);
+        }
+        return;
       }
-      error.textContent = err.message + " You can retry here without creating a new request key.";
-      controls.forEach(c => c.disabled = false);
-      submit.textContent = operation === "payment" ? "Mark as paid" : operation === "prepare" ? "Mark ready" : orderUIActions[operation];
+      // A network/proxy failure or 5xx does not establish whether the write
+      // happened. Keep exactly the original request; do not enable a fresh action.
+      if(form.isConnected||sameDetail()){
+        toast("Order request not confirmed. Recover the same request.");
+        page="Order detail";view.orderId=orderId;view.action=null;view.lineId=null;
+        await render(true);
+      }
     }
   });
 }
