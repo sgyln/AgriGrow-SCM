@@ -1,0 +1,284 @@
+/* Store and platform administration workspaces. Existing APIs remain authoritative;
+   unavailable batch, approval and profile features are explicitly marked unavailable. */
+"use strict";
+const managementPages = new Set(["Inventory","Catalog","Stock alerts","Inventory detail","Listing detail","Listing form","Stock adjustment","Adjustment review","Store settings","Suppliers","Supplier detail","Supplier form","Stores","Store detail","Users","Staff","Account detail","Audit","Audit detail"]);
+const managementState=()=>state.management||(state.management={filters:{},selected:null,origin:"Inventory"});
+const mgAdjustmentPending=id=>managementState().adjustments?.[id];
+const mgRole=r=>({manager:"Store manager",staff:"Store staff",farmer:"Farmer",admin:"Platform admin"}[r]||r);
+const mgIsStore=()=>["manager","staff"].includes(user?.role);
+const mgStatus=x=>!x.active?"Inactive":x.available===0?"Out of stock":x.available<=x.threshold?"Low stock":"In stock";
+const mgId=(rows,id)=>rows.find(x=>String(x.id)===String(id));
+const mgOptions=(rows,extract,label)=>[["",label],...[...new Set(rows.map(extract).filter(v=>v!==null&&v!==undefined&&v!==""))].sort((a,b)=>String(a).localeCompare(String(b)))];
+const mgTime=v=>v?new Date(v).toLocaleString("en-PH",{timeZone:"Asia/Manila",month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit"}):"—";
+const mgDay=v=>{if(!v)return "";const d=new Date(v);if(Number.isNaN(d.getTime()))return "";const p=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Manila",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(d);return ["year","month","day"].map(n=>p.find(x=>x.type===n).value).join("-");};
+const mgLabel=(s)=>e(s??"—");
+const mgStat=(label,value,sub="")=>`<div class="card mg-stat"><span>${e(label)}</span><strong>${e(value)}</strong>${sub?`<small>${e(sub)}</small>`:""}</div>`;
+const mgBack=(label,pageName)=>btn("← "+label,"mg-back:"+pageName,"secondary mg-back");
+const mgDetails=items=>`<dl class="mg-details">${items.map(([label,value])=>`<div><dt>${e(label)}</dt><dd>${value}</dd></div>`).join("")}</dl>`;
+const mgPending=(heading,explanation)=>`<section class="card mg-unavailable"><h2>${e(heading)}</h2><p>${e(explanation)}</p><span class="pill">Not available yet</span></section>`;
+const mgFilter=(name)=>managementState().filters[name]||(managementState().filters[name]={});
+const mgFind=(rows,query,fields)=>!query||fields.some(k=>String(rows[k]??"").toLocaleLowerCase().includes(query.toLocaleLowerCase().trim()));
+const mgSearch=(label,name,value="")=>field(label,name,"search",value,"placeholder='Search…' autocomplete=off");
+const mgFilterBox=(kind,filters)=>`<div class="mg-filter tools" data-mg-filter="${kind}">${filters}${btn("Clear filters","mg-clear:"+kind,"secondary")}</div>`;
+const mgTableBox=(kind,html,count)=>`<p class="muted mg-results" role="status" data-mg-count="${kind}">${fmt(count)} ${count===1?"record":"records"}</p><div data-mg-table="${kind}">${html}</div>`;
+const mgNotice=message=>`<p class="mg-notice muted">${e(message)}</p>`;
+function mgStockFilter(rows,f,alerts=false){
+ return rows.filter(x=>(!alerts||x.active&&x.available<=x.threshold)&&mgFind(x,f.q,["name","sku","unit","category"])&&(!f.category||x.category===f.category)&&(!f.status||mgStatus(x)===f.status)&&(!f.unit||x.unit===f.unit)).sort((a,b)=>f.sort==="price-up"?a.price-b.price:f.sort==="price-down"?b.price-a.price:f.sort==="available"?a.available-b.available:String(a.name).localeCompare(String(b.name)));
+}
+function mgStockTable(rows,catalog=false){
+ return table(["Product","Category",...(catalog?["Selling price"]:[]),"Unit","On hand","Reserved","Available","Threshold","Status","Action"],rows.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">${e(x.sku)}</div>`,e(x.category),...(catalog?[money(x.price)]:[]),e(x.unit),fmt(x.on_hand),fmt(x.reserved),fmt(x.available),fmt(x.threshold),pill(mgStatus(x)),`<div class="actions">${btn("Details",(catalog?"mg-listing:":"mg-stock:")+x.id,"secondary","Details for "+x.name)}${manager()?btn(catalog?"Edit":mgAdjustmentPending(x.id)?"Recover adjustment":"Adjust",(catalog?"edit:":"adjust:")+x.id):""}</div>`]));
+}
+async function mgInventory(){
+ const rows=await api("/inventory");state.inventory=rows;
+ const catalog=page==="Catalog",alerts=page==="Stock alerts",kind=catalog?"catalog":alerts?"alerts":"inventory",f=mgFilter(kind),visible=mgStockFilter(rows,f,alerts);
+ const active=rows.filter(x=>x.active),zero=active.filter(x=>x.available===0),low=active.filter(x=>x.available>0&&x.available<=x.threshold);
+ const heading=catalog?"Product catalog":alerts?"Stock alerts":"Inventory";
+ const description=catalog?"Manage your store’s catalog, selling prices and listing status.":alerts?"Review active listings at or below their low-stock threshold.":"Track stock by SKU, base unit and availability.";
+ return title(heading,description,catalog?btn("Add listing","newlisting"):alerts?mgBack("Inventory","Inventory"):btn("Stock alerts","mg-back:Stock alerts","secondary"))+
+ `<div class="mg-stats">${mgStat("Active listings",fmt(active.length))}${mgStat("Low stock",fmt(low.length),"Above zero, at or below threshold")}${mgStat("Out of stock",fmt(zero.length),"Zero available units")}${mgStat("Inactive listings",fmt(rows.length-active.length))}</div>
+ <section class="card mg-page">${mgFilterBox(kind,mgSearch("Search product or SKU","q",f.q)+select("Category","category",mgOptions(rows,x=>x.category,"All categories"),f.category)+select("Unit / pack","unit",mgOptions(rows,x=>x.unit,"All units"),f.unit)+select("Status","status",alerts?[["","All alerts"],"Low stock","Out of stock"]:[["","All statuses"],"In stock","Low stock","Out of stock","Inactive"],f.status)+select("Sort by","sort",[["","Product name"],["available","Available: lowest first"],...(catalog?[["price-up","Price: low to high"],["price-down","Price: high to low"]]:[])],f.sort))}
+ ${mgTableBox(kind,mgStockTable(visible,catalog),visible.length)}</section>`+
+ (alerts?mgPending("Expiry alerts and acknowledgement","Batch expiry dates and individual acknowledgement are not exposed by the current API. Alerts shown here are calculated from current stock and thresholds."):mgNotice("Available stock is on hand minus reserved. Quantities use each listing’s current base unit."));
+}
+const mgMovementRows=(list,f)=>list.filter(x=>(!f.kind||x.kind===f.kind)&&mgFind(x,f.q,["source","actor","reason","kind"])&&(!f.start||mgDay(x.created)>=f.start)&&(!f.end||mgDay(x.created)<=f.end));
+const mgMovementTable=list=>table(["Timestamp","Movement","Quantity change","Source","Actor","Reason"],list.map(x=>[e(mgTime(x.created)),e(x.kind),`<strong class="${x.delta>=0?"mg-positive":"mg-negative"}">${x.delta>0?"+":""}${fmt(x.delta)}</strong>`,e(x.source),e(x.actor),e(x.reason||"—")]));
+async function mgStockDetail(catalog=false){
+ const m=managementState(),rows=await api("/inventory");state.inventory=rows;const x=mgId(rows,m.selected);
+ if(!x)throw Error("This listing is not available in your store.");
+ const actions=`<div class="actions">${manager()?btn(catalog?"Edit listing":mgAdjustmentPending(x.id)?"Recover adjustment":"Adjust stock",(catalog?"edit:":"adjust:")+x.id):""}${btn(catalog?"View inventory":"View listing",(catalog?"mg-stock:":"mg-listing:")+x.id,"secondary")}</div>`;
+ let movements=[],ledger="";
+ if(!catalog){
+  movements=await api("/inventory/"+x.id+"/movements");m.movements=movements;const f=mgFilter("movements"),visible=mgMovementRows(movements,f);
+  ledger=`<section class="card mg-page"><div class="sectionhead"><h2>Stock movement ledger</h2><span class="pill">Read-only</span></div>${mgFilterBox("movements",mgSearch("Search source or reason","q",f.q)+select("Movement type","kind",mgOptions(movements,r=>r.kind,"All movements"),f.kind)+field("From","start","date",f.start)+field("Through","end","date",f.end))}${mgTableBox("movements",mgMovementTable(visible),visible.length)}</section>`;
+ }
+ return mgBack(catalog?"Catalog":m.origin==="Stock alerts"?"Stock alerts":"Inventory",catalog?"Catalog":m.origin==="Stock alerts"?"Stock alerts":"Inventory")+
+ title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+
+ `<section class="card mg-page"><div class="sectionhead"><h2>Listing information</h2>${pill(mgStatus(x))}</div>${mgDetails([["SKU",e(x.sku)],["Category",e(x.category)],["Unit / pack",e(x.unit)],["Selling price",money(x.price)],["Listing status",e(x.active?"Active":"Inactive")],["Low-stock threshold",fmt(x.threshold)]])}</section>
+ <div class="mg-stats">${mgStat("On hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}${mgStat("Low-stock threshold",fmt(x.threshold),x.unit)}</div>${ledger}`+
+ (!catalog?mgPending("Batch and lot inventory","The current API reports listing-level balances and movements only. Lot-specific stock, expiry and allocation details will appear here when supported."):mgNotice("Stock is maintained through receiving, fulfillment and authorized stock adjustments. The current listing model uses one base unit."));
+}
+async function mgListingForm(){
+ if(!manager())throw Error("Only a store manager can maintain listings.");
+ const m=managementState(),rows=await api("/inventory");state.inventory=rows;
+ const edit=m.selected!==null,x=edit?mgId(rows,m.selected):null;if(edit&&!x)throw Error("Listing not found.");
+ const attr="required maxlength=500",number="required min=0 max=2147483647 step=1",locked="readonly";
+ const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...rows.map(x=>x.category)])];
+ return mgBack("Catalog","Catalog")+title(edit?"Edit listing":"New product listing",edit?"Update the selling price, low-stock threshold and status.":"Create an active listing for your store.")+
+ `<form class="card mg-page mg-editor" id="mg-listing-form"><h2>Product information</h2><div class="mg-form-grid">${field("Product name","name","text",x?.name||"",edit?locked:attr)}${field("SKU","sku","text",x?.sku||"",edit?locked:attr)}${edit?field("Category","category","text",x.category,locked):select("Category","category",categories)}${field("Unit / pack","unit","text",x?.unit||"",edit?locked:attr)}</div>${edit?mgNotice("Product name, SKU, category and unit are read-only in the current API."):mgNotice("Use the store’s existing base unit (for example, 50 kg bag). New listings start with zero stock.")}
+ <h2>Selling and stock settings</h2><div class="mg-form-grid">${field("Selling price (PHP)","price","number",x?x.price/100:"","required min=0 max=21474836.47 step=.01")}${field("Low-stock threshold","threshold","number",x?.threshold??10,number)}${edit?select("Listing status","active",[[1,"Active"],[0,"Inactive"]],x.active):""}</div>
+ <div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">${edit?"Save changes":"Create listing"}</button>${mgBack("Cancel","Catalog")}</div></form>`;
+}
+async function mgAdjustment(){
+ if(!manager())throw Error("Only a store manager can post stock adjustments.");
+ const m=managementState(),rows=await api("/inventory");state.inventory=rows;const x=mgId(rows,m.selected);
+ if(!x)throw Error("Listing not found.");
+ const pending=mgAdjustmentPending(x.id),draft=pending?.payload;
+ return mgBack("Inventory detail","Inventory detail")+title("Adjust stock",x.name+" · "+x.sku)+
+ `<div class="mg-stats">${mgStat("Current on hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}</div>
+ <form class="card mg-page mg-editor" id="mg-adjust-form">
+ <h2>Adjustment details</h2>${pending?'<div class="banner" role="status">The previous adjustment has no confirmed response. Retry the identical request.</div>':""}<fieldset ${pending?"disabled":""} class="procurement-fieldset"><div class="mg-form-grid">${select("Adjustment type","direction",[["1","Increase stock"],["-1","Decrease stock"]],draft?.delta<0?"-1":"1")}${field("Quantity","qty","number",draft?Math.abs(draft.delta):1,"required min=1 max=2147483647 step=1")}</div>
+ ${field("Adjustment reason","reason","text",draft?.reason||"","required maxlength=500")}</fieldset>
+ <div class="banner" id="mg-adjust-preview" role="status"></div><p class="muted">This authorized manager adjustment posts immediately to the stock ledger. Reserved units cannot be adjusted away.</p>
+ <div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">${pending?"Retry same adjustment":"Post adjustment"}</button>${mgBack("Cancel","Inventory detail")}</div></form>`;
+}
+async function mgAdjustmentReview(){
+ if(!manager())throw Error("Only a store manager can review adjustments.");
+ const rows=await api("/audit");const adjusted=rows.filter(x=>x.entity==="Inventory"&&x.action==="Adjusted");return title("Adjustment review","Review recorded stock adjustments.")+
+ mgPending("Pending approvals","The current API only supports direct manager-authorized adjustments. A pending approval queue, approve and reject decisions are not yet available.")+
+ `<section class="card mg-page"><div class="sectionhead"><h2>Recent posted adjustments</h2>${btn("Audit trail","nav:Audit","secondary")}</div>${table(["Timestamp","Listing","Actor","Reason","Action"],adjusted.map(x=>[e(mgTime(x.created)),"#"+e(x.ref),e(x.actor),e(x.reason||"—"),btn("View ledger","mg-stock:"+x.ref,"secondary")]))}${mgNotice("Based on the most recent audit events available from the server.")}</section>`;
+}
+async function mgSettings(){
+ if(!manager())throw Error("Store settings are available to the store manager.");
+ const account=await api("/me");return title("Store settings","Your authorized store workspace.")+
+ `<section class="card mg-page"><h2>Store profile</h2>${mgDetails([["Store name",e(account.store_name||"—")],["Store ID",e(account.store_id)],["Your role",e(mgRole(account.role))]])}</section>`+
+ mgPending("Profile and fulfillment configuration","Store contacts, opening hours, pickup/delivery instructions and policy settings are not exposed by the current API. Only the verified workspace identity is shown.");
+}
+const mgSupplierRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["name","contact"])&&(!f.status||String(x.active)===f.status));
+const mgSupplierTable=rows=>table(["Supplier","Contact","Lead time","Status","Action"],rows.map(x=>[e(x.name),e(x.contact||"—"),fmt(x.lead_days)+" days",pill(x.active?"Active":"Inactive"),btn("Details","mg-supplier:"+x.id,"secondary","Details for "+x.name)]));
+async function mgSuppliers(){
+ if(!manager())throw Error("Supplier records are available to the store manager.");
+ state.suppliers=await api("/suppliers");const rows=state.suppliers,f=mgFilter("suppliers"),visible=mgSupplierRows(rows,f);
+ return title("Suppliers","Manage purchasing partners, contacts and lead times.",btn("Add supplier","newsupplier"))+
+ `<section class="card mg-page">${mgFilterBox("suppliers",mgSearch("Search supplier or contact","q",f.q)+select("Status","status",[["","All statuses"],["1","Active"],["0","Inactive"]],f.status))}${mgTableBox("suppliers",mgSupplierTable(visible),visible.length)}</section>`;
+}
+async function mgSupplierDetail(){
+ if(!manager())throw Error("Supplier records are available to the store manager.");
+ const m=managementState();state.suppliers=await api("/suppliers");const x=mgId(state.suppliers,m.selected);
+ if(!x)throw Error("Supplier not found.");
+ state.pos=await api("/purchase-orders");const orders=state.pos.filter(p=>String(p.supplier_id)===String(x.id));
+ return mgBack("Suppliers","Suppliers")+title(x.name,"Supplier details",btn("Purchase orders","nav:Purchase orders","secondary"))+
+ `<section class="card mg-page"><div class="sectionhead"><h2>Supplier information</h2>${pill(x.active?"Active":"Inactive")}</div>${mgDetails([["Supplier",e(x.name)],["Contact",e(x.contact||"—")],["Lead time",fmt(x.lead_days)+" days"]])}${mgNotice("Editing existing supplier records is not yet supported by the API.")}</section>
+ <section class="card mg-page"><h2>Related purchase orders</h2>${table(["PO reference","Product","Expected","Outstanding","Status","Action"],orders.map(p=>[e(poRef(p.id)),e(p.product),e(p.eta),fmt(p.qty-p.received),pill(p.status),btn("Details","po:"+p.id,"secondary")]))}</section>`;
+}
+function mgSupplierForm(){
+ if(!manager())throw Error("Supplier records are available to the store manager.");
+ return mgBack("Suppliers","Suppliers")+title("New supplier","Add a purchasing partner to your store.")+
+ `<form class="card mg-page mg-editor" id="mg-supplier-form"><h2>Supplier information</h2>${field("Supplier name","name","text","","required maxlength=500")}${field("Contact details","contact","text","","maxlength=500")}${field("Lead time (days)","lead_days","number","5","required min=0 max=2147483647 step=1")}<div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">Create supplier</button>${mgBack("Cancel","Suppliers")}</div></form>`;
+}
+const mgStoreRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["name","location","id"])&&(!f.status||String(x.active)===f.status));
+const mgStoreStatus=x=>btn(x.active?"Deactivate":"Activate","storestatus:"+x.id,x.active?"danger":"secondary",(x.active?"Deactivate ":"Activate ")+x.name);
+const mgStoreTable=rows=>table(["Store","Location","Status","Action"],rows.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">Store #${e(x.id)}</div>`,e(x.location),pill(x.active?"Active":"Inactive"),`<div class="actions">${btn("Details","mg-store:"+x.id,"secondary","Details for "+x.name)}${mgStoreStatus(x)}</div>`]));
+async function mgStores(){
+ if(user.role!=="admin")throw Error("Platform administrator access is required.");
+ state.stores=await api("/admin/stores");const rows=state.stores,f=mgFilter("stores"),visible=mgStoreRows(rows,f);
+ return title("Stores","Onboard and manage agricultural store workspaces.",btn("Add store","newstore"))+
+ `<div class="mg-stats">${mgStat("Total stores",fmt(rows.length))}${mgStat("Active stores",fmt(rows.filter(x=>x.active).length))}${mgStat("Inactive stores",fmt(rows.filter(x=>!x.active).length))}</div><section class="card mg-page">${mgFilterBox("stores",mgSearch("Store name or location","q",f.q)+select("Status","status",[["","All statuses"],["1","Active"],["0","Inactive"]],f.status))}${mgTableBox("stores",mgStoreTable(visible),visible.length)}</section>`;
+}
+async function mgStoreDetail(){
+ if(user.role!=="admin")throw Error("Platform administrator access is required.");
+ const m=managementState();state.stores=await api("/admin/stores");const x=mgId(state.stores,m.selected);
+ if(!x)throw Error("Store not found.");
+ state.accounts=await api("/admin/users");const accounts=state.accounts.filter(a=>String(a.store_id)===String(x.id));
+ return mgBack("Stores","Stores")+title(x.name,"Store #"+x.id,mgStoreStatus(x))+
+ `<section class="card mg-page"><h2>Store profile</h2>${mgDetails([["Location",e(x.location)],["Status",pill(x.active?"Active":"Inactive")],["Assigned accounts",fmt(accounts.length)]])}</section>
+ <section class="card mg-page"><div class="sectionhead"><h2>Assigned accounts</h2>${btn("Manage users","nav:Users","secondary")}</div>${table(["Name","Role","Status"],accounts.map(a=>[e(a.name),e(mgRole(a.role)),pill(a.active?"Active":"Inactive")]))}${mgNotice("Owner assignment and contact or profile editing are not supported yet.")}</section>`;
+}
+const mgAccountRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["name","email"])&&(!f.status||String(x.active)===f.status)&&(!f.role||x.role===f.role)&&(!f.store||String(x.store_id??"")===f.store));
+const mgAccountStore=x=>user.role==="admin"?(mgId(state.stores||[],x.store_id)?.name||(x.store_id?"Store #"+x.store_id:"Not assigned")):user.store_name||"Your store";
+const mgAccountCanManage=x=>String(x.id)!==String(user.id)&&(user.role==="admin"||manager()&&x.role==="staff");
+const mgAccountStatus=x=>mgAccountCanManage(x)?btn(x.active?"Deactivate":"Activate","userstatus:"+x.id,x.active?"danger":"secondary",(x.active?"Deactivate ":"Activate ")+x.name):"";
+const mgAccountTable=rows=>table(["Name","Email","Role",...(user.role==="admin"?["Store"]:[]),"Status","Action"],rows.map(x=>[e(x.name),e(x.email),e(mgRole(x.role)),...(user.role==="admin"?[e(mgAccountStore(x))]:[]),pill(x.active?"Active":"Inactive"),`<div class="actions">${btn("Details","mg-account:"+x.id,"secondary","Details for "+x.name)}${mgAccountStatus(x)}${String(x.id)===String(user.id)?'<span class="muted">Current account</span>':""}</div>`]));
+async function mgAccounts(){
+ const isAdmin=user.role==="admin";if(!isAdmin&&!manager())throw Error("Account management access is required.");
+ state.accounts=await api(isAdmin?"/admin/users":"/staff");if(isAdmin)state.stores=await api("/admin/stores");
+ const kind=isAdmin?"users":"staff",rows=state.accounts,f=mgFilter(kind),visible=mgAccountRows(rows,f);
+ return title(isAdmin?"Users and roles":"Store staff","Manage account membership and access.",btn(isAdmin?"Add user":"Add staff","newuser"))+
+ `<section class="card mg-page">${mgFilterBox(kind,mgSearch("Search name or email","q",f.q)+select("Role","role",[["","All roles"],...[...new Set(rows.map(x=>x.role))].map(r=>[r,mgRole(r)])],f.role)+select("Status","status",[["","All statuses"],["1","Active"],["0","Inactive"]],f.status)+(isAdmin?select("Store","store",[["","All stores"],...state.stores.map(s=>[s.id,s.name])],f.store):""))}${mgTableBox(kind,mgAccountTable(visible),visible.length)}</section>`;
+}
+async function mgAccountDetail(){
+ const isAdmin=user.role==="admin";if(!isAdmin&&!manager())throw Error("Account management access is required.");
+ state.accounts=await api(isAdmin?"/admin/users":"/staff");if(isAdmin)state.stores=await api("/admin/stores");
+ const x=mgId(state.accounts,managementState().selected);if(!x)throw Error("Account not found.");
+ return mgBack(isAdmin?"Users":"Staff",isAdmin?"Users":"Staff")+title(x.name,"Account membership",mgAccountStatus(x))+
+ `<section class="card mg-page"><h2>Account information</h2>${mgDetails([["Email",e(x.email)],["Role",e(mgRole(x.role))],["Workspace",e(mgAccountStore(x))],["Status",pill(x.active?"Active":"Inactive")]])}${mgNotice("Use account activation or deactivation to control access. Changes to role, store assignment and invitation workflow are not exposed by the current API.")}</section>`;
+}
+const mgAuditRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["actor","entity","action","reason","ref"])&&(!f.entity||x.entity===f.entity)&&(!f.action||x.action===f.action)&&(!f.store||String(x.store_id??"")===f.store)&&(!f.start||mgDay(x.created)>=f.start)&&(!f.end||mgDay(x.created)<=f.end));
+const mgAuditTable=rows=>table(["Timestamp","Actor",...(user.role==="admin"?["Store"]:[]),"Record","Action","Reason","Details"],rows.map(x=>[e(mgTime(x.created)),e(x.actor),...(user.role==="admin"?[e(x.store_id||"Platform")]:[]),e(x.entity)+" #"+e(x.ref),e(x.action),e(x.reason||"—"),btn("Details","mg-audit:"+x.id,"secondary","Audit event "+x.id)]));
+async function mgAudit(){
+ if(!["manager","admin"].includes(user.role))throw Error("Audit access is not available.");
+ const m=managementState();m.audit=await api("/audit");const rows=m.audit,f=mgFilter("audit"),visible=mgAuditRows(rows,f);
+ return title(user.role==="admin"?"Platform audit":"Audit trail","Read-only activity history, scoped to your authorized workspace.")+
+ `<section class="card mg-page">${mgFilterBox("audit",mgSearch("Actor, record or reason","q",f.q)+select("Entity","entity",mgOptions(rows,x=>x.entity,"All entities"),f.entity)+select("Action","action",mgOptions(rows,x=>x.action,"All actions"),f.action)+(user.role==="admin"?select("Store","store",mgOptions(rows,x=>x.store_id,"All stores"),f.store):"")+field("From","start","date",f.start)+field("Through","end","date",f.end))}${mgTableBox("audit",mgAuditTable(visible),visible.length)}${mgNotice("Filters apply to the latest 300 audit events returned by the server.")}</section>`;
+}
+async function mgAuditDetail(){
+ if(!["manager","admin"].includes(user.role))throw Error("Audit access is not available.");
+ const m=managementState();m.audit=await api("/audit");const x=mgId(m.audit,m.selected);if(!x)throw Error("Audit event is no longer in the available records.");
+ return mgBack("Audit trail","Audit")+title("Audit event #"+x.id,"Read-only audit event.")+
+ `<section class="card mg-page"><h2>Activity details</h2>${mgDetails([["Timestamp",e(mgTime(x.created))],["Actor",e(x.actor)],["Store",e(x.store_id||"Platform")],["Record",e(x.entity)+" #"+e(x.ref)],["Action",e(x.action)],["Reason",e(x.reason||"—")]])}</section>`;
+}
+async function managementScreen(){
+ if(!managementPages.has(page))return null;
+ if(["Inventory","Catalog","Stock alerts","Inventory detail","Listing detail","Listing form","Stock adjustment"].includes(page)&&!mgIsStore())throw Error("Store access is required.");
+ if(page==="Catalog"&&!manager())throw Error("The catalog editor is only available to store managers.");
+ switch(page){
+  case "Inventory": case "Catalog": case "Stock alerts":return mgInventory();
+  case "Inventory detail":return mgStockDetail();
+  case "Listing detail":return mgStockDetail(true);
+  case "Listing form":return mgListingForm();
+  case "Stock adjustment":return mgAdjustment();
+  case "Adjustment review":return mgAdjustmentReview();
+  case "Store settings":return mgSettings();
+  case "Suppliers":return mgSuppliers();
+  case "Supplier detail":return mgSupplierDetail();
+  case "Supplier form":return mgSupplierForm();
+  case "Stores":return mgStores();
+  case "Store detail":return mgStoreDetail();
+  case "Users": case "Staff":return mgAccounts();
+  case "Account detail":return mgAccountDetail();
+  case "Audit":return mgAudit();
+  case "Audit detail":return mgAuditDetail();
+ }
+ return null;
+}
+function mgRefresh(kind){
+ const f=mgFilter(kind),m=managementState();let visible,html;
+ switch(kind){
+  case "catalog": case "inventory": case "alerts":visible=mgStockFilter(state.inventory,f,kind==="alerts");html=mgStockTable(visible,kind==="catalog");break;
+  case "movements":visible=mgMovementRows(m.movements,f);html=mgMovementTable(visible);break;
+  case "suppliers":visible=mgSupplierRows(state.suppliers,f);html=mgSupplierTable(visible);break;
+  case "stores":visible=mgStoreRows(state.stores,f);html=mgStoreTable(visible);break;
+  case "staff": case "users":visible=mgAccountRows(state.accounts,f);html=mgAccountTable(visible);break;
+  case "audit":visible=mgAuditRows(m.audit,f);html=mgAuditTable(visible);break;
+  default:return;
+ }
+ const root=document.querySelector('[data-mg-table="'+kind+'"]'),count=document.querySelector('[data-mg-count="'+kind+'"]');if(root&&count){root.innerHTML=html;count.textContent=fmt(visible.length)+" "+(visible.length===1?"record":"records");}
+}
+async function managementAction(op,val,other){
+ const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form"};
+ if(op==="mg-clear"){
+  if(!managementPages.has(page))return false;
+  managementState().filters[val]={};const group=document.querySelector('[data-mg-filter="'+val+'"]');
+  if(group){Array.from(group.querySelectorAll("input,select")).forEach(x=>x.value="");mgRefresh(val);}return true;
+ }
+ if(op==="mg-back"){
+  if(!managementPages.has(val))return false;
+  page=val;if(dialog.open)dialog.close();await render(true);return true;
+ }
+ if(!(op in moves))return false;
+ if(["mg-stock","mg-listing","ledger"].includes(op)&&!mgIsStore())throw Error("Store access is required.");
+ if(["edit","newlisting","adjust","newsupplier","mg-supplier"].includes(op)&&!manager())throw Error("Store manager access is required.");
+ if(op==="mg-store"&&user.role!=="admin")throw Error("Platform administrator access is required.");
+ if(op==="mg-account"&&!["manager","admin"].includes(user.role))throw Error("Account management access is required.");
+ if(op==="mg-audit"&&!["manager","admin"].includes(user.role))throw Error("Audit access is required.");
+ const m=managementState();
+ if(["Inventory","Stock alerts","Catalog"].includes(page))m.origin=page;
+ const newId=op==="newlisting"||op==="newsupplier"?null:Number(val);
+ if(newId!==null&&(!Number.isSafeInteger(newId)||newId<=0))throw Error("Record not found.");
+ m.selected=newId;
+ page=moves[op];if(dialog.open)dialog.close();await render(true);return true;
+}
+function mgForm(form,submit){
+ if(!form)return;
+ form.addEventListener("submit",async ev=>{
+  ev.preventDefault();if(!form.reportValidity())return;
+  const b=form.querySelector('button[type="submit"]'),error=form.querySelector("[data-mg-error]"),captured=state,capturedRole=user?.role,capturedPage=page;
+  if(b.disabled)return;b.disabled=true;error.textContent="";
+  try{await submit(Object.fromEntries(new FormData(form)),()=>state===captured&&user?.role===capturedRole&&page===capturedPage&&form.isConnected);}
+  catch(err){if(form.isConnected){error.textContent=err.message||"Could not save. Try again.";b.disabled=false;}}
+ });
+}
+function managementBind(){
+ const main=document.querySelector("#main");if(!main)return;
+ main.querySelectorAll("[data-mg-filter]").forEach(el=>{
+  const kind=el.dataset.mgFilter;
+  const update=()=>{const f=mgFilter(kind);el.querySelectorAll("input,select").forEach(x=>f[x.name]=x.value);mgRefresh(kind);};
+  el.addEventListener("input",update);el.addEventListener("change",update);
+ });
+ const listingForm=main.querySelector("#mg-listing-form");
+ mgForm(listingForm,async(v,current)=>{
+  if(!manager())throw Error("Manager access is required.");
+  const m=managementState(),edit=m.selected!==null;
+  const price=Math.round(Number(v.price)*100),threshold=Number(v.threshold);
+  if(!Number.isSafeInteger(price)||price<0||price>2147483647||!Number.isSafeInteger(threshold)||threshold<0||threshold>2147483647)throw Error("Enter valid price and threshold values.");
+  let result;
+  if(edit)result=await api("/listings/"+m.selected,"PATCH",{price,threshold,active:Number(v.active)});
+  else result=await api("/listings","POST",{name:v.name,sku:v.sku,category:v.category,unit:v.unit,price,threshold});
+  if(current()){m.selected=result.id;page="Listing detail";toast(edit?"Listing updated":"Listing created");await render(true);}
+ });
+ const supplierForm=main.querySelector("#mg-supplier-form");
+ mgForm(supplierForm,async(v,current)=>{
+  const m=managementState(),result=await api("/suppliers","POST",{name:v.name,contact:v.contact,lead_days:Number(v.lead_days)});
+  if(current()){m.selected=result.id;page="Supplier detail";toast("Supplier created");await render(true);}
+ });
+ const f=main.querySelector("#mg-adjust-form");if(!f)return;
+ const m=managementState(),x=mgId(state.inventory,m.selected);
+ const preview=f.querySelector("#mg-adjust-preview");
+ const update=()=>{const q=f.elements.qty.valueAsNumber,d=Number(f.elements.direction.value)*q,valid=Number.isInteger(q)&&q>0&&q<=2147483647&&x.available+d>=0;
+  f.elements.qty.setCustomValidity(valid||!f.elements.qty.value?"":"Quantity cannot consume reserved stock.");
+  preview.textContent=mgAdjustmentPending(x.id)?"The original adjustment may already be recorded; retrying does not create a new request.":valid?"On hand: "+fmt(x.on_hand)+" → "+fmt(x.on_hand+d)+" · Reserved: "+fmt(x.reserved)+" · Available: "+fmt(x.available)+" → "+fmt(x.available+d):"Enter a valid whole quantity within the available balance.";
+ };
+ f.addEventListener("input",update);update();
+ mgForm(f,async(v,current)=>{
+  const pending=mgAdjustmentPending(x.id),delta=Number(v.direction)*Number(v.qty),p={delta,reason:v.reason};
+  if(!manager()||(!pending&&(!Number.isSafeInteger(delta)||!delta||x.available+delta<0)))throw Error("Adjustment cannot consume reserved stock.");
+  const request=pending||{payload:p,idem:key()};
+  (m.adjustments||={})[x.id]=request;
+  try{await api("/inventory/"+x.id+"/adjust","POST",request.payload,request.idem);delete m.adjustments[x.id];}
+  catch(err){
+   if(err.status>=400&&err.status<500){delete m.adjustments[x.id];if(current()){f.querySelector("fieldset").disabled=false;f.querySelector('button[type="submit"]').textContent="Post adjustment";update();}throw err;}
+   if(current()){f.querySelector("fieldset").disabled=true;f.querySelector('button[type="submit"]').textContent="Retry same adjustment";update();}
+   throw Error("Adjustment status is uncertain. Retry the same request or review the movement ledger.");
+  }
+  if(current()){page="Inventory detail";toast("Adjustment posted to the stock ledger");await render(true);}
+ });
+}

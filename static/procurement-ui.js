@@ -1,0 +1,109 @@
+"use strict";
+// Purchasing screens use the existing single-line PO and receipt contracts.
+// No simulated receipts, supplier records, line items, or ordering decisions.
+const procurementPages=["Purchase orders","Purchase order draft","Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"];
+const procurementAllowed=()=>user&&["manager","staff"].includes(user.role);
+const procurementId=()=>Number(state.procurementId);
+const procurementNav=(next,id)=>{if(id!==undefined)state.procurementId=Number(id);page=next;return render(true)};
+const poBack=(id)=>btn("Back to purchase order","po:"+id,"secondary");
+const procurementRef=id=>"REC-"+String(id);
+function procurementSummary(p,items=true){
+ const percent=p.qty?Math.min(100,Math.round(p.received/p.qty*100)):0;
+ return `<section class="card procurement-summary"><div class="sectionhead"><div><h2>${e(poRef(p.id))}</h2><p>${e(p.supplier)} · ${e(p.product)}</p></div>${pill(p.status)}</div>${items?`<dl class="procurement-facts"><div><dt>Product / SKU</dt><dd>${e(p.product)} · ${e(p.sku||"—")}</dd></div><div><dt>Expected date</dt><dd>${e(p.eta)}</dd></div><div><dt>Ordered</dt><dd>${fmt(p.qty)}</dd></div><div><dt>Accepted</dt><dd>${fmt(p.received)}</dd></div><div><dt>Outstanding</dt><dd>${fmt(p.outstanding??p.qty-p.received)}</dd></div><div><dt>Rejected attempts</dt><dd>${fmt(p.rejected_total??0)}</dd></div>${manager()&&p.cost!==undefined?`<div><dt>Unit cost</dt><dd>${money(p.cost)}</dd></div><div><dt>Ordered cost</dt><dd>${money(p.cost*p.qty)}</dd></div>`:""}</dl>`:""}<div class="procurement-progress"><div aria-hidden="true" style="width:${percent}%"></div></div><small>${percent}% of ordered quantity accepted</small></section>`;
+}
+function procurementTable(rows){
+ return table(["Reference","Supplier / item","Expected","Ordered","Accepted","Outstanding","Status","Action"],rows.map(p=>[`<strong>${e(poRef(p.id))}</strong>`,`<strong>${e(p.supplier)}</strong><div class="muted">${e(p.product)} · ${e(p.sku)}</div>`,e(p.eta),fmt(p.qty),fmt(p.received),fmt(p.qty-p.received),pill(p.status),`<div class="actions">${btn("Details","po:"+p.id,"secondary","View "+poRef(p.id))}${poActions(p)}</div>`]));
+}
+function procurementFiltered(){
+ const f=document.querySelector("#procurementFilters");if(!f)return;
+ const values=Object.fromEntries(new FormData(f)), q=values.query.trim().toLowerCase();
+ const rows=(state.pos||[]).filter(p=>(!q||[poRef(p.id),p.product,p.sku,p.supplier].some(v=>String(v||"").toLowerCase().includes(q)))&&(!values.status||p.status===values.status)&&(!values.supplier||String(p.supplier_id)===values.supplier)&&(!values.eta||p.eta<=values.eta));
+ document.querySelector("#procurementTable").innerHTML=procurementTable(rows);
+ document.querySelector("#procurementCount").textContent=rows.length+" purchase order"+(rows.length===1?"":"s");
+}
+async function procurementScreen(){
+ if(!procurementPages.includes(page))return null;
+ if(!procurementAllowed())throw Error("Purchasing is unavailable for this role.");
+ if(page==="Purchase orders"){
+  const rows=await api("/purchase-orders");state.pos=rows;
+  const suppliers=[...new Map(rows.map(p=>[p.supplier_id,p.supplier])).entries()];
+  const count=label=>rows.filter(p=>label.includes(p.status)).length;
+  return title("Purchase orders","Plan replenishment, approve purchases and record goods received.",manager()?btn("Create purchase order","newpo"):"")+ 
+    `<div class="kpis">${card("Drafts",fmt(count(["Draft"])),"Awaiting approval","▧")}${card("Open orders",fmt(count(["Approved"])),"Awaiting first receipt","⌛")}${card("Partial receipts",fmt(count(["Partial"])),"Remaining stock due","◐")}${card("Received",fmt(count(["Received"])),"Fully accepted","✓")}</div>
+    <section class="card"><form class="tools procurement-filter" id="procurementFilters">${field("Search","query","search","","placeholder='PO, supplier, product or SKU'")}${select("Status","status",[["","All statuses"],"Draft","Approved","Partial","Received"])}${select("Supplier","supplier",[["","All suppliers"],...suppliers])}${field("Expected by","eta","date")}${btn("Clear filters","po-clear-filters","secondary")}</form><p class="muted procurement-count" id="procurementCount" aria-live="polite">${rows.length} purchase orders</p><div id="procurementTable">${procurementTable(rows)}</div></section>`;
+ }
+ if(page==="Purchase order draft"){
+  if(!manager())throw Error("Only managers can draft purchase orders.");
+  const [suppliers,inventory]=await Promise.all([api("/suppliers"),api("/inventory")]);state.suppliers=suppliers;state.inventory=inventory;
+  const s=suppliers.filter(x=>x.active),l=inventory.filter(x=>x.active);
+  return title("Create purchase order","Prepare a supplier purchase for manager approval.",btn("Back to purchase orders","nav:Purchase orders","secondary"))+
+    (s.length&&l.length?`<div class="procurement-layout"><form class="card fields" id="procurementDraft"><h2>Supplier and delivery</h2>${select("Supplier","supplier_id",s.map(x=>[x.id,x.name]))}${field("Expected delivery date","eta","date","","required") }<h2>Order line</h2>${select("Product / SKU","listing_id",l.map(x=>[x.id,x.name+" · "+x.sku+" ("+x.unit+")"]))}<div class="pair">${field("Ordered quantity","qty","number","1","min=1 max=2147483647 step=1 required")}${field("Unit cost (PHP)","cost","number","","min=0 max=21474836.47 step=.01 required")}</div><div class="error" role="alert" id="procurementDraftError"></div><div class="actions"><button type="submit">Save draft</button>${btn("Cancel","nav:Purchase orders","secondary")}</div></form><aside class="card procurement-preview"><h2>Purchase summary</h2><div id="procurementDraftPreview" aria-live="polite" class="fields"></div><p class="muted">The current API supports one product per purchase order. Multi-line purchase orders will be connected during the functional phase.</p></aside></div>`:`<section class="card empty"><h2>Add a supplier and product first</h2><p>Purchase orders need an active supplier and product listing.</p><div class="actions procurement-center">${btn("Suppliers","nav:Suppliers")}${btn("Catalog","nav:Catalog","secondary")}</div></section>`);
+ }
+ const id=procurementId();
+ if(!Number.isSafeInteger(id)||id<=0)throw Error("Select a purchase order first.");
+ const p=await api("/purchase-orders/"+id);state.procurementRecord=p;
+ if(page==="Purchase order detail"){
+  const reconcile=p.history_reconciled;
+  return title(poRef(id),"Purchase order details and receipt history.",btn("Back to purchase orders","nav:Purchase orders","secondary"))+
+   `<div class="procurement-layout">${procurementSummary(p)}<aside class="card fields"><h2>Next steps</h2><p class="muted">${p.status==="Draft"?"Approve this purchase order before goods can be received.":p.status==="Received"?"All ordered units have been accepted.":"Accepted goods increase on-hand stock. Rejected goods remain outstanding."}</p>${!reconcile?'<div class="banner" role="alert">Receipt history does not reconcile with accepted units. Contact your manager before entering receipts.</div>':""}<div class="actions">${(reconcile||state.procurementPendings?.[id])?poActions(p):""}${btn("View stock ledger","ledger:"+p.listing_id,"secondary")}</div></aside></div>
+   <section class="card"><div class="sectionhead"><div><h2>Goods receipts</h2><p>Posted records from the purchase order.</p></div><span class="pill">${fmt(p.receipt_history.length)} receipts</span></div>${table(["Receipt","Date","Accepted","Rejected","Lot","Expiry","Notes"],p.receipt_history.map(r=>[e(procurementRef(r.id)),date(r.created),fmt(r.accepted),fmt(r.rejected),e(r.lot||"—"),e(r.expiry||"—"),e(r.reason||"—")]))}</section>`;
+ }
+ if(page==="Purchase order approval"){
+  if(!manager()||p.status!=="Draft")throw Error("This purchase order is not awaiting manager approval.");
+  return title("Approve "+poRef(id),"Review this order before opening it for receiving.",poBack(id))+`<div class="procurement-layout">${procurementSummary(p)}<form id="procurementApprove" class="card fields"><h2>Approval</h2><p>Approving the purchase order enables authorized staff to receive goods. Approval does not change stock.</p><div class="error" role="alert" id="procurementApproveError"></div><button type="submit">Approve purchase order</button>${poBack(id)}</form></div>`;
+ }
+ if(page==="Goods receipt"){
+  const pending=state.procurementPendings?.[id]||null;
+  if(!pending&&(!["Approved","Partial"].includes(p.status)||!p.history_reconciled))throw Error("This purchase order is not ready for receipt.");
+  const v=pending?.payload||{accepted:0,rejected:0,lot:"",expiry:"",reason:""};
+  const max=pending?Math.max(p.outstanding,v.accepted+v.rejected):p.outstanding;
+  return title("Receive goods · "+poRef(id),"Record actual accepted and rejected units.",poBack(id))+`<div class="procurement-layout"><form class="card fields" id="procurementReceipt"><h2>Goods receipt</h2>${pending?'<div class="banner" role="status">The previous submission has no confirmed response. Retry the same receipt to avoid duplicate stock.</div>':""}<fieldset ${pending?"disabled":""} class="procurement-fieldset"><div class="pair">${field("Accepted quantity","accepted","number",v.accepted,"min=0 step=1 required max="+max)}${field("Rejected quantity","rejected","number",v.rejected,"min=0 step=1 required max="+max)}</div><div class="pair">${field("Lot reference (optional)","lot","text",v.lot,"maxlength=500")}${field("Expiry date (optional)","expiry","date",v.expiry)}</div>${field("Rejection reason / notes","reason","text",v.reason,"maxlength=500")}</fieldset><div class="error" role="alert" id="procurementReceiptError"></div><div class="actions"><button type="submit">${pending?"Retry same receipt":"Post receipt"}</button>${poBack(id)}</div></form><aside class="card procurement-preview"><h2>Receipt review</h2><p class="muted">Only accepted units increase stock.</p><dl class="procurement-facts"><div><dt>Outstanding now</dt><dd>${fmt(p.outstanding)}</dd></div></dl><div id="procurementReceiptPreview" aria-live="polite"></div><p class="muted">Lot and expiry are receipt metadata. Lot-level allocation and expiry enforcement are not active yet.</p></aside></div>`;
+ }
+ if(page==="Receipt confirmation"){
+  const result=state.procurementReceiptResult;
+  if(!result||result.id!==id) return title("Receipt status","View the posted receipt history.",poBack(id))+procurementSummary(p);
+  return title("Goods receipt recorded","The receipt was confirmed by the server.",poBack(id))+`<section class="card fields procurement-success"><div class="procurement-success-mark" aria-hidden="true">✓</div><h2>${result.receipt_id?e(procurementRef(result.receipt_id)):"Receipt posted"}</h2><p>${e(poRef(id))} · ${e(p.product)}</p><div class="actions procurement-center">${btn("View purchase order","po:"+id)}${btn("Stock ledger","ledger:"+p.listing_id,"secondary")}</div></section>`+procurementSummary(p);
+ }
+ return null;
+}
+async function procurementAction(op,val){
+ if(!procurementAllowed())return false;
+ const id=Number(val);
+ if(op==="newpo"){if(!manager())throw Error("Only managers can create purchase orders.");await procurementNav("Purchase order draft");return true}
+ if(op==="po"){await procurementNav("Purchase order detail",id);return true}
+ if(op==="approve"){await procurementNav("Purchase order approval",id);return true}
+ if(op==="receive"){await procurementNav("Goods receipt",id);return true}
+ if(op==="po-clear-filters"){document.querySelector("#procurementFilters")?.reset();procurementFiltered();return true}
+ return false;
+}
+function procurementBind(){
+ const filters=document.querySelector("#procurementFilters");
+ if(filters){filters.addEventListener("input",procurementFiltered);filters.addEventListener("change",procurementFiltered);filters.addEventListener("submit",ev=>{ev.preventDefault();procurementFiltered()})}
+ const draft=document.querySelector("#procurementDraft");
+ if(draft){
+  const preview=()=>{const qty=Number(draft.elements.qty.value),cost=amount(draft.elements.cost.value);
+   const product=(state.inventory||[]).find(x=>String(x.id)===draft.elements.listing_id.value);
+   document.querySelector("#procurementDraftPreview").innerHTML=`<div class="lineitem"><strong>Product</strong><span>${e(product?.name||"—")}</span></div><div class="lineitem"><strong>Quantity</strong>${fmt(qty)}</div><div class="lineitem"><strong>Total</strong><h2>${money(qty*cost)}</h2></div>`;};
+  draft.addEventListener("input",preview);preview();
+  draft.addEventListener("submit",async ev=>{ev.preventDefault();const b=draft.querySelector("button[type=submit]"), err=draft.querySelector("#procurementDraftError");if(b.disabled)return; b.disabled=true;err.textContent="";
+   const v=Object.fromEntries(new FormData(draft));try{const r=await api("/purchase-orders","POST",{supplier_id:Number(v.supplier_id),listing_id:Number(v.listing_id),qty:Number(v.qty),cost:amount(v.cost),eta:v.eta});if(!draft.isConnected||!user)return;toast("Purchase order draft created");await procurementNav("Purchase order detail",r.id)}catch(ex){if(draft.isConnected){if(ex.status>=400&&ex.status<500){err.textContent=ex.message;b.disabled=false}else{err.textContent="Draft creation was not confirmed. Check the purchase order list before creating another draft.";b.textContent="Check purchase orders";}}}});
+ }
+ const approve=document.querySelector("#procurementApprove");
+ if(approve)approve.addEventListener("submit",async ev=>{ev.preventDefault();const b=approve.querySelector("button[type=submit]");if(b.disabled)return;b.disabled=true;const id=procurementId();try{await api("/purchase-orders/"+id+"/approve","POST");if(approve.isConnected&&user){toast("Purchase order approved");await procurementNav("Purchase order detail",id)}}catch(ex){if(approve.isConnected){approve.querySelector("#procurementApproveError").textContent=ex.message;b.disabled=false}}});
+ const receipt=document.querySelector("#procurementReceipt");
+ if(receipt){
+  const id=procurementId(),p=state.procurementRecord;
+  const accepted=receipt.elements.accepted,rejected=receipt.elements.rejected,reason=receipt.elements.reason;
+  const update=()=>{const a=accepted.valueAsNumber,r=rejected.valueAsNumber;reason.required=r>0;const valid=Number.isInteger(a)&&Number.isInteger(r)&&a>=0&&r>=0&&a+r>0&&a+r<=p.outstanding;
+   accepted.setCustomValidity(state.procurementPendings?.[id]||valid||!accepted.value||!rejected.value?"":"Enter a nonempty receipt within the outstanding quantity.");
+   document.querySelector("#procurementReceiptPreview").textContent=state.procurementPendings?.[id]?"Retrying the saved request. The original response may already be recorded.":valid?"Stock increase: "+fmt(a)+" · Outstanding after receipt: "+fmt(p.outstanding-a):"Enter quantities within the outstanding balance.";};
+  receipt.addEventListener("input",update);update();
+  receipt.addEventListener("submit",async ev=>{ev.preventDefault();const b=receipt.querySelector("button[type=submit]"),err=receipt.querySelector("#procurementReceiptError");if(b.disabled)return;b.disabled=true;err.textContent="";
+   const currentPending=state.procurementPendings?.[id];
+   const payload=currentPending?.payload||{accepted:accepted.valueAsNumber,rejected:rejected.valueAsNumber,lot:receipt.elements.lot.value,expiry:receipt.elements.expiry.value,reason:reason.value};
+   const request=currentPending||{id,payload,idem:key()};const requestToken=token;(state.procurementPendings||={})[id]=request;
+   try{const r=await api("/purchase-orders/"+id+"/receipts","POST",request.payload,request.idem);if(!user||requestToken!==token)return;delete state.procurementPendings[id];state.procurementReceiptResult={...r,id};if(receipt.isConnected){toast("Receipt recorded");await procurementNav("Receipt confirmation",id)}}
+   catch(ex){if(!user||requestToken!==token)return;if(ex.status>=400&&ex.status<500){delete state.procurementPendings[id];if(receipt.isConnected){receipt.querySelector("fieldset").disabled=false;err.textContent=ex.message;b.textContent="Post receipt";b.disabled=false;update();}}else if(receipt.isConnected){err.textContent="Receipt status is uncertain. Retry the same request rather than posting a new receipt.";receipt.querySelector("fieldset").disabled=true;b.textContent="Retry same receipt";b.disabled=false;}}
+  });
+ }
+}

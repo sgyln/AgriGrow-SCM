@@ -1,0 +1,17 @@
+.procurement-layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(260px,1fr);gap:18px;align-items:start}
+.procurement-summary{display:grid;gap:16px}
+.procurement-summary .sectionhead{margin-bottom:0}
+.procurement-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:0}
+.procurement-facts dt{font-size:13px;color:var(--muted);font-weight:600}
+.procurement-facts dd{margin:4px 0 0;font-weight:700;line-height:1.4;overflow-wrap:anywhere}
+.procurement-progress{height:10px;border-radius:999px;background:#e4ebe5;overflow:hidden}
+.procurement-progress>div{height:100%;background:#43835d;border-radius:999px}
+.procurement-preview{display:grid;gap:16px}
+.procurement-preview p{line-height:1.55}
+.procurement-fieldset{min-width:0;border:0;padding:0;margin:0;display:grid;gap:14px}
+.procurement-count{margin:14px 0}
+.procurement-center{justify-content:center;margin-top:12px}
+.procurement-success{text-align:center;justify-items:center;padding:32px}
+.procurement-success-mark{display:grid;place-items:center;width:60px;height:60px;border-radius:50%;background:#e2f0e6;color:var(--green);font-weight:800;font-size:30px}
+@media(max-width:850px){.procurement-layout{grid-template-columns:1fr}}
+@media(max-width:460px){.procurement-facts{gap:10px}.procurement-success{padding:20px}.procurement-layout .actions>*{flex:1}}

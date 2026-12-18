@@ -42,3 +42,29 @@ button:disabled:hover{filter:none}
  .drawer-close{display:flex;background:transparent;border:1px solid #587969;align-items:center;justify-content:space-between;text-align:left;color:white;width:100%;margin-bottom:-12px}
  .drawer-close span{font-size:23px;font-weight:400}
 }
+
+/* Farmer navigation is optimized separately from the store/admin workspace. */
+.farmer-shell{min-height:100dvh}
+.farmer-topbar{display:flex;align-items:center;gap:24px;justify-content:space-between;padding:14px max(24px,calc((100vw - 1390px)/2));background:var(--white);border-bottom:1px solid var(--border)}
+.farmer-topbar .brand{font-size:21px;white-space:nowrap}
+.farmer-desktop-nav{display:flex;align-items:center;gap:4px}
+.farmer-desktop-nav .nav{color:var(--muted);min-height:42px;gap:6px}
+.farmer-desktop-nav .nav.active,.farmer-bottom-nav .nav.active{color:var(--green);background:var(--accent);font-weight:750}
+.farmer-user{display:flex;align-items:center;gap:8px;font-size:14px;white-space:nowrap}
+.farmer-main{max-width:1320px;padding-top:30px}
+.farmer-bottom-nav{display:none}
+.demo-label{background:#edf6ec;border-bottom:1px solid #d7e8d6;color:var(--green);font-size:12px;font-weight:650;text-align:center;padding:7px 16px}
+.sidebar .nav{min-height:38px;padding:10px 12px}
+.sidebar .navgroup{gap:2px}
+.sidebar .nav-label{margin-top:9px}
+@media(max-width:1050px){.farmer-topbar{gap:10px;padding:14px 20px}.farmer-topbar .brand{font-size:19px}.farmer-user strong{display:none}.farmer-desktop-nav .nav{padding:10px 8px}}
+@media(max-width:850px){
+ .farmer-topbar{position:sticky;top:0;z-index:7;padding:12px 16px;min-height:64px}
+ .farmer-desktop-nav{display:none}
+ .farmer-bottom-nav{position:fixed;bottom:0;left:0;right:0;z-index:8;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:3px;padding:5px 7px max(6px,env(safe-area-inset-bottom));background:var(--white);border-top:1px solid var(--border);box-shadow:0 -2px 15px #123b2510}
+ .farmer-bottom-nav .nav{color:var(--muted);justify-content:center;flex-direction:column;gap:4px;font-size:10px;min-height:50px;padding:5px 2px;text-align:center;white-space:nowrap}
+ .farmer-bottom-nav .nav i{font-size:18px}
+ .farmer-main{padding-bottom:95px}
+ .farmer-shell .main .pagehead{align-items:flex-start}
+ .farmer-shell~#toast.toast{bottom:80px}
+}
