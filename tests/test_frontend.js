@@ -35,7 +35,7 @@ function response(value,status=200){return {ok:status>=200&&status<300,status,js
 async function harness(role){
  const elements=new Map(),storage=new Map(),requests=[];
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
- const fixture={timeoutCheckout:false,suppliers:[{...supplier}],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
+ const fixture={timeoutCheckout:false,suppliers:[{...supplier}],stores:[store],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
  async function fetch(url,opts={}){
   const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0],query=Object.fromEntries(new URLSearchParams(String(url).split("?")[1]||""));
   const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body,query});
@@ -69,16 +69,17 @@ async function harness(role){
    return result;
   }
   if(endpoint==="/reports"){
-   const result=response({...report,...query,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
+   const result=response({...report,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
    if(fixture.holdReport){fixture.holdReport=false;return await new Promise(resolve=>fixture.releaseReport=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/admin/stores"&&fixture.storeListFailure)return response({detail:"Service unavailable"},503);
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
   const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
    "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
    "/suppliers":fixture.suppliers,"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
    "/orders":[order,completed],"/notifications":fixture.notifications,"/health":{status:"ok",database:"sqlite"},
-   "/audit":[audit],"/admin/stores":[store],"/admin/users":[account],"/staff":[account],"/reports":report};
+   "/audit":[audit],"/admin/stores":fixture.stores,"/admin/users":[account],"/staff":[account],"/reports":report};
   if(!Object.hasOwn(endpoints,endpoint))throw Error("Unexpected fixture endpoint "+endpoint);
   return response(endpoints[endpoint]);
  }
@@ -424,6 +425,89 @@ test("CSV export uses applied filters, locks duplicates and discards obsolete re
  assert.equal(staff.requests.filter(r=>r.endpoint==="/reports/export").length,0);
 });
 
+
+test("admin reports use applied store scope, include inactive stores and retain filters through presets and tabs",async()=>{
+ const h=await harness("admin");
+ h.fixture.stores=[store,{id:2,name:"Historical <unsafe>",location:"QA",active:0}];
+ let markup=await h.render("Reports");
+ assert.match(markup,/name="store_id"/);
+ assert.match(markup,/All stores \(aggregate\)/);
+ assert.match(markup,/Historical &lt;unsafe&gt; \(#2\) · Inactive/);
+ const defaultQuery=h.requests.find(r=>r.endpoint==="/reports").query;
+ assert.equal(Object.hasOwn(defaultQuery,"store_id"),false);
+ // Apply the form using the same binding as the real report screen.
+ h.run('Object.assign(document.querySelector("#biReportFilters"),{_values:{start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:"2"},reportValidity(){return true;}});biBind()');
+ await h.run('document.querySelector("#biReportFilters").onsubmit({preventDefault(){}})');
+ assert.match(h.context.lastMarkup,/Store · Historical &lt;unsafe&gt; \(#2\) · Inactive/);
+ assert.equal(h.run("state.filters.store_id"),2);
+ let query=h.requests.filter(r=>r.endpoint==="/reports").at(-1).query;
+ assert.deepEqual(query,{start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:"2"});
+ // Change the unsubmitted store selection and switch a report section.
+ h.run('document.querySelector("#biReportFilters [name=store_id]").value="1"');
+ await h.action("bi-tab:inventory");
+ assert.equal(h.run("state.filters.store_id"),2);
+ await h.run("biExport()");
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports/export").at(-1).query.store_id,"2");
+ assert.deepEqual(h.downloads,["agrigrow-sales.csv"]);
+ // A date preset applies the currently selected store and category.
+ h.run('document.querySelector("#biReportFilters [name=category]").value="Seeds"');
+ await h.action("bi-range:all");
+ assert.equal(h.run("state.filters.store_id"),1);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports").at(-1).query.store_id,"1");
+ assert.match(h.context.lastMarkup,/Store · QA Store \(#1\)/);
+ const overview=await h.render("Overview");
+ assert.match(overview,/All stores \(aggregate\)/);
+ assert.doesNotMatch(overview,/name="store_id"/);
+ assert.equal(Object.hasOwn(h.requests.filter(r=>r.endpoint==="/reports").at(-1).query,"store_id"),false);
+ const manager=await harness("manager");
+ manager.run('state.biRequestedFilters={...biDefaultFilters(),store_id:2}');
+ const own=await manager.render("Reports");
+ assert.match(own,/Your store · QA Store/);
+ assert.doesNotMatch(own,/name="store_id"/);
+ assert.equal(Object.hasOwn(manager.requests.filter(r=>r.endpoint==="/reports").at(-1).query,"store_id"),false);
+ assert.equal(manager.requests.some(r=>r.endpoint==="/admin/stores"),false);
+ await manager.run("biExport()");
+ assert.equal(Object.hasOwn(manager.requests.find(r=>r.endpoint==="/reports/export").query,"store_id"),false);
+});
+test("admin report scope is not silently widened after a directory failure, stale result or mismatched echo",async()=>{
+ const h=await harness("admin");
+ h.fixture.stores=[store,{id:2,name:"Historical store",active:0}];
+ h.run('state.biRequestedFilters={...biDefaultFilters(),store_id:1}');
+ await h.render("Reports");
+ h.fixture.holdReport=true;
+ const stale=h.run("render()");
+ await new Promise(setImmediate);
+ h.run('state.biRequestedFilters={...biDefaultFilters(),store_id:2}');
+ h.fixture.storeListFailure=true;
+ await h.run("render()");
+ assert.match(h.context.lastMarkup,/Store list unavailable/);
+ assert.match(h.context.lastMarkup,/Store #2 \(name unavailable\)/);
+ assert.match(h.context.lastMarkup,/<option value="2" selected>Store #2/);
+ assert.equal(h.run("state.filters.store_id"),2);
+ h.fixture.releaseReport();await stale;
+ assert.equal(h.run("state.filters.store_id"),2);
+ assert.equal(h.run("state.report.store_id"),2);
+ assert.equal(h.run("biReportReady()"),true);
+ await h.run("biExport()");
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports/export").at(-1).query.store_id,"2");
+ h.fixture.storeListFailure=false;
+ h.fixture.wrongStoreEcho=true;
+ await assert.rejects(h.run("render()"),/does not match the requested filters/);
+ assert.equal(h.run("biReportReady()"),false);
+ await assert.rejects(h.run("biExport()"),/current authorized report/);
+ h.fixture.wrongStoreEcho=false;
+ await h.run("render()");
+ assert.match(h.context.lastMarkup,/Store · Historical store \(#2\) · Inactive/);
+ // A store-specific export which finishes after another scope is applied
+ // must not download an obsolete store's CSV.
+ h.fixture.holdExport=true;
+ const exporting=h.run("biExport()");await new Promise(setImmediate);
+ h.run('state.biRequestedFilters={...biDefaultFilters(),store_id:1}');
+ await h.run("render()");
+ h.fixture.releaseExport();await exporting;
+ assert.deepEqual(h.downloads,["agrigrow-sales.csv"]);
+ assert.equal(h.run("state.filters.store_id"),1);
+});
 
 test("shared sign-in serializes credentials and demo requests and keeps recovery closed until complete",async()=>{
  const h=await harness("farmer");

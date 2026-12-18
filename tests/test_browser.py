@@ -720,6 +720,13 @@ class BrowserAcceptance(unittest.TestCase):
         second_cents = two["lines"][0]["qty"]*two["lines"][0]["price"]
         call(manager, "/purchase-orders/1/receipts", "POST",
              {"accepted": 2, "rejected": 0, "lot": "QA-BI", "reason": "Synthetic BI receipt"})
+        second_po = call(admin, "/purchase-orders", "POST",
+                         {"supplier_id": 3, "listing_id": vegetable["id"], "qty": 9,
+                          "cost": 5000, "eta": "2027-02-10"}, token=second_token)
+        call(admin, f"/purchase-orders/{second_po['id']}/approve", "POST", {}, token=second_token)
+        call(admin, f"/purchase-orders/{second_po['id']}/receipts", "POST",
+             {"accepted": 3, "rejected": 1, "lot": "QA-BI-2", "reason": "Synthetic BI rejected unit"},
+             token=second_token)
 
         def set_filters(p, width, begin, finish, category="Seeds"):
             self.go(p, "Reports", width)
@@ -747,6 +754,7 @@ class BrowserAcceptance(unittest.TestCase):
 
         set_filters(manager, 1024, start, end)
         self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Your store")
+        self.expect(manager.locator('#biReportFilters select[name="store_id"]')).to_have_count(0)
         sales_total(manager, manager_cents)
         expected_manager_csv = [["Date", "Net sales PHP", "Units"], [day1, f"{manager_cents/100:.2f}", "1"]]
         self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(1)
@@ -776,20 +784,79 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(row.locator("td").all_inner_texts(), ["Partial", "1", "50", "2", "48"])
 
         set_filters(admin, 390, start, end)
+        store_filter = admin.locator('#biReportFilters select[name="store_id"]')
+        self.expect(store_filter).to_be_visible()
+        self.expect(store_filter).to_have_value("")
+        self.expect(store_filter.locator('option[value=""]')).to_have_text("All stores (aggregate)")
+        store_names = {str(store["id"]): store["name"] for store in call(admin, "/admin/stores")}
+        for store_id in ("1", "2"):
+            self.expect(store_filter.locator(f'option[value="{store_id}"]')).to_contain_text(store_names[store_id])
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
         sales_total(admin, manager_cents+second_cents)
         combined = {}
         for day, cents, qty in ((day1, manager_cents, 1), (day2, second_cents, 3)):
             prior = combined.get(day, (0, 0))
             combined[day] = (prior[0]+cents, prior[1]+qty)
-        self.assertEqual(export(admin), [["Date", "Net sales PHP", "Units"]]+
-                         [[day, f"{totals[0]/100:.2f}", str(totals[1])] for day, totals in sorted(combined.items())])
+        expected_admin_csv = [["Date", "Net sales PHP", "Units"]]+[
+            [day, f"{totals[0]/100:.2f}", str(totals[1])] for day, totals in sorted(combined.items())]
+        self.assertEqual(export(admin), expected_admin_csv)
         tab(admin, "Orders")
         self.expect(admin.locator("#biBreakdown")).to_contain_text("Denominator: 2 matching orders")
         tab(admin, "Inventory")
         self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts()[0:2], ["Seeds", "3"])
         self.expect(admin.locator("#biBreakdown")).not_to_contain_text(vegetable["name"])
         self.expect(admin.get_by_role("button", name="Open inventory", exact=True)).to_have_count(0)
+
+        # Selecting another store is only a draft filter until Apply. Both tab
+        # changes and CSV must continue using the last applied scope.
+        store_filter.select_option(value="1")
+        tab(admin, "Sales")
+        self.expect(store_filter).to_have_value("1")
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
+        sales_total(admin, manager_cents+second_cents)
+        self.assertEqual(export(admin), expected_admin_csv)
+        admin.get_by_role("button", name="Apply filters", exact=True).click()
+        self.ready(admin, "Business intelligence")
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text(store_names["1"])
+        self.expect(admin.locator(".bi-scope-bar")).not_to_contain_text("All stores (aggregate)")
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text(start+" – "+end)
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text("Seeds")
+        sales_total(admin, manager_cents)
+        self.assertEqual(export(admin), expected_manager_csv)
+        tab(admin, "Orders")
+        self.expect(admin.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
+        tab(admin, "Inventory")
+        self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Seeds", "2", "1", "0"])
+        tab(admin, "Purchasing")
+        self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Partial", "1", "50", "2", "48"])
+
+        store_filter.select_option(value="2")
+        tab(admin, "Orders")
+        self.expect(store_filter).to_have_value("2")
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text(store_names["1"])
+        self.assertEqual(export(admin), expected_manager_csv)
+        admin.get_by_role("button", name="Apply filters", exact=True).click()
+        self.ready(admin, "Business intelligence")
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text(store_names["2"])
+        self.expect(admin.locator(".bi-scope-bar")).not_to_contain_text(store_names["1"])
+        sales_total(admin, second_cents)
+        expected_second_csv = [["Date", "Net sales PHP", "Units"], [day2, f"{second_cents/100:.2f}", "3"]]
+        self.assertEqual(export(admin), expected_second_csv)
+        self.expect(admin.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
+        tab(admin, "Inventory")
+        self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Seeds", "1", "0", "0"])
+        tab(admin, "Purchasing")
+        self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Partial", "1", "9", "3", "6"])
+        # Quick date presets preserve store/category. All dates on this second
+        # store still reconcile to the only completed sales fixture there.
+        admin.get_by_role("button", name="All dates", exact=True).click()
+        self.ready(admin, "Business intelligence")
+        self.expect(store_filter).to_have_value("2")
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text(store_names["2"])
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All recorded dates")
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text("Seeds")
+        sales_total(admin, second_cents)
+        self.assertEqual(export(admin), expected_second_csv)
 
         # A deliberately invalid range does not replace the applied report.
         manager.locator('#biReportFilters input[name="start"]').fill("2099-12-31")

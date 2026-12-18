@@ -275,6 +275,95 @@ class SecurityRegressions(unittest.TestCase):
         self.assertTrue(all(x["id"] in allowed_ids for x in manager2["inventory"]))
         self.assertEqual(self.get("/reports/export", "manager2").text.strip(), "Date,Net sales PHP,Units")
 
+    def test_admin_report_store_filter_and_csv_are_scoped(self):
+        # Isolated synthetic stores/category/date: no dependency on demo totals
+        # or on mutations by other test cases. Inactive stores retain history.
+        category = "QA report scope"
+        day = "2041-04-03"
+        timestamp = day + "T09:00:00+00:00"
+        with app.db(True) as c:
+            farmer = app.one(c, "SELECT id FROM users WHERE email=?", ("farmer@demo.test",))["id"]
+            stores = []
+            listings = []
+            for index, (active, stock, ordered, received, status, qty, price, returned) in enumerate((
+                (0, 2, 4, 2, "Partial", 3, 100, 1),
+                (1, 8, 7, 0, "Approved", 4, 200, 0),
+            )):
+                sid = app.insert_id(c, "INSERT INTO stores(name,location,active) VALUES(?,?,?)",
+                                    (f"QA report store {index}", "Synthetic", active))
+                lid = app.insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold) VALUES(?,?,?,?,?,?,?,?)",
+                                    (sid, "RPT-A", "Scoped report listing", category, "bag", price, stock, 3))
+                supplier = app.insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",
+                                         (sid, "QA report supplier", "", 2))
+                c.execute("INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                          (sid, supplier, lid, ordered, 100, received, status, day, timestamp))
+                oid = app.insert_id(c, "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                    (sid, farmer, "Completed", "Pickup", "Cash", "Synthetic", qty*price, timestamp, timestamp, timestamp))
+                c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price,returned) VALUES(?,?,?,?,?,?,?,?)",
+                          (oid, lid, "Scoped report listing", "RPT-A", "bag", qty, price, returned))
+                stores.append(sid)
+                listings.append(lid)
+            # Existing history on a now-inactive listing still contributes sales,
+            # but the listing must not appear in the current inventory snapshot.
+            hidden = app.insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,active) VALUES(?,?,?,?,?,?,0)",
+                                   (stores[0], "RPT-Z", "Inactive report listing", category, "bag", 125))
+            oid = app.insert_id(c, "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                (stores[0], farmer, "Completed", "Pickup", "Cash", "Synthetic", 250, timestamp, timestamp, timestamp))
+            c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",
+                      (oid, hidden, "Inactive report listing", "RPT-Z", "bag", 2, 125))
+
+        params = {"start": day, "end": day, "category": category}
+        for index, (sid, sales, units, orders, ordered, received, low, status) in enumerate((
+            (stores[0], 450, 4, 2, 4, 2, 1, "Partial"),
+            (stores[1], 800, 4, 1, 7, 0, 0, "Approved"),
+        )):
+            scoped = {**params, "store_id": sid}
+            response = self.get("/reports", "admin", params=scoped)
+            self.assertEqual(response.status_code, 200, response.text)
+            report = response.json()
+            self.assertEqual(report["store_id"], sid)
+            self.assertEqual((report["sales"], report["low_stock"]), (sales, low))
+            self.assertEqual(report["trend"], [{"date": day, "sales": sales, "units": units}])
+            self.assertEqual(report["orders"], [{"status": "Completed", "count": orders}])
+            self.assertEqual(report["procurement"], [{"status": status, "count": 1, "ordered": ordered, "received": received}])
+            self.assertEqual([r["id"] for r in report["inventory"]], [listings[index]])
+            csv = self.get("/reports/export", "admin", params=scoped)
+            self.assertEqual(csv.status_code, 200, csv.text)
+            self.assertEqual(csv.text.strip().splitlines(), ["Date,Net sales PHP,Units", f"{day},{sales/100:.2f},{units}"])
+
+        aggregate = self.get("/reports", "admin", params=params).json()
+        self.assertIsNone(aggregate["store_id"])
+        self.assertEqual(aggregate["sales"], 1250)
+        self.assertEqual(aggregate["trend"], [{"date": day, "sales": 1250, "units": 8}])
+        self.assertEqual(aggregate["orders"], [{"status": "Completed", "count": 3}])
+        self.assertEqual({x["id"] for x in aggregate["inventory"]}, set(listings))
+        self.assertEqual(aggregate["low_stock"], 1)
+        self.assertEqual(sum(x["ordered"] for x in aggregate["procurement"]), 11)
+        self.assertEqual(sum(x["received"] for x in aggregate["procurement"]), 2)
+        self.assertEqual(self.get("/reports/export", "admin", params=params).text.strip().splitlines(),
+                         ["Date,Net sales PHP,Units", f"{day},12.50,8"])
+        out_of_range = self.get("/reports", "admin", params={**params, "store_id": stores[0],
+                                "start": "2041-04-04", "end": "2041-04-04"}).json()
+        self.assertEqual((out_of_range["sales"], out_of_range["trend"], out_of_range["orders"], out_of_range["procurement"]),
+                         (0, [], [], []))
+        self.assertEqual([x["id"] for x in out_of_range["inventory"]], [listings[0]])
+        wrong_category = self.get("/reports", "admin", params={**params, "store_id": stores[0],
+                                  "category": "No such report category"}).json()
+        self.assertEqual((wrong_category["sales"], wrong_category["inventory"], wrong_category["orders"], wrong_category["procurement"]),
+                         (0, [], [], []))
+
+        self.assertIsNone(self.get("/reports", "manager").json()["store_id"])
+        for path in ("/reports", "/reports/export"):
+            for role in ("manager", "manager2", "staff", "farmer"):
+                for sid in (1, 2, stores[0]):
+                    with self.subTest(path=path, role=role, sid=sid):
+                        self.assertEqual(self.get(path, role, params={"store_id": sid}).status_code, 403)
+            self.assertEqual(self.get(path, "admin", params={"store_id": 999999}).status_code, 404)
+            for invalid in ("", "0", "-1", "+1", "01", " 1", "1 ", "１", "1.5", "1 OR 1=1", "a", str(2**31), str(2**63)):
+                with self.subTest(path=path, invalid=invalid):
+                    self.assertEqual(self.get(path, "admin", params={"store_id": invalid}).status_code, 422)
+            self.assertEqual(self.get(path, "admin", params=[("store_id", stores[0]), ("store_id", stores[1])]).status_code, 422)
+
     def test_bound_parameters_not_sql_interpolation(self):
         result = self.get("/listings", "farmer", params={"q": "' OR 1=1 --"})
         self.assertEqual(result.status_code, 200)

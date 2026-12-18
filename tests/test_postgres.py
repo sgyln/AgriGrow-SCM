@@ -218,6 +218,83 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT on_hand FROM listings WHERE id=?",(listing,)).fetchone()["on_hand"],1)
                     self.assertIsNone(db.execute("SELECT 1 FROM idempotency WHERE user_id=? AND key=?",(manager,"ci-stale")).fetchone())
                 self.assertEqual(client.get("/api/v1/inventory",headers=mh).status_code,401)
+                # Exact platform store scope under the existing restricted runtime
+                # credentials. Use two separate fixture stores; one is inactive,
+                # but its historical metrics and active listings remain reportable.
+                report_day="2041-04-03"
+                report_time=report_day+"T09:00:00+00:00"
+                report_category="CI scoped reports"
+                report_stores=[]
+                report_listings=[]
+                with transaction(app.DB,True) as db:
+                    app.insert_id(db,"INSERT INTO users(name,email,hash,role) VALUES(?,?,?,?)",
+                                  ("CI Report Admin","ci-report-admin@test.invalid",app.password("CI-report-admin-test-password"),"admin"))
+                    for idx,(active,qty,price,returned,stock,ordered,received,status) in enumerate((
+                        (0,3,100,1,2,4,2,"Partial"),
+                        (1,4,200,0,8,7,0,"Approved"),
+                    )):
+                        sid=app.insert_id(db,"INSERT INTO stores(name,location,active) VALUES(?,?,?)",
+                                          (f"CI report store {idx}","Synthetic",active))
+                        lid=app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold) VALUES(?,?,?,?,?,?,?,?)",
+                                          (sid,"CI-RPT","CI report listing",report_category,"bag",price,stock,3))
+                        sup=app.insert_id(db,"INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",
+                                          (sid,"CI report supplier","",2))
+                        db.execute("INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                                   (sid,sup,lid,ordered,100,received,status,report_day,report_time))
+                        oid=app.insert_id(db,"INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                          (sid,farmer,"Completed","Pickup","Cash","Synthetic",qty*price,report_time,report_time,report_time))
+                        db.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price,returned) VALUES(?,?,?,?,?,?,?,?)",
+                                   (oid,lid,"CI report listing","CI-RPT","bag",qty,price,returned))
+                        report_stores.append(sid)
+                        report_listings.append(lid)
+                    hidden=app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,active) VALUES(?,?,?,?,?,?,0)",
+                                         (report_stores[0],"CI-RPT-Z","Inactive listing",report_category,"bag",125))
+                    oid=app.insert_id(db,"INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                      (report_stores[0],farmer,"Completed","Pickup","Cash","Synthetic",250,report_time,report_time,report_time))
+                    db.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",
+                               (oid,hidden,"Inactive listing","CI-RPT-Z","bag",2,125))
+                    # The prior test intentionally disabled the manager's store and
+                    # revoked sessions. Re-enable only the disposable fixture to
+                    # exercise forbidden explicit filters with an active manager.
+                    db.execute("UPDATE stores SET active=1 WHERE id=?",(store,))
+                ah=auth("ci-report-admin@test.invalid","CI-report-admin-test-password")
+                active_mh=auth("ci-manager@test.invalid","CI-manager-test-password")
+                filters={"start":report_day,"end":report_day,"category":report_category}
+                for idx,(sid,sales,units,order_count,ordered,received,low,status) in enumerate((
+                    (report_stores[0],450,4,2,4,2,1,"Partial"),
+                    (report_stores[1],800,4,1,7,0,0,"Approved"),
+                )):
+                    selected={**filters,"store_id":sid}
+                    response=client.get("/api/v1/reports",headers=ah,params=selected)
+                    self.assertEqual(response.status_code,200,response.text)
+                    report=response.json()
+                    self.assertEqual((report["store_id"],report["sales"],report["low_stock"]),(sid,sales,low))
+                    self.assertEqual(report["trend"],[{"date":report_day,"sales":sales,"units":units}])
+                    self.assertEqual(report["orders"],[{"status":"Completed","count":order_count}])
+                    self.assertEqual(report["procurement"],[{"status":status,"count":1,"ordered":ordered,"received":received}])
+                    self.assertEqual([x["id"] for x in report["inventory"]],[report_listings[idx]])
+                    csv_response=client.get("/api/v1/reports/export",headers=ah,params=selected)
+                    self.assertEqual(csv_response.status_code,200,csv_response.text)
+                    self.assertEqual(csv_response.text.strip().splitlines(),
+                                     ["Date,Net sales PHP,Units",f"{report_day},{sales/100:.2f},{units}"])
+                aggregated=client.get("/api/v1/reports",headers=ah,params=filters).json()
+                self.assertEqual((aggregated["store_id"],aggregated["sales"],aggregated["low_stock"]),(None,1250,1))
+                self.assertEqual(aggregated["trend"],[{"date":report_day,"sales":1250,"units":8}])
+                self.assertEqual(aggregated["orders"],[{"status":"Completed","count":3}])
+                self.assertEqual({x["id"] for x in aggregated["inventory"]},set(report_listings))
+                self.assertEqual(sum(x["ordered"] for x in aggregated["procurement"]),11)
+                self.assertEqual(sum(x["received"] for x in aggregated["procurement"]),2)
+                self.assertEqual(client.get("/api/v1/reports/export",headers=ah,params=filters).text.strip().splitlines(),
+                                 ["Date,Net sales PHP,Units",f"{report_day},12.50,8"])
+                self.assertIsNone(client.get("/api/v1/reports",headers=active_mh).json()["store_id"])
+                for endpoint in ("/api/v1/reports","/api/v1/reports/export"):
+                    for sid in (store,report_stores[0]):
+                        self.assertEqual(client.get(endpoint,headers=active_mh,params={"store_id":sid}).status_code,403)
+                        self.assertEqual(client.get(endpoint,headers=fh,params={"store_id":sid}).status_code,403)
+                    self.assertEqual(client.get(endpoint,headers=ah,params={"store_id":999999}).status_code,404)
+                    for invalid in ("","0","-1","+1","01"," 1","1 ","１","1.5","1 OR 1=1","a",str(2**31),str(2**63)):
+                        self.assertEqual(client.get(endpoint,headers=ah,params={"store_id":invalid}).status_code,422)
+                    self.assertEqual(client.get(endpoint,headers=ah,params=[("store_id",report_stores[0]),("store_id",report_stores[1])]).status_code,422)
                 # Password rotation uses the existing least-privilege grants:
                 # verify current credentials, update only the actor, revoke sessions.
                 fh2=auth("ci-farmer@test.invalid","CI-farmer-test-password")
