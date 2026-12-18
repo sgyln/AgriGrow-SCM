@@ -547,6 +547,80 @@ def mark_read(u=Depends(auth)):
 def audits(u=Depends(auth)):
     require(u,"manager","admin")
     with authorized_db(u) as c: return rows(c,"SELECT * FROM audit WHERE store_id=? ORDER BY id DESC LIMIT 300",(store(u),)) if u["role"]=="manager" else rows(c,"SELECT * FROM audit ORDER BY id DESC LIMIT 300")
+# Preserve the existing recent-events endpoint for the adjustment review.
+# The full audit screen uses a bounded, read-only keyset query against the
+# same authorized rows; no new columns, roles, or database grants are needed.
+AUDIT_FILTERS=("q","entity","action","store_id","start","end")
+AUDIT_COLUMNS="id,store_id,actor,entity,ref,action,reason,created"
+
+def audit_positive(value,name,maximum=9_007_199_254_740_991):
+    if not re.fullmatch(r"[1-9][0-9]{0,15}",value) or int(value)>maximum:
+        fail(422,f"Invalid {name}")
+    return int(value)
+
+def audit_query(request,u):
+    params=request.query_params
+    # Avoid accepting ambiguous filters or silently broadening the query.
+    if any(k not in (*AUDIT_FILTERS,"limit","before_id") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid audit filters")
+    if "store_id" in params: require(u,"admin")
+    f={k:params.get(k,"") for k in AUDIT_FILTERS}
+    for key,max_length in (("q",200),("entity",100),("action",100)):
+        if len(f[key])>max_length or any(ord(ch)<32 or ord(ch)==127 for ch in f[key]):
+            fail(422,"Invalid audit text filter")
+    for key in ("start","end"):
+        if f[key]:
+            try: parse_date(f[key])
+            except ValueError: fail(422,"Invalid audit date")
+    if f["start"] and f["end"] and f["start"]>f["end"]: fail(422,"Invalid audit date range")
+    selected=audit_positive(f["store_id"],"store ID",2_147_483_647) if f["store_id"] else None
+    limit=audit_positive(params.get("limit","50"),"page size",100)
+    before=audit_positive(params["before_id"],"cursor") if "before_id" in params else None
+    return f,selected,limit,before
+
+def audit_scope(u):
+    require(u,"manager","admin")
+    return ("store_id=?",(store(u),)) if u["role"]=="manager" else ("1=1",())
+
+@app.get("/api/v1/audit/history")
+def audit_history(request:Request,u=Depends(auth)):
+    require(u,"manager","admin")
+    f,selected,limit,before=audit_query(request,u)
+    with authorized_db(u) as c:
+        scope,args=audit_scope(u)
+        if selected is not None: one(c,"SELECT id FROM stores WHERE id=?",(selected,))
+        # Options come from the same authorized rows, not just the current
+        # page or filter. Platform-only/null records remain in all-stores view.
+        options={
+            "entities":[r["entity"] for r in rows(c,f"SELECT DISTINCT entity FROM audit WHERE {scope} ORDER BY entity",args)],
+            "actions":[r["action"] for r in rows(c,f"SELECT DISTINCT action FROM audit WHERE {scope} ORDER BY action",args)],
+            "stores":[r["store_id"] for r in rows(c,f"SELECT DISTINCT store_id FROM audit WHERE {scope} AND store_id IS NOT NULL ORDER BY store_id",args)] if u["role"]=="admin" else [],
+        }
+        terms=[scope]; values=list(args)
+        if selected is not None: terms.append("store_id=?"); values.append(selected)
+        for key in ("entity","action"):
+            if f[key]: terms.append(f"{key}=?"); values.append(f[key])
+        if f["start"]: terms.append("substr(created,1,10)>=?"); values.append(f["start"])
+        if f["end"]: terms.append("substr(created,1,10)<=?"); values.append(f["end"])
+        if f["q"]:
+            # Escape SQL wildcard characters: search always means a literal
+            # substring, not an arbitrary pattern. LOWER works on both DBs.
+            pattern="%"+f["q"].replace("!","!!").replace("%","!%").replace("_","!_")+"%"
+            terms.append("("+ " OR ".join(f"LOWER(CAST({key} AS TEXT)) LIKE LOWER(?) ESCAPE '!'" for key in ("actor","entity","action","reason","ref")) +")")
+            values.extend([pattern]*5)
+        if before is not None: terms.append("id<?"); values.append(before)
+        matches=rows(c,f"SELECT {AUDIT_COLUMNS} FROM audit WHERE {' AND '.join(terms)} ORDER BY id DESC LIMIT ?",tuple(values)+(limit+1,))
+        items=matches[:limit]
+        return {"items":items,"next_before_id":items[-1]["id"] if len(matches)>limit else None,"filters":f,"options":options}
+
+@app.get("/api/v1/audit/history/{id}")
+def audit_history_detail(id:str,u=Depends(auth)):
+    require(u,"manager","admin")
+    event=audit_positive(id,"audit event ID")
+    with authorized_db(u) as c:
+        scope,args=audit_scope(u)
+        return one(c,f"SELECT {AUDIT_COLUMNS} FROM audit WHERE {scope} AND id=?",args+(event,))
+
 @app.get("/api/v1/admin/stores")
 def admin_stores(u=Depends(auth)):
     require(u,"admin")
