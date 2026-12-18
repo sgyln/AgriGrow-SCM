@@ -68,7 +68,7 @@ All local fixtures are synthetic. Do not expose the local demo service to the pu
 
 The proposed React/Tailwind and Django/DRF frontend/API have not been ported. The application retains the existing FastAPI and JavaScript implementation while aligning the database target with PostgreSQL through Supabase. Final technical, design, security and UAT approvals remain pending.
 
-UX tokens follow the handoff (green #245A42, white surfaces, #F5F7F5 background, muted text). The original Figma draft is now accessible; node 38:930 is the landing Benefits section, and Dashboard (2:26) and Login (10:349) were also inspected. See SCREEN_COVERAGE.md for the 12 draft frame references. The UI remains an original implementation based on written screen requirements; rendered-screen comparison and designer review remain necessary. Prototype sample metrics are not live data.
+UX tokens follow the handoff (green #245A42, white surfaces, #F5F7F5 background, muted text). The original Figma draft is now accessible; node 38:930 is the landing Benefits section, and Dashboard (2:26) and Login (10:349) were also inspected. See SCREEN_COVERAGE.md for the 12 draft frame references. The light 260px store/admin shell and compact scope header reflect the draft Dashboard geometry; responsive keyboard navigation preserves role routes and current store visibility. The broader UI remains an original implementation based on written screen requirements; full rendered-screen comparison and designer review remain necessary. Prototype sample metrics are not live data.
 
 ## Verify
 
