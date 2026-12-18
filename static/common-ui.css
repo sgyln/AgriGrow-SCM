@@ -21,3 +21,7 @@ button.text-button{background:none;border:0;color:var(--green);padding:6px 0;tex
 .workspace-error{justify-items:start;max-width:760px;padding:32px}
 @media(max-width:850px){.common-account{grid-template-columns:1fr}}
 @media(max-width:460px){.notification-item{flex-wrap:wrap}.notification-item button{margin-left:54px}.notice-icon{width:36px;height:36px}.workspace-error{padding:20px}}
+.login-status:empty,.notice-status:empty{display:none}
+.notice-status{line-height:1.5}
+#loginMain:focus{outline:none}
+@media(max-width:460px){.pagehead>.actions{width:100%}}

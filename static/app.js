@@ -1,16 +1,16 @@
 "use strict";
 const app=document.querySelector("#app"), dialog=document.querySelector("#modal"), mb=document.querySelector("#modalbody");
 let token=sessionStorage.getItem("agri_token"), user=null, page="", cart=[], state={}, renderId=0;
-let config={demo:false,database:"Database"}, configUnavailable=false;
+let config={demo:false,database:"Database"}, configUnavailable=false, authFlight=null;
 const escapeHtml=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const e=escapeHtml, money=x=>new Intl.NumberFormat("en-PH",{style:"currency",currency:"PHP",maximumFractionDigits:2}).format(Number(x||0)/100), date=x=>x?new Date(x).toLocaleDateString("en-PH",{month:"short",day:"numeric",year:"numeric",timeZone:"Asia/Manila"}):"—";
 const fmt=x=>new Intl.NumberFormat("en-PH").format(x??0);
 const key=()=>globalThis.crypto?.randomUUID?.()||Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
-function clearSession(){token=null;sessionStorage.removeItem("agri_token");user=null;cart=[];state={};++renderId;clearRoute();}
+function clearSession(){token=null;sessionStorage.removeItem("agri_token");user=null;cart=[];state={};++renderId;clearRoute();const t=document.querySelector("#toast");clearTimeout(toast.timer);if(t){t.textContent="";t.className="";}}
 async function api(path,method="GET",body,idem){
  const requestToken=token;const res=await fetch("/api/v1"+path,{method,headers:{"Content-Type":"application/json",...(requestToken?{Authorization:"Bearer "+requestToken}:{}),...(idem?{"Idempotency-Key":idem}:{})},body:body===undefined?undefined:JSON.stringify(body)});
  if(requestToken!==token)throw Error("Your session changed. Reload the current screen.");
- if(!res.ok){const j=await res.json().catch(()=>({}));if(res.status===401&&user&&token===requestToken){clearSession();if(dialog.open)dialog.close();login();}const err=new Error(typeof j.detail==="string"?j.detail:"Please check the request and try again.");err.status=res.status;throw err;}
+ if(!res.ok){const j=await res.json().catch(()=>({}));if(res.status===401&&user&&token===requestToken){clearSession();if(dialog.open)dialog.close();login("Your session is no longer valid. Sign in again.");}const err=new Error(typeof j.detail==="string"?j.detail:"Please check the request and try again.");err.status=res.status;throw err;}
  const result=await res.json();if(requestToken!==token)throw Error("Your session changed. Reload the current screen.");return result;
 }
 function toast(msg){const t=document.querySelector("#toast");t.className="toast";t.textContent=msg;clearTimeout(toast.timer);toast.timer=setTimeout(()=>{t.className="";t.textContent=""},4000);}
@@ -32,17 +32,43 @@ function formModal(name,fields,submit,label="Save",successMessage="Saved success
 }
 dialog.addEventListener("cancel",ev=>{if(mb.querySelector('button[type="submit"]:disabled'))ev.preventDefault();});
 function infoModal(name,html){dialog.setAttribute("aria-labelledby","dialog-title");mb.innerHTML=`<h2 id="dialog-title">${e(name)}</h2>${html}<div class="dialogfooter">${btn("Close","modalclose","secondary")}</div>`;dialog.showModal()}
-function login(){
- app.innerHTML=`<div class="login"><section class="login-art"><div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div><div><h1>Agricultural supply chain management</h1><p>Manage purchases, inventory and farmer orders in one workspace.</p></div></section><main class="loginform"><div class="loginbox"><div><h2>Sign in</h2><p class="muted">Use your AgriGrow account to continue.</p></div>${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required autocomplete=username")}<div class="login-password">${field("Password","password","password","","required autocomplete=current-password")}<button type="button" class="secondary" data-act="toggle-login-password" aria-label="Toggle password visibility" aria-pressed="false">Show</button></div><div class="login-extras">${btn("Forgot password?","forgot-password","text-button")}</div><div class="error" id="loginerror" role="alert"></div><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}</div></main></div>`;
- document.querySelector("#loginform").onsubmit=async ev=>{ev.preventDefault();const f=ev.target, b=f.querySelector('[type="submit"]');b.disabled=true;f.querySelector("#loginerror").textContent="";const data=Object.fromEntries(new FormData(f));try{await signIn(data)}catch(err){if(f.isConnected){f.querySelector("#loginerror").textContent=err.message;b.disabled=false;}}};
+function login(notice=""){
+ app.innerHTML=`<div class="login"><section class="login-art"><div class="brand"><span class="brand-mark" aria-hidden="true">✿</span>AgriGrow SCM</div><div><h1>Agricultural supply chain management</h1><p>Manage purchases, inventory and farmer orders in one workspace.</p></div></section><main class="loginform" id="loginMain" tabindex="-1"><div class="loginbox"><div><h2>Sign in</h2><p class="muted">Use your AgriGrow account to continue.</p></div>${notice?`<div id="loginNotice" class="banner" role="status">${e(notice)}</div>`:""}${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required maxlength=254 autocomplete=username")}<div class="login-password">${field("Password","password","password","","required maxlength=256 autocomplete=current-password")}<button type="button" class="secondary" data-act="toggle-login-password" aria-label="Toggle password visibility" aria-pressed="false">Show</button></div><div class="login-extras">${btn("Forgot password?","forgot-password","text-button")}</div><div class="error" id="loginerror" role="alert"></div><p id="loginStatus" class="muted login-status" role="status"></p><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}</div></main></div>`;
+ document.querySelector("#loginform").onsubmit=ev=>{ev.preventDefault();if(authFlight)return;const data=Object.fromEntries(new FormData(ev.target));return runSignIn("/auth/sign-in",data);};
+ if(notice)document.querySelector("#loginMain")?.focus();
 }
-async function establishSession(r){
+function setSignInBusy(busy){
+ document.querySelectorAll("#loginMain input, #loginMain button").forEach(el=>el.disabled=busy);
+ const status=document.querySelector("#loginStatus"),form=document.querySelector("#loginform");
+ if(status)status.textContent=busy?"Signing in…":"";
+ if(form)form.setAttribute("aria-busy",String(busy));
+}
+async function runSignIn(endpoint,data){
+ if(authFlight||user)return;
+ const flight={};authFlight=flight;
+ const error=document.querySelector("#loginerror");if(error)error.textContent="";
+ setSignInBusy(true);
+ try{
+  const r=await api(endpoint,"POST",data);
+  if(authFlight!==flight||user)return;
+  await establishSession(r,flight);
+ }catch(err){
+  if(authFlight===flight&&!user){const target=document.querySelector("#loginerror");if(target)target.textContent=err.message;if(err.status===401){const p=document.querySelector('#loginform input[name="password"]');if(p)p.value="";}}
+ }finally{
+  if(authFlight===flight){authFlight=null;if(!user)setSignInBusy(false);}
+ }
+}
+async function establishSession(r,flight){
+ if(authFlight!==flight||user)return;
  if(typeof r?.token!=="string"||!r.token)throw Error("No sign-in session was returned.");
- token=r.token;sessionStorage.setItem("agri_token",token);
- try{user=await api("/me");page=navDefault();cart=[];state={};await render(true,true);}
- catch(err){token=null;sessionStorage.removeItem("agri_token");user=null;throw err;}
+ const issued=r.token;
+ token=issued;sessionStorage.setItem("agri_token",issued);
+ try{
+  const identity=await api("/me");
+  if(authFlight!==flight||token!==issued)return;
+  user=identity;page=navDefault();cart=[];state={};await render(true,true);
+ }catch(err){if(token===issued&&authFlight===flight){clearSession();}throw err;}
 }
-async function signIn(data){await establishSession(await api("/auth/sign-in","POST",data));}
 const icons={"Overview":"⌂","Inventory":"▤","Catalog":"▦","Suppliers":"♧","Purchase orders":"▧","Orders":"▣","Reports":"▥","Audit":"◷","Staff":"♙","Stores":"⌂","Users":"♙","Browse":"▦","Cart":"🛒","Notifications":"◉","Account":"○"};
 function navs(){switch(user.role){case "farmer":return [["Shop",["Browse","Cart","Orders"]],["Account",["Notifications","Account"]]];case "manager":return [["Workspace",["Overview","Inventory","Catalog","Stock alerts","Orders"]],["Procurement",["Suppliers","Purchase orders"]],["Business intelligence",["Reports","Audit"]],["Administration",["Adjustment review","Store settings","Staff","Notifications","Account"]]];case "staff":return [["Workspace",["Overview","Inventory","Stock alerts","Orders","Purchase orders"]],["Account",["Notifications","Account"]]];default:return [["Platform",["Overview","Stores","Users","Reports","Audit"]],["Account",["Notifications","Account"]]]}}
 function shell(){
@@ -88,7 +114,7 @@ function poActions(p){
 }
 function ordersTable(ords){return table(["Order","Date","Fulfillment","Total","Payment","Status","Action"],ords.map(o=>[orderRef(o.id),date(o.created),e(o.fulfillment),money(o.total),pill(o.payment_status),pill(o.status),btn("View","order:"+o.id,"secondary")]))}
 async function action(a){let [op,val,other]=a.split(":"),id=Number(val);
- if(op==="demo"){if(config.demo!==true||!["manager","farmer","staff","admin"].includes(val))throw Error("Local demo access is disabled.");await establishSession(await api("/auth/demo-sign-in","POST",{role:val}));return}
+ if(op==="demo"){if(config.demo!==true||!["manager","farmer","staff","admin"].includes(val))throw Error("Local demo access is disabled.");await runSignIn("/auth/demo-sign-in",{role:val});return}
  if(await commonAction(op,val,other))return;
  if(!user)throw Error("Sign in to continue.");
  if(op==="nav"){if(!navs().some(group=>group[1].includes(val)))throw Error("This page is unavailable for your role.");page=val;setDrawer(false,false);await render(true);return}
@@ -96,22 +122,12 @@ async function action(a){let [op,val,other]=a.split(":"),id=Number(val);
  if(op==="menu"){setDrawer(!document.querySelector("#sidebar").classList.contains("open"));return}
  if(op==="menuclose"){setDrawer(false);return}
  if(op==="reload"){await render();return}
- if(op==="logout"){await api("/auth/sign-out","POST");clearSession();login();return}
- if(op==="change-password"){
-  formModal("Change password",'<p class="muted">Changing your password signs you out on every device. Choose a unique password with at least 12 characters.</p>'+
-    field("Current password","current_password","password","","required maxlength=256 autocomplete=current-password")+
-    field("New password","new_password","password","","required minlength=12 maxlength=256 autocomplete=new-password")+
-    field("Confirm new password","confirm_password","password","","required minlength=12 maxlength=256 autocomplete=new-password"),
-    async v=>{
-     if(v.new_password!==v.confirm_password)throw Error("New passwords do not match.");
-     const requestToken=token;
-     await api("/auth/change-password","POST",{current_password:v.current_password,new_password:v.new_password});
-     if(token===requestToken)clearSession();
-    },"Change password","Password changed. Sign in with your new password.");return
- }
+ if(op==="logout"){await commonSignOut();return}
+ if(op==="change-password"){commonPasswordDialog();return}
+
  if(op==="modalclose"){dialog.close();return}
 
- if(op==="read"){await api("/notifications/read","POST");await render();return}
+
 }
 document.addEventListener("click",ev=>{const b=ev.target.closest("[data-act]");if(!b||b.disabled)return;ev.preventDefault();b.disabled=true;action(b.dataset.act).catch(err=>toast(err.message)).finally(()=>{if(b.isConnected)b.disabled=false;})});
 document.addEventListener("keydown",ev=>{
