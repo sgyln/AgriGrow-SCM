@@ -270,9 +270,30 @@ def session_user(c,token):
     if not r: fail(401,"Session expired")
     u=dict(r); u["session"]=token; return u
 
+# Demo mode on Vercel keeps a separate throwaway database in each server instance,
+# so a session saved by one instance is unknown to the next. Demo tokens carry the
+# user and expiry with a signature, and any instance can restore the session row.
+DEMO_TOKEN_KEY=(os.environ.get("AGRIGROW_SECRET") or "agrigrow-demo-sessions").encode()
+def demo_token(uid,expires):
+    body=f"{uid}.{int(expires.timestamp())}"
+    sig=hmac.new(DEMO_TOKEN_KEY,body.encode(),hashlib.sha256).hexdigest()[:32]
+    return f"d.{body}.{sig}.{secrets.token_urlsafe(8)}"
+def restore_demo_session(c,raw,hashed):
+    parts=raw.split(".")
+    if len(parts)!=5 or parts[0]!="d": return
+    body=f"{parts[1]}.{parts[2]}"
+    sig=hmac.new(DEMO_TOKEN_KEY,body.encode(),hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(sig,parts[3]) or not parts[1].isdigit() or not parts[2].isdigit(): return
+    expires=datetime.datetime.fromtimestamp(int(parts[2]),datetime.timezone.utc)
+    if expires<=datetime.datetime.now(datetime.timezone.utc): return
+    if c.execute("SELECT 1 FROM sessions WHERE token=?",(hashed,)).fetchone(): return
+    if not c.execute("SELECT 1 FROM users WHERE id=?",(int(parts[1]),)).fetchone(): return
+    c.execute("INSERT INTO sessions VALUES(?,?,?)",(hashed,int(parts[1]),expires.isoformat()))
 def auth(authorization:str|None=Header(None)):
     if not authorization or not authorization.startswith("Bearer "): fail(401,"Sign in required")
     token=hashlib.sha256(authorization[7:].encode()).hexdigest()
+    if demo_fallback():
+        with db(True) as c: restore_demo_session(c,authorization[7:],token)
     with db() as c:
         return session_user(c,token)
 
@@ -378,8 +399,9 @@ def sign_in(data,request):
         else:
             c.execute("DELETE FROM auth_attempts WHERE key=?",(attempt_key,))
             c.execute("DELETE FROM sessions WHERE expires<=?",(now(),))
-            token=secrets.token_urlsafe(32)
-            c.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),u["id"],(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=8)).isoformat()))
+            expires=datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=8)
+            token=demo_token(u["id"],expires) if demo_fallback() else secrets.token_urlsafe(32)
+            c.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),u["id"],expires.isoformat()))
     if invalid: fail(401,"Invalid credentials")
     return {"token":token}
 
