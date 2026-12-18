@@ -8,6 +8,8 @@ import os
 import csv
 import secrets
 import re
+import sqlite3
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 import socket
 import subprocess
@@ -33,8 +35,10 @@ class BrowserAcceptance(unittest.TestCase):
         env = os.environ.copy()
         for name in ("DATABASE_URL", "VERCEL"):
             env.pop(name, None)
+        # This path always belongs to this test's temporary loopback server.
+        cls.fixture_db = Path(sandbox.name) / "browser.db"
         env.update(AGRIGROW_DB_BACKEND="sqlite", AGRIGROW_ENV="development",
-                   AGRIGROW_DB=str(Path(sandbox.name) / "browser.db"))
+                   AGRIGROW_DB=str(cls.fixture_db))
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -1435,20 +1439,85 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(manager, staff_name)
         self.expect(manager.locator(".mg-details")).to_contain_text("Active")
 
+        # Seed only this disposable SQLite fixture, not a live database. The
+        # already committed staff events are now older than the legacy 300-row
+        # boundary. The browser must query the full read-only history, not
+        # merely filter a locally cached latest page.
+        with sqlite3.connect(self.fixture_db) as db:
+            db.executemany(
+                "INSERT INTO audit(store_id,actor,entity,ref,action,reason,created) VALUES(?,?,?,?,?,?,?)",
+                [(store_id, manager_name, "Inventory", 100000+i, "Adjusted",
+                  f"QA paging fixture {i}", "2026-06-19T12:00:00Z") for i in range(305)],
+            )
+
+        def event_ids(p):
+            return p.locator('[data-mg-table="audit"] [data-act^="mg-audit:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"
+            )
+
+        def is_history(response):
+            return urlsplit(response.url).path == "/api/v1/audit/history" and response.status == 200
+
         self.go(manager, "Audit", 1024)
-        manager.locator('[data-mg-filter="audit"] select[name="entity"]').select_option(value="User")
-        audit_rows = manager.locator('[data-mg-table="audit"] tbody tr').filter(has_text=f"User #{staff_id}")
+        rows = manager.locator('[data-mg-table="audit"] tbody tr')
+        self.expect(rows).to_have_count(50)
+        first = event_ids(manager)
+        self.assertEqual(first, sorted(first, reverse=True))
+        self.assertEqual(len(set(first)), 50)
+        self.expect(rows.filter(has_text=f"User #{staff_id}")).to_have_count(0)
+        self.expect(manager.locator('[data-mg-filter="audit"] select[name="store_id"]')).to_have_count(0)
+
+        with manager.expect_response(is_history) as older:
+            manager.get_by_role("button", name="Older events", exact=True).click()
+        self.assertEqual(parse_qs(urlsplit(older.value.url).query).get("before_id"), [str(first[-1])])
+        self.ready(manager, "Audit trail")
+        self.expect(rows).to_have_count(50)
+        second = event_ids(manager)
+        self.assertEqual(second, sorted(second, reverse=True))
+        self.assertLess(second[0], first[-1])
+        self.assertFalse(set(first)&set(second))
+        with manager.expect_response(is_history) as newer:
+            manager.get_by_role("button", name="Newer events", exact=True).click()
+        self.assertNotIn("before_id", parse_qs(urlsplit(newer.value.url).query))
+        self.ready(manager, "Audit trail")
+        self.assertEqual(event_ids(manager), first)
+
+        # Editing the form does not silently change applied results.
+        form = manager.locator('[data-mg-filter="audit"]')
+        form.locator('select[name="entity"]').select_option(value="User")
+        self.assertEqual(event_ids(manager), first)
+        with manager.expect_response(is_history) as filtered:
+            form.get_by_role("button", name="Apply filters", exact=True).click()
+        query = parse_qs(urlsplit(filtered.value.url).query)
+        self.assertEqual(query.get("entity"), ["User"])
+        self.assertNotIn("before_id", query)
+        self.assertNotIn("store_id", query)
+        self.ready(manager, "Audit trail")
+        audit_rows = rows.filter(has_text=f"User #{staff_id}")
         self.expect(audit_rows).to_have_count(3)
         self.expect(audit_rows.filter(has_text="Provisioned")).to_have_count(1)
         self.expect(audit_rows.filter(has_text="Disabled")).to_have_count(1)
         self.expect(audit_rows.filter(has_text="Enabled")).to_have_count(1)
-        audit_rows.filter(has_text="Disabled").get_by_role("button", name=re.compile("Audit event")).click()
+        detail_button = audit_rows.filter(has_text="Disabled").get_by_role("button", name=re.compile("Audit event"))
+        detail_id = int(detail_button.get_attribute("data-act").split(":")[1])
+        with manager.expect_response(lambda r: urlsplit(r.url).path == f"/api/v1/audit/history/{detail_id}" and r.status == 200):
+            detail_button.click()
+        self.ready(manager, f"Audit event #{detail_id}")
         self.expect(manager.locator(".mg-details")).to_contain_text("Disabled")
         self.expect(manager.locator(".mg-details")).to_contain_text(manager_name)
-        self.no_page_overflow(manager)
+        manager.reload()
+        self.ready(manager, f"Audit event #{detail_id}")
+        self.expect(manager.locator(".mg-details")).to_contain_text("Disabled")
 
         self.go(other_manager, "Audit", 1024)
         self.expect(other_manager.locator("#main")).not_to_contain_text(f"User #{staff_id}")
+        other_token = other_manager.evaluate("sessionStorage.getItem('agri_token')")
+        denied = other_manager.request.get(self.url + f"/api/v1/audit/history/{detail_id}",
+                                           headers={"Authorization": "Bearer " + other_token})
+        self.assertEqual(denied.status, 404)
+        other_manager.goto(self.url + f"/#/audit-detail/{detail_id}")
+        self.expect(other_manager.locator("#main .workspace-error")).to_be_visible()
+        self.expect(other_manager.locator(".mg-details")).to_have_count(0)
 
         # Store closure invalidates both store membership sessions, never
         # deleting the records; platform audit retains the authorized event.
@@ -1470,7 +1539,15 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(admin, store_name)
         self.expect(admin.locator(".mg-details")).to_contain_text("Active")
         self.go(admin, "Audit", 390)
-        admin.locator('[data-mg-filter="audit"] select[name="store"]').select_option(value=str(store_id))
+        af = admin.locator('[data-mg-filter="audit"]')
+        af.locator('select[name="store_id"]').select_option(value=str(store_id))
+        af.locator('select[name="entity"]').select_option(value="Store")
+        with admin.expect_response(is_history) as scoped:
+            af.get_by_role("button", name="Apply filters", exact=True).click()
+        query = parse_qs(urlsplit(scoped.value.url).query)
+        self.assertEqual(query.get("store_id"), [str(store_id)])
+        self.assertEqual(query.get("entity"), ["Store"])
+        self.ready(admin, "Platform audit")
         audit_rows = admin.locator('[data-mg-table="audit"] tbody tr').filter(has_text=f"Store #{store_id}")
         self.expect(audit_rows).to_have_count(3)
         self.expect(audit_rows.filter(has_text="Created")).to_have_count(1)

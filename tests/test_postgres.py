@@ -392,6 +392,118 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(endpoint,headers=ah,params=[*movement_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
                     self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-05-03"}).status_code,422)
                     self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-W18-5"}).status_code,422)
+                # Audit paging/filtering uses only SELECT on the same audit
+                # table from the restricted runtime role. Seed a sizeable set
+                # through its preexisting INSERT grant (disposable DB only).
+                audit_path="/api/v1/audit/history"
+                audit_day="2050-06-15"
+                audit_early,audit_late=audit_day+"T00:00:00+00:00",audit_day+"T23:59:59.999999+00:00"
+                audit_previous,audit_next="2050-06-14T23:59:59+00:00","2050-06-16T00:00:00+00:00"
+                audit_entity,audit_action="CI history entity","CI history action"
+                audit_reason="CI history !%_\\ literal"
+                audit_actor="CI Audit Actor"
+                with transaction(app.DB,True) as db:
+                    def add_audit(sid,actor,entity,ref,action,reason,created):
+                        return app.insert_id(db,"INSERT INTO audit(store_id,actor,entity,ref,action,reason,created) VALUES(?,?,?,?,?,?,?)",
+                                             (sid,actor,entity,ref,action,reason,created))
+                    history_ids=[add_audit(store,audit_actor,audit_entity,880000+i,audit_action,audit_reason,
+                                           audit_early if i==0 else audit_late) for i in range(305)]
+                    audit_old=add_audit(store,audit_actor,audit_entity,889001,audit_action,audit_reason,audit_previous)
+                    audit_new=add_audit(store,audit_actor,audit_entity,889002,audit_action,audit_reason,audit_next)
+                    similar_id=add_audit(store,audit_actor,audit_entity,889003,audit_action,"CI history !abc literal",audit_early)
+                    add_audit(store,audit_actor,"CI other entity",889004,"CI other action","Different reason",audit_late)
+                    foreign_audit=add_audit(report_stores[1],"CI Foreign Actor","CI foreign entity",889005,"CI foreign action",audit_reason,audit_late)
+                    inactive_audit=add_audit(report_stores[0],"CI Retired Actor","CI retired entity",889006,"CI retired action",audit_reason,audit_early)
+                    platform_audit=add_audit(None,"CI Platform Actor","CI platform entity",889007,"CI platform action",audit_reason,audit_late)
+                audit_filters={"q":"!%_\\","entity":audit_entity,"action":audit_action,"start":audit_day,"end":audit_day}
+
+                def history(headers,query=None):
+                    response=client.get(audit_path,headers=headers,params=query or {})
+                    self.assertEqual(response.status_code,200,response.text)
+                    result=response.json()
+                    self.assertEqual(set(result),{"items","next_before_id","filters","options"})
+                    return result
+
+                first_history=history(active_mh,audit_filters)
+                self.assertEqual(first_history["filters"],{**audit_filters,"store_id":""})
+                fetched=[r["id"] for r in first_history["items"]]
+                self.assertEqual(fetched,history_ids[::-1][:50])
+                self.assertEqual(first_history["options"]["stores"],[])
+                self.assertIn("CI other entity",first_history["options"]["entities"])
+                self.assertIn("CI other action",first_history["options"]["actions"])
+                self.assertNotIn("CI foreign entity",first_history["options"]["entities"])
+                self.assertNotIn("CI foreign action",first_history["options"]["actions"])
+                self.assertNotIn("CI retired entity",first_history["options"]["entities"])
+                self.assertNotIn("CI platform entity",first_history["options"]["entities"])
+                with transaction(app.DB,True) as db:
+                    extra_event=add_audit(store,audit_actor,audit_entity,889008,audit_action,audit_reason,audit_late)
+                cursor=first_history["next_before_id"]
+                self.assertEqual(cursor,fetched[-1])
+                while cursor is not None:
+                    page=history(active_mh,{**audit_filters,"before_id":cursor,"limit":100})
+                    ids=[r["id"] for r in page["items"]]
+                    self.assertTrue(ids and max(ids)<cursor)
+                    self.assertFalse(set(fetched)&set(ids))
+                    fetched.extend(ids)
+                    new_cursor=page["next_before_id"]
+                    self.assertTrue(new_cursor is None or new_cursor==ids[-1]<cursor)
+                    cursor=new_cursor
+                self.assertEqual(fetched,history_ids[::-1])
+                self.assertNotIn(extra_event,fetched)
+                for q in ("AUDIT ACTOR","HiSTorY EnTiTY","HisTory AcTIon","LiTeRAL","889008"):
+                    found=history(active_mh,{"q":q,"start":audit_day,"end":audit_day})
+                    self.assertIn(extra_event,[r["id"] for r in found["items"]])
+                    self.assertTrue(all(r["store_id"]==store for r in found["items"]))
+                self.assertEqual([r["id"] for r in history(active_mh,{"q":"889001","end":"2050-06-14"})["items"]],[audit_old])
+                self.assertEqual([r["id"] for r in history(active_mh,{"q":"889002","start":"2050-06-16"})["items"]],[audit_new])
+                empty=history(active_mh,{"q":"CI Foreign Actor"})
+                self.assertEqual(empty["items"],[])
+                self.assertIsNone(empty["next_before_id"])
+                self.assertEqual(empty["options"],first_history["options"])
+                self.assertEqual(history(ah,{"q":"' OR 1=1 --"})["items"],[])
+                latest=client.get("/api/v1/audit",headers=active_mh)
+                self.assertEqual(latest.status_code,200,latest.text)
+                self.assertEqual(len(latest.json()),300)
+                self.assertTrue(all(r["store_id"]==store for r in latest.json()))
+                self.assertNotIn(history_ids[0],[r["id"] for r in latest.json()])
+                detail=client.get(f"{audit_path}/{history_ids[0]}",headers=active_mh)
+                self.assertEqual(detail.status_code,200,detail.text)
+                self.assertEqual(detail.json(),{"id":history_ids[0],"store_id":store,"actor":audit_actor,
+                                                "entity":audit_entity,"ref":880000,"action":audit_action,
+                                                "reason":audit_reason,"created":audit_early})
+                for sid,audit_id in ((report_stores[1],foreign_audit),(report_stores[0],inactive_audit)):
+                    scoped_history=history(ah,{"store_id":sid,"start":audit_day,"end":audit_day,"q":"!%_\\"})
+                    self.assertEqual(scoped_history["filters"]["store_id"],str(sid))
+                    self.assertEqual([r["id"] for r in scoped_history["items"]],[audit_id])
+                    self.assertIn("CI platform entity",scoped_history["options"]["entities"])
+                    self.assertIn(report_stores[0],scoped_history["options"]["stores"])
+                    self.assertTrue(all(type(x) is int and x>0 for x in scoped_history["options"]["stores"]))
+                    self.assertEqual(client.get(f"{audit_path}/{audit_id}",headers=ah).status_code,200)
+                aggregate=history(ah,{"q":"!%_\\","start":audit_day,"end":audit_day})
+                self.assertTrue({foreign_audit,inactive_audit,platform_audit,extra_event}.issubset(r["id"] for r in aggregate["items"]))
+                self.assertNotIn(similar_id,[r["id"] for r in aggregate["items"]])
+                self.assertEqual(client.get(f"{audit_path}/{platform_audit}",headers=ah).status_code,200)
+                self.assertEqual([r["id"] for r in history(mh2,{"q":"!%_\\","start":audit_day,"end":audit_day})["items"]],[foreign_audit])
+                for headers,id_ in ((active_mh,foreign_audit),(active_mh,inactive_audit),(active_mh,platform_audit),(mh2,history_ids[0])):
+                    self.assertEqual(client.get(f"{audit_path}/{id_}",headers=headers).status_code,404)
+                self.assertEqual(client.get(f"{audit_path}/999999",headers=ah).status_code,404)
+                for endpoint in (audit_path,f"{audit_path}/{history_ids[0]}"):
+                    self.assertEqual(client.get(endpoint).status_code,401)
+                    for headers in (fh,sh):
+                        self.assertEqual(client.get(endpoint,headers=headers).status_code,403)
+                for headers in (active_mh,mh2):
+                    for sid in (store,report_stores[0],report_stores[1],""):
+                        self.assertEqual(client.get(audit_path,headers=headers,params={"store_id":sid}).status_code,403)
+                self.assertEqual(client.get(audit_path,headers=ah,params={"store_id":999999}).status_code,404)
+                for q in ({"before_id":str(2**100)},{"before_id":0},{"limit":101},{"limit":0},{"limit":"1.5"},
+                          {"start":"2050-06-16","end":audit_day},{"start":"2050-W12-2"},{"end":"2050-02-30"},
+                          {"q":"x"*201},{"entity":"x"*101},{"action":"x"*101},{"q":"x\ny"},{"unknown":"x"}):
+                    self.assertEqual(client.get(audit_path,headers=ah,params=q).status_code,422)
+                for key,value in (("q","literal"),("entity",audit_entity),("action",audit_action),("store_id",store),
+                                  ("start",audit_day),("end",audit_day),("limit",5),("before_id",extra_event)):
+                    self.assertEqual(client.get(audit_path,headers=ah,params=[(key,value),(key,value)]).status_code,422)
+                for invalid in ("0","-1","x",str(2**100)):
+                    self.assertEqual(client.get(f"{audit_path}/{invalid}",headers=ah).status_code,422)
                 # Password rotation uses the existing least-privilege grants:
                 # verify current credentials, update only the actor, revoke sessions.
                 fh2=auth("ci-farmer@test.invalid","CI-farmer-test-password")

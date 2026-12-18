@@ -21,6 +21,7 @@ const completed={...order,id:202,status:"Completed",completed_at:date,payment_st
 const store={id:1,name:"QA Store",location:"Bacolod",active:1};
 const account={id:3,name:"QA Staff",email:"staff@example.invalid",role:"staff",store_id:1,active:1};
 const audit={id:701,entity:"Inventory",ref:101,actor:"QA manager",created:date,action:"Adjusted",reason:"QA reason",store_id:1};
+const auditFilterKeys=["q","entity","action","store_id","start","end"];
 const movementRows=[{category:"Seeds",unit:"bag",kind:"Receipt",count:2,inbound:7,outbound:0,net:7},{category:"Seeds",unit:"bag",kind:"Issue",count:1,inbound:0,outbound:3,net:-3},{category:"Historic <unsafe>",unit:"pack <unsafe>",kind:"Adjustment",count:2,inbound:2,outbound:2,net:0}];
 const report={sales:25000,trend:[{date:"2026-12-17",sales:25000,units:2}],inventory:[product],orders:[{status:"Ready",count:1},{status:"Completed",count:1}],procurement:[{status:"Partial",count:1,ordered:5,received:2}],low_stock:1,refreshed_at:date};
 function node(){
@@ -36,7 +37,7 @@ function response(value,status=200){return {ok:status>=200&&status<300,status,js
 async function harness(role){
  const elements=new Map(),storage=new Map(),requests=[];
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
- const fixture={timeoutCheckout:false,movements:movementRows,suppliers:[{...supplier}],stores:[store],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
+ const fixture={timeoutCheckout:false,movements:movementRows,suppliers:[{...supplier}],stores:[store],audits:[audit],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
  async function fetch(url,opts={}){
   const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0],query=Object.fromEntries(new URLSearchParams(String(url).split("?")[1]||""));
   const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body,query});
@@ -72,6 +73,28 @@ async function harness(role){
   if(endpoint==="/reports"){
    const result=response({...report,movements:fixture.movementMissing?undefined:fixture.movements,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
    if(fixture.holdReport){fixture.holdReport=false;return await new Promise(resolve=>fixture.releaseReport=()=>resolve(result));}
+   return result;
+  }
+  if(endpoint==="/audit/history"||endpoint.startsWith("/audit/history/")){
+   if(!["manager","admin"].includes(role))return response({detail:"Access denied"},403);
+   const scoped=fixture.audits.filter(x=>role==="admin"||x.store_id===who.store_id);
+   if(endpoint!=="/audit/history"){
+    const id=Number(endpoint.split("/").at(-1)),row=scoped.find(x=>x.id===id);
+    return row?response(row):response({detail:"Record not found"},404);
+   }
+   if(fixture.failAudit)return response({detail:"Audit unavailable"},503);
+   const filters=Object.fromEntries(auditFilterKeys.map(k=>[k,query[k]||""])),size=Number(query.limit||50);
+   const values=key=>[...new Set(scoped.map(x=>x[key]).filter(x=>x!==null&&x!==undefined))].sort();
+   const options={entities:values("entity"),actions:values("action"),stores:role==="admin"?values("store_id"):[]};
+   const sorted=scoped.filter(x=>
+    (!filters.q||["actor","entity","action","reason","ref"].some(k=>String(x[k]??"").toLowerCase().includes(filters.q.toLowerCase())))&&
+    (!filters.entity||x.entity===filters.entity)&&(!filters.action||x.action===filters.action)&&
+    (!filters.store_id||String(x.store_id)===filters.store_id)&&(!filters.start||x.created.slice(0,10)>=filters.start)&&
+    (!filters.end||x.created.slice(0,10)<=filters.end)&&(!query.before_id||x.id<Number(query.before_id))).sort((a,b)=>b.id-a.id);
+   const items=sorted.slice(0,size);
+   const result=response({items:fixture.invalidAudit?undefined:items,next_before_id:sorted.length>size?items.at(-1).id:null,
+    filters:fixture.wrongAuditEcho?{...filters,q:"wrong"}:filters,options});
+   if(fixture.holdAudit){fixture.holdAudit=false;return await new Promise(resolve=>fixture.releaseAudit=()=>resolve(result));}
    return result;
   }
   if(endpoint==="/admin/stores"&&fixture.storeListFailure)return response({detail:"Service unavailable"},503);
@@ -690,4 +713,90 @@ test("movement CSV shares one export lock, uses applied filters, and discards ob
  const staff=await harness("staff");
  await assert.rejects(staff.action("bi-movements-export"),/unavailable for your role/);
  assert.equal(staff.requests.filter(r=>r.endpoint==="/reports/export/movements").length,0);
+});
+
+
+test("audit history uses scoped server pages, applied filters and direct historical detail",async()=>{
+ const h=await harness("manager");
+ h.fixture.audits=[audit,...Array.from({length:55},(_,i)=>({...audit,id:800+i,ref:1000+i,reason:"Paging <unsafe>"})),
+  {...audit,id:999,store_id:2,actor:"Other store private",reason:"Other tenant"}];
+ const first=await h.render("Audit");
+ assert.match(first,/Page 1 · 50 records on this page/);
+ assert.match(first,/Paging &lt;unsafe&gt;/);
+ assert.doesNotMatch(first,/Other store private|name="store_id"|data-act="mg-audit:701"/);
+ assert.match(first,/Older events/);
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/audit/history").at(-1).query,{limit:"50"});
+ const older=await h.action("mg-audit-older");
+ assert.match(older,/Page 2 · 6 records on this page/);
+ assert.match(older,/data-act="mg-audit:701"/);
+ assert.match(older,/Newer events/);
+ assert.doesNotMatch(older,/data-act="mg-audit:854"|data-act="mg-audit-older"/);
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/audit/history").at(-1).query,{limit:"50",before_id:"805"});
+ await h.action("mg-audit-newer");
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/audit/history").at(-1).query,{limit:"50"});
+ // Move away from newest again: applying a filter must clear the cursor.
+ await h.action("mg-audit-older");
+ await h.run('mgAuditApply({q:" QA reason ",entity:"Inventory",action:"Adjusted",start:"2026-12-17",end:"2026-12-17"})');
+ assert.match(h.context.lastMarkup,/Page 1 · 1 record on this page/);
+ assert.match(h.context.lastMarkup,/data-act="mg-audit:701"/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="mg-audit-older"|data-act="mg-audit-newer"|name="store_id"/);
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/audit/history").at(-1).query,
+  {limit:"50",q:"QA reason",entity:"Inventory",action:"Adjusted",start:"2026-12-17",end:"2026-12-17"});
+ const detail=await h.action("mg-audit:701");
+ assert.match(detail,/Audit event #701/);
+ assert.match(detail,/QA reason/);
+ assert.equal(h.requests.at(-1).endpoint,"/audit/history/701");
+ assert.equal(h.run("routePath()"),"#/audit-detail/701");
+ assert.equal(h.run('applyRoute("#/audit-detail/701")'),true);
+ assert.match(await h.render("Audit detail"),/Audit event #701/);
+ await h.render("Audit");
+ await assert.rejects(h.run('mgAuditApply({store_id:"2"})'),/scope is fixed/);
+ await assert.rejects(h.run('mgAuditApply({start:"2026-12-18",end:"2026-12-01"})'),/date range/);
+ await h.action("mg-clear:audit");
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/audit/history").at(-1).query,{limit:"50"});
+ assert.equal(h.requests.filter(r=>r.endpoint==="/audit").length,0,"New audit UI must never request the legacy recent-300 list");
+ const staff=await harness("staff");
+ await assert.rejects(staff.render("Audit"),/Audit access/);
+ assert.equal(staff.run('applyRoute("#/audit-detail/701")'),false);
+ assert.equal(staff.requests.filter(r=>r.endpoint.startsWith("/audit/")).length,0);
+});
+
+test("audit admin filters, stale responses and missing or failed pages remain honest",async()=>{
+ const h=await harness("admin");
+ h.fixture.audits=[audit,{...audit,id:702,store_id:2,actor:"Other QA <unsafe>",reason:"Historical %_ reason"},
+  {...audit,id:703,store_id:null,entity:"User",action:"Password changed",reason:"Platform event"}];
+ let page=await h.render("Audit");
+ assert.match(page,/name="store_id"/);
+ assert.match(page,/<option value="2"/);
+ assert.match(page,/Platform event/);
+ await h.run('mgAuditApply({store_id:"2",q:"%_"})');
+ assert.match(h.context.lastMarkup,/Other QA &lt;unsafe&gt;/);
+ assert.doesNotMatch(h.context.lastMarkup,/Platform event|data-act="mg-audit:701"/);
+ assert.deepEqual(h.requests.at(-1).query,{limit:"50",q:"%_",store_id:"2"});
+ await h.run('mgAuditApply({q:"nothing"})');
+ assert.match(h.context.lastMarkup,/No matching audit events/);
+ h.fixture.wrongAuditEcho=true;
+ page=await h.render("Audit");
+ assert.match(page,/invalid or mismatched audit page/);
+ assert.doesNotMatch(page,/No matching audit events|data-act="mg-audit:/);
+ h.fixture.wrongAuditEcho=false;h.fixture.invalidAudit=true;
+ assert.match(await h.render("Audit"),/Could not load audit history/);
+ h.fixture.invalidAudit=false;h.fixture.failAudit=true;
+ page=await h.render("Audit");
+ assert.match(page,/Could not load audit history: Audit unavailable/);
+ assert.doesNotMatch(page,/No matching audit events|data-act="mg-audit:/);
+ h.fixture.failAudit=false;
+
+ // Older asynchronous report must not repopulate the active cursor/options.
+ h.fixture.holdAudit=true;
+ const obsolete=h.run('mgAuditApply({store_id:"1"})');
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseAudit,"function");
+ await h.run('mgAuditApply({store_id:"2"})');
+ const latest=JSON.parse(h.run("JSON.stringify(mgAuditState().loaded)"));
+ h.fixture.releaseAudit();await obsolete;
+ assert.deepEqual(JSON.parse(h.run("JSON.stringify(mgAuditState().loaded)")),latest);
+ assert.equal(h.run("mgAuditState().filters.store_id"),"2");
+ await h.action("mg-audit-refresh");
+ assert.deepEqual(h.requests.at(-1).query,{limit:"50",store_id:"2"});
 });

@@ -471,6 +471,144 @@ class SecurityRegressions(unittest.TestCase):
             for invalid_range in ({"start": "2042-05-03", "end": day}, {"start": "2042-W18-5"}):
                 self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
+    def test_audit_history_pages_filters_and_detail_are_scoped(self):
+        # Synthetic audit records in the temporary DB only. More than 300
+        # records exercise history that the backward-compatible list omits.
+        path = "/audit/history"
+        day = "2050-06-15"
+        early, late = day + "T00:00:00+00:00", day + "T23:59:59.999999+00:00"
+        prior, following = "2050-06-14T23:59:59.999999+00:00", "2050-06-16T00:00:00+00:00"
+        entity, action = "QA Audit History inventory", "QA Audit History adjustment"
+        actor, reason = "QA History Actor", "QA history %_\\ literal"
+        bulk = []
+        with app.db(True) as c:
+            inactive = app.insert_id(c, "INSERT INTO stores(name,location,active) VALUES(?,?,?)",
+                                     ("QA inactive audit store", "Synthetic", 0))
+            def event(sid, who, what, ref, act, why, when):
+                return app.insert_id(c, "INSERT INTO audit(store_id,actor,entity,ref,action,reason,created) VALUES(?,?,?,?,?,?,?)",
+                                     (sid, who, what, ref, act, why, when))
+            for i in range(325):
+                bulk.append(event(1, actor, entity, 750000+i, action, reason, early if i == 0 else late))
+            older = event(1, actor, entity, 780001, action, reason, prior)
+            newer = event(1, actor, entity, 780002, action, reason, following)
+            # Wildcards must remain literal; the similar reason is not a match.
+            similar = event(1, actor, entity, 780003, action, "QA history ABC literal", early)
+            different = event(1, actor, "QA distinct entity", 780004, "QA distinct action", "Other reason", early)
+            foreign = event(2, "QA Foreign Actor", "QA foreign entity", 780005, "QA foreign action", reason, late)
+            retired = event(inactive, "QA Retired Actor", "QA retired entity", 780006, "QA retired action", reason, early)
+            platform = event(None, "QA Platform Actor", "QA platform entity", 780007, "QA platform action", reason, late)
+
+        def result(role, params=None):
+            response = self.get(path, role, params=params or {})
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual(set(body), {"items", "next_before_id", "filters", "options"})
+            self.assertEqual(set(body["filters"]), {"q", "entity", "action", "store_id", "start", "end"})
+            self.assertEqual(set(body["options"]), {"entities", "actions", "stores"})
+            self.assertTrue(all(type(sid) is int and sid > 0 for sid in body["options"]["stores"]))
+            return body
+
+        # A fixed set of matching rows, notwithstanding records inserted between
+        # pages. The cursor is exclusive, so there must be no overlap.
+        filters = {"q": "%_\\", "entity": entity, "action": action, "start": day, "end": day}
+        first = result("manager", filters)
+        self.assertEqual(first["filters"], {**filters, "store_id": ""})
+        self.assertEqual([row["id"] for row in first["items"]], list(reversed(bulk))[:50])
+        self.assertEqual(first["next_before_id"], first["items"][-1]["id"])
+        self.assertIn(entity, first["options"]["entities"])
+        self.assertIn("QA distinct entity", first["options"]["entities"])
+        self.assertIn("QA distinct action", first["options"]["actions"])
+        self.assertNotIn("QA foreign entity", first["options"]["entities"])
+        self.assertNotIn("QA foreign action", first["options"]["actions"])
+        self.assertNotIn("QA retired entity", first["options"]["entities"])
+        self.assertNotIn("QA platform entity", first["options"]["entities"])
+        self.assertEqual(first["options"]["stores"], [])
+        with app.db(True) as c:
+            intervening = event(1, actor, entity, 780008, action, reason, late)
+        got = [row["id"] for row in first["items"]]
+        cursor = first["next_before_id"]
+        while cursor is not None:
+            page = result("manager", {**filters, "limit": 100, "before_id": cursor})
+            ids = [row["id"] for row in page["items"]]
+            self.assertTrue(ids and max(ids) < cursor)
+            self.assertEqual(ids, sorted(ids, reverse=True))
+            self.assertEqual(len(ids), len(set(ids)))
+            self.assertFalse(set(got) & set(ids))
+            got.extend(ids)
+            new_cursor = page["next_before_id"]
+            self.assertTrue(new_cursor is None or new_cursor == ids[-1] < cursor)
+            cursor = new_cursor
+        self.assertEqual(got, list(reversed(bulk)))
+        self.assertNotIn(intervening, got)
+
+        # Both dates are inclusive and q is a case-insensitive literal substring
+        # across each field (including the numeric reference).
+        for needle in ("HISTory AcTOR", "HISTORY INVENTORY", "HisTory AdjuSTment", "LiTeRaL", "780008"):
+            found = result("manager", {"q": needle, "start": day, "end": day, "limit": 100})
+            self.assertIn(intervening, [row["id"] for row in found["items"]])
+            self.assertTrue(all(row["store_id"] == 1 for row in found["items"]))
+        self.assertEqual([x["id"] for x in result("manager", {"q": "780001", "end": "2050-06-14"})["items"]], [older])
+        self.assertEqual([x["id"] for x in result("manager", {"q": "780002", "start": "2050-06-16"})["items"]], [newer])
+        empty = result("manager", {"q": "QA Foreign Actor"})
+        self.assertEqual(empty["items"], [])
+        self.assertIsNone(empty["next_before_id"])
+        self.assertEqual(empty["options"], first["options"])
+        self.assertEqual(result("admin", {"q": "' OR 1=1 --"})["items"], [])
+
+        # The old list and direct detail have different purposes: detail can
+        # reach a historical event absent from the latest-300 list.
+        legacy = self.get("/audit", "manager")
+        self.assertEqual(legacy.status_code, 200, legacy.text)
+        self.assertEqual(len(legacy.json()), 300)
+        self.assertTrue(all(row["store_id"] == 1 for row in legacy.json()))
+        self.assertNotIn(bulk[0], [row["id"] for row in legacy.json()])
+        detail = self.get(f"{path}/{bulk[0]}", "manager")
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(detail.json(), {"id": bulk[0], "store_id": 1, "actor": actor, "entity": entity,
+                                         "ref": 750000, "action": action, "reason": reason, "created": early})
+
+        # Platform admins retain existing aggregate visibility and may narrow
+        # to a known store, including one that is inactive; managers cannot
+        # override their session scope even with their own store's ID.
+        for sid, event_id in ((2, foreign), (inactive, retired)):
+            scoped = result("admin", {"store_id": sid, "q": "%_\\", "start": day, "end": day})
+            self.assertEqual(scoped["filters"]["store_id"], str(sid))
+            self.assertEqual([x["id"] for x in scoped["items"]], [event_id])
+            self.assertIn("QA platform entity", scoped["options"]["entities"])
+            self.assertIn(inactive, scoped["options"]["stores"])
+            self.assertEqual(self.get(f"{path}/{event_id}", "admin").status_code, 200)
+        aggregate = result("admin", {"q": "%_\\", "start": day, "end": day})
+        self.assertTrue({intervening, foreign, retired, platform}.issubset(row["id"] for row in aggregate["items"]))
+        self.assertNotIn(similar, [x["id"] for x in aggregate["items"]])
+        self.assertEqual(self.get(f"{path}/{platform}", "admin").status_code, 200)
+        self.assertEqual(result("manager2", {"q": "%_\\", "start": day, "end": day})["items"][0]["id"], foreign)
+        for role, hidden in (("manager", foreign), ("manager", platform), ("manager", retired), ("manager2", bulk[0])):
+            self.assertEqual(self.get(f"{path}/{hidden}", role).status_code, 404)
+        self.assertEqual(self.get(f"{path}/999999", "admin").status_code, 404)
+        for role in ("manager", "manager2"):
+            for sid in (1, 2, inactive, ""):
+                self.assertEqual(self.get(path, role, params={"store_id": sid}).status_code, 403)
+        self.assertEqual(self.get(path, "admin", params={"store_id": 999999}).status_code, 404)
+        for endpoint in (path, f"{path}/{bulk[0]}"):
+            self.assertEqual(self.get(endpoint).status_code, 401)
+            for role in ("staff", "farmer", "farmer2"):
+                self.assertEqual(self.get(endpoint, role).status_code, 403)
+
+        for key, invalid in (("limit", "0"), ("limit", "101"), ("limit", "1.5"),
+                             ("before_id", "-1"), ("before_id", "x"), ("before_id", str(2**100)),
+                             ("store_id", "0"), ("store_id", "1 OR 1=1"),
+                             ("start", "2050-02-30"), ("end", "2050-W05-1"),
+                             ("q", "q"*201), ("entity", "e"*101), ("action", "a"*101),
+                             ("q", "x\x00y"), ("q", "x\ny"), ("unknown", "filter")):
+            with self.subTest(key=key, invalid=invalid):
+                self.assertEqual(self.get(path, "admin", params={key: invalid}).status_code, 422)
+        for key, value in (("q", "literal"), ("entity", entity), ("action", action), ("store_id", "1"),
+                           ("start", day), ("end", day), ("limit", "10"), ("before_id", str(intervening))):
+            self.assertEqual(self.get(path, "admin", params=[(key, value), (key, value)]).status_code, 422)
+        self.assertEqual(self.get(path, "admin", params={"start": "2050-06-16", "end": day}).status_code, 422)
+        for invalid in ("0", "-1", "x", str(2**100)):
+            self.assertEqual(self.get(f"{path}/{invalid}", "admin").status_code, 422)
+
     def test_bound_parameters_not_sql_interpolation(self):
         result = self.get("/listings", "farmer", params={"q": "' OR 1=1 --"})
         self.assertEqual(result.status_code, 200)
