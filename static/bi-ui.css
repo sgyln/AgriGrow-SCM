@@ -19,6 +19,9 @@
 .bi-range-buttons{display:flex;flex-wrap:wrap;gap:7px}
 .bi-range-buttons button{font-size:13px;padding:8px 11px;min-height:40px}
 .bi-filters{display:grid;grid-template-columns:repeat(3,minmax(130px,1fr)) auto;align-items:end;gap:10px}
+.bi-filters-admin{grid-template-columns:repeat(4,minmax(0,1fr)) auto}
+.bi-filters .field,.bi-scope-bar>div:first-child{min-width:0;overflow-wrap:anywhere}
+.bi-filters select{min-width:0;max-width:100%}
 .bi-filter-card .error{margin-bottom:0}
 .bi-grid-panels{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:16px}
 .bi-grid-panels>.card,.bi-page>.card{min-width:0}

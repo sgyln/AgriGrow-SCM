@@ -12,13 +12,31 @@ const biSum=(items,field)=>biArray(items).reduce((total,item)=>total+(Number(ite
 const biPct=(part,total)=>total>0?Math.min(100,Math.max(0,Number(part)/Number(total)*100)):0;
 const biPercent=(part,total)=>total>0?new Intl.NumberFormat("en-PH",{maximumFractionDigits:1}).format(biPct(part,total))+"%":"—";
 const biRangeLabel=f=>f.start==="2000-01-01"&&f.end==="2099-12-31"?"All recorded dates":f.start+" – "+f.end;
-const biScope=()=>user.role==="admin"?"All stores (aggregate)":"Your store · "+(user.store_name||"Store "+user.store_id);
+// A selected store is an administrator-only query filter; managers remain
+// implicitly scoped by their authenticated membership on the server.
+function biStoreFilter(filters,value){
+ if(user.role!=="admin"||value===null||value===undefined||value==="")return filters;
+ const id=Number(value);
+ if(!/^[1-9]\d*$/.test(String(value))||!Number.isSafeInteger(id))throw Error("Select a valid store.");
+ return {...filters,store_id:id};
+}
+const biStoreDirectory=value=>Array.isArray(value)&&value.every(x=>x&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.name==="string"&&[0,1].includes(x.active))?value:null;
+const biStoreLabel=store=>store.name+" (#"+store.id+")"+(store.active?"":" · Inactive");
+function biScope(filters,stores=null){
+ if(user.role!=="admin")return "Your store · "+(user.store_name||"Store "+user.store_id);
+ if(filters.store_id==null)return "All stores (aggregate)";
+ const selected=biArray(stores).find(x=>x.id===filters.store_id);
+ return selected?"Store · "+biStoreLabel(selected):"Store #"+filters.store_id+" (name unavailable)";
+}
 const biNowLabel=iso=>iso&&!Number.isNaN(Date.parse(iso))?new Date(iso).toLocaleString("en-PH",{timeZone:"Asia/Manila",dateStyle:"medium",timeStyle:"short"})+" PHT":"Refresh time unavailable";
 const biStockStatus=x=>Number(x.available)<=0?"Out of stock":Number(x.available)<=Number(x.threshold)?"Low stock":"In stock";
 const biSections=()=>state.biTab&&biTabs.some(([id])=>id===state.biTab)?state.biTab:"sales";
 const biActions=()=>user.role==="manager";
-const biSameFilters=(a,b)=>!!a&&!!b&&["start","end","category"].every(k=>a[k]===b[k]);
-const biReportReady=()=>page==="Reports"&&["manager","admin"].includes(user?.role)&&state.biReportVersion===renderId&&!!state.report&&biSameFilters(state.report,state.filters);
+const biSameFilters=(a,b)=>!!a&&!!b&&["start","end","category"].every(k=>a[k]===b[k])&&(a.store_id??null)===(b.store_id??null);
+// Reject a missing echo or any scope mismatch instead of silently presenting
+// aggregate results under a selected-store label (or vice versa).
+const biReportMatches=(r,f)=>biSameFilters(r,f)&&r.store_id===(f.store_id??null);
+const biReportReady=()=>page==="Reports"&&["manager","admin"].includes(user?.role)&&state.biReportVersion===renderId&&!!state.report&&biReportMatches(state.report,state.filters);
 const biExportBusy=()=>state.biExportRequest?.version===renderId;
 
 function biRange(kind,category=""){
@@ -117,22 +135,29 @@ function biPurchasePanel(r,compact=false){
    <p class="bi-note">Units combine recorded listing units without pack or weight conversion. Acceptance is measured against ordered quantity, not a supplier performance score.</p>`:biEmpty("No matching purchase orders","No purchase orders match the selected date range and category.")} 
  </section>`;
 }
-function biReportHeader(r,f){
+function biReportHeader(r,f,stores){
  const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...(state.biCategories||[]),...biArray(r.inventory).map(x=>x.category),...(f.category?[f.category]:[])].filter(Boolean))].sort();
  state.biCategories=categories;
+ const admin=user.role==="admin";
+ const storeOptions=[["","All stores (aggregate)"],...biArray(stores).map(x=>[x.id,biStoreLabel(x)])];
+ // The selected ID was echoed by the report API. Retain it without inventing
+ // its name if the independent directory request failed or changed.
+ if(admin&&f.store_id!=null&&!biArray(stores).some(x=>x.id===f.store_id))storeOptions.push([f.store_id,"Store #"+f.store_id+" (name unavailable)"]);
+ const storeSelector=admin?select("Store","store_id",storeOptions,f.store_id??""):"";
  return `<form class="card bi-filter-card" id="biReportFilters">
   <div class="bi-section-head"><div><h2>Report filters</h2><p>Transaction dates follow UTC calendar days. Inventory remains current.</p></div><div class="bi-range-buttons">${btn("Last 7 days","bi-range:week","secondary")}${btn("Last 30 days","bi-range:month30","secondary")}${btn("This month","bi-range:month","secondary")}${btn("All dates","bi-range:all","secondary")}</div></div>
-  <div class="bi-filters">${field("Start date","start","date",f.start,"required")}${field("End date","end","date",f.end,"required")}${select("Category","category",[["","All categories"],...categories],f.category)}<button type="submit">Apply filters</button></div>
+  <div class="bi-filters${admin?" bi-filters-admin":""}">${field("Start date","start","date",f.start,"required")}${field("End date","end","date",f.end,"required")}${select("Category","category",[["","All categories"],...categories],f.category)}${storeSelector}<button type="submit">Apply filters</button></div>
+  ${admin&&stores===null?'<p class="bi-note" role="status">Store list unavailable. Refresh to see available stores.</p>':admin&&stores.length===0?'<p class="bi-note" role="status">No registered stores found.</p>':""}
   <p id="biFilterError" class="error" role="alert"></p>
  </form>
- <div class="bi-scope-bar"><div><strong>${e(biScope())}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>`;
+ <div class="bi-scope-bar"><div><strong>${e(biScope(f,stores))}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>`;
 }
 function biReportSection(r,active){return active==="sales"?biSalesPanel(r):active==="orders"?biOrderPanel(r):active==="inventory"?biInventoryPanel(r):biPurchasePanel(r);}
-function biReportView(r,f){
+function biReportView(r,f,stores){
  const active=biSections();
  const tabs=biTabs.map(([id,label])=>`<button class="bi-tab" data-act="bi-tab:${id}" type="button" aria-pressed="${id===active}">${e(label)}</button>`).join("");
  return title("Business intelligence","Analyze sales, order fulfillment, inventory and procurement from transaction records.",'<button type="button" class="secondary" data-act="export" '+(biExportBusy()?"disabled":"")+'>Export sales CSV</button>')+
-  `<div class="bi-page">${biReportHeader(r,f)}<p id="biExportStatus" class="bi-note" role="status">CSV export uses applied filters, not unsubmitted edits, and fetches current sales data.</p>${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
+  `<div class="bi-page">${biReportHeader(r,f,stores)}<p id="biExportStatus" class="bi-note" role="status">CSV export uses applied filters, not unsubmitted edits, and fetches current sales data.</p>${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
   <p class="bi-note">Stock accuracy, historical stockout rates, delivery service levels, supplier lead-time performance and forecasts require additional verified records. These metrics are not calculated here.</p></div>`;
 }
 function biOverviewView(r,f,orders,stores){
@@ -148,7 +173,7 @@ function biOverviewView(r,f,orders,stores){
    ${table(["Reference","Created","Status","Payment","Total","Action"],orders.slice(0,5).map(x=>[e(orderRef(x.id)),date(x.created),pill(x.status),pill(x.payment_status),money(x.total),btn("View","order:"+x.id,"secondary","View "+orderRef(x.id))]))}`:biEmpty("No store orders","New farmer orders will appear here when placed.")}</section>`;
  }
  return title(admin?"Platform overview":"Store overview",admin?"Aggregate performance across the supply chain.":"Monitor daily operations and supply chain performance.",btn("Explore reports","bi-open:sales","secondary"))+
-  `<div class="bi-page"><div class="bi-scope-bar"><div><strong>${e(biScope())}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>
+  `<div class="bi-page"><div class="bi-scope-bar"><div><strong>${e(biScope(f,stores))}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>
   ${biSummary(r)}
   <div class="bi-grid-panels"><section class="card">${biHead("Net sales trend","Daily net sales by UTC completion date.",btn("View sales report","bi-open:sales","secondary"))}${biSalesBars(r,8)}</section>${biOrderPanel(r,true)}</div>
   <div class="bi-grid-panels">${biInventoryPanel(r,true)}${biPurchasePanel(r,true)}</div>
@@ -159,22 +184,23 @@ async function biScreen(){
  if(!user||!["manager","admin"].includes(user.role)||!["Reports","Overview"].includes(page))return null;
  const currentPage=page,currentState=state,currentUser=user,version=renderId;
  const current=()=>currentState===state&&currentUser===user&&page===currentPage&&renderId===version;
- const filters=currentPage==="Reports"?{...(state.biRequestedFilters||biDefaultFilters())}:biDefaultFilters();
+ const requested=currentPage==="Reports"?(state.biRequestedFilters||biDefaultFilters()):biDefaultFilters();
+ const filters=biStoreFilter({start:requested.start,end:requested.end,category:requested.category},requested.store_id);
  const query="/reports?"+new URLSearchParams(filters);
  if(currentPage==="Overview"){
   // The aggregate report is essential; store queue or store administration
   // is supplemental, so an independent failure is not represented as zero.
   const [report,extra]=await Promise.all([api(query),api(user.role==="manager"?"/orders":"/admin/stores").then(biArray).catch(()=>null)]);
   if(!current())return "";
-  if(!biSameFilters(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
+  if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
   state.biOverviewFilters=filters;
   return biOverviewView(report,filters,user.role==="manager"?extra:null,user.role==="admin"?extra:null);
  }
- const report=await api(query);
+ const [report,stores]=await Promise.all([api(query),user.role==="admin"?api("/admin/stores").then(biStoreDirectory).catch(()=>null):Promise.resolve(null)]);
  if(!current())return "";
- if(!biSameFilters(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
+ if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
  state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
- return biReportView(report,filters);
+ return biReportView(report,filters,stores);
 }
 function biSwitchTab(val){
  if(!biReportReady())return false;
@@ -223,8 +249,9 @@ async function biAction(op,val,other){
  }
  if(page!=="Reports")return false;
  if(!["week","month30","month","all"].includes(val))throw Error("Unknown report period.");
- const category=document.querySelector("#biReportFilters [name=category]")?.value||"";
- state.biRequestedFilters=biRange(val,category);
+ const category=document.querySelector("#biReportFilters [name=category]")?.value??state.filters?.category??"";
+ const storeId=document.querySelector("#biReportFilters [name=store_id]")?.value??state.filters?.store_id;
+ state.biRequestedFilters=biStoreFilter(biRange(val,category),storeId);
  await render(true);return true;
 }
 function biBind(){
@@ -235,7 +262,9 @@ function biBind(){
    ev.preventDefault();
    const filters=Object.fromEntries(new FormData(form)),error=form.querySelector("#biFilterError");
    if(!form.reportValidity()||filters.start>filters.end){error.textContent="Start date must be on or before the end date.";return;}
-   state.biRequestedFilters={start:filters.start,end:filters.end,category:filters.category};await render(true);
+   try{state.biRequestedFilters=biStoreFilter({start:filters.start,end:filters.end,category:filters.category},filters.store_id);}
+   catch(err){error.textContent=err.message;return;}
+   await render(true);
   };
  }
  biBindInventory();
