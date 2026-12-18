@@ -1572,3 +1572,132 @@ class BrowserAcceptance(unittest.TestCase):
         page.keyboard.press("Enter")
         self.expect(page.locator("#main")).to_be_focused()
         self.assertEqual(page.evaluate("location.hash"), prior_hash)
+
+    def test_workspace_shell_breakpoint_focus_and_role_navigation(self):
+        """Resize without leaving keyboard focus in a hidden drawer or trigger."""
+        role_pages = {
+            "manager": ["Overview", "Inventory", "Catalog", "Stock alerts", "Orders",
+                        "Suppliers", "Purchase orders", "Reports", "Audit",
+                        "Adjustment review", "Store settings", "Staff", "Notifications", "Account"],
+            "staff": ["Overview", "Inventory", "Stock alerts", "Orders",
+                      "Purchase orders", "Notifications", "Account"],
+            "admin": ["Overview", "Stores", "Users", "Reports", "Audit",
+                      "Notifications", "Account"],
+        }
+        for role, allowed in role_pages.items():
+            with self.subTest(role=role):
+                page = self.start_role(role, 390)
+                sidebar = page.locator("#sidebar")
+                toggle = page.locator('[data-act="menu"]')
+                active = sidebar.locator('[aria-current="page"]')
+                close = sidebar.locator(".drawer-close")
+                nav_buttons = sidebar.locator('button[data-act^="nav:"]')
+                original_route = page.evaluate("location.hash")
+                expected_actions = ["nav:" + name for name in allowed]
+                self.assertEqual(nav_buttons.evaluate_all(
+                    "(buttons) => buttons.map(button => button.dataset.act)"), expected_actions)
+                self.expect(sidebar).to_be_hidden()
+                self.expect(toggle).to_have_attribute("aria-expanded", "false")
+                scope = page.locator(".topbar .scope-label")
+                self.expect(scope).to_be_visible()
+                self.expect(scope).to_have_text("Platform" if role == "admin" else "AgriGrow Bacolod")
+
+                # Keyboard opens the mobile drawer and the close button becomes
+                # its first focus stop. The workspace is inert until closure.
+                toggle.focus()
+                page.keyboard.press("Enter")
+                self.expect(close).to_be_focused()
+                self.expect(sidebar).to_have_attribute("aria-modal", "true")
+                self.assertTrue(page.locator(".content").evaluate("(el) => el.inert"))
+                page.keyboard.press("Shift+Tab")
+                self.expect(sidebar.get_by_role("button", name="Sign out")).to_be_focused()
+                page.keyboard.press("Tab")
+                self.expect(close).to_be_focused()
+                self.no_page_overflow(page)
+
+                # The open drawer becomes the persistent sidebar. A disappearing
+                # close control must transfer focus to the active desktop item.
+                page.set_viewport_size({"width": 1440, "height": 900})
+                self.expect(toggle).to_be_hidden()
+                self.expect(sidebar).to_be_visible()
+                self.expect(active).to_be_focused()
+                self.expect(sidebar).not_to_have_attribute("aria-modal", "true")
+                self.expect(toggle).to_have_attribute("aria-expanded", "false")
+                self.assertFalse(page.locator(".content").evaluate("(el) => el.inert"))
+                self.assertFalse(page.locator(".skip-link").evaluate("(el) => el.inert"))
+                self.assertEqual(page.evaluate("location.hash"), original_route)
+                self.assertAlmostEqual(sidebar.bounding_box()["width"], 260, delta=1)
+                rgb = sidebar.evaluate("(el) => getComputedStyle(el).backgroundColor")
+                channels = [int(x) for x in re.findall(r"\d+", rgb)[:3]]
+                self.assertEqual(len(channels), 3)
+                self.assertGreater(min(channels), 220, "Expected a light desktop sidebar")
+                self.no_page_overflow(page)
+
+                # A focused noncurrent desktop nav item must not disappear into
+                # a closed mobile drawer. Reopen via keyboard; Escape returns focus.
+                sidebar.locator('[data-act="nav:Account"]').focus()
+                page.set_viewport_size({"width": 768, "height": 900})
+                self.expect(sidebar).to_be_hidden()
+                self.expect(toggle).to_be_focused()
+                page.keyboard.press("Enter")
+                self.expect(close).to_be_focused()
+                page.keyboard.press("Escape")
+                self.expect(toggle).to_be_focused()
+                self.expect(sidebar).to_be_hidden()
+                self.expect(toggle).to_have_attribute("aria-expanded", "false")
+                self.no_page_overflow(page)
+
+                # Even a closed mobile navigation trigger disappears on desktop.
+                page.set_viewport_size({"width": 1024, "height": 900})
+                self.expect(active).to_be_focused()
+                self.expect(toggle).to_be_hidden()
+                self.assertEqual(page.evaluate("location.hash"), original_route)
+                self.assertEqual(nav_buttons.evaluate_all(
+                    "(buttons) => buttons.map(button => button.dataset.act)"), expected_actions)
+                self.no_page_overflow(page)
+
+                # Neither a breakpoint transition nor the narrowed desktop
+                # layout should steal content focus or lose the scope label.
+                main = page.locator("#main")
+                main.focus()
+                for width in (851, 390, 1440):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    self.expect(main).to_be_focused()
+                    self.expect(scope).to_be_visible()
+                    self.assertEqual(page.evaluate("location.hash"), original_route)
+                    self.no_page_overflow(page)
+
+    def test_farmer_shell_breakpoint_focus_continuity(self):
+        page = self.start_role("farmer", 360)
+        desktop = page.locator(".farmer-desktop-nav")
+        mobile = page.locator(".farmer-bottom-nav")
+        allowed = {"nav:Browse", "nav:Cart", "nav:Orders", "nav:Notifications", "nav:Account"}
+        route = page.evaluate("location.hash")
+        for nav in (desktop, mobile):
+            self.assertEqual(set(nav.locator('button[data-act^="nav:"]').evaluate_all(
+                "(buttons) => buttons.map(button => button.dataset.act)")), allowed)
+        self.expect(desktop).to_be_hidden()
+        self.expect(mobile).to_be_visible()
+
+        # Focus a noncurrent destination without activating it. Preserve both
+        # the focused action and current route when switching navigation layouts.
+        mobile_order = mobile.locator('[data-act="nav:Orders"]')
+        desktop_order = desktop.locator('[data-act="nav:Orders"]')
+        mobile_order.focus()
+        page.set_viewport_size({"width": 1440, "height": 900})
+        self.expect(mobile).to_be_hidden()
+        self.expect(desktop_order).to_be_focused()
+        self.expect(desktop.locator('[data-act="nav:Browse"]')).to_have_attribute("aria-current", "page")
+        self.assertEqual(page.evaluate("location.hash"), route)
+        self.no_page_overflow(page)
+
+        page.set_viewport_size({"width": 390, "height": 900})
+        self.expect(desktop).to_be_hidden()
+        self.expect(mobile_order).to_be_focused()
+        self.expect(mobile.locator('[data-act="nav:Browse"]')).to_have_attribute("aria-current", "page")
+        self.assertEqual(page.evaluate("location.hash"), route)
+        self.no_page_overflow(page)
+        page.keyboard.press("Enter")
+        self.ready(page, "Order history")
+        self.expect(mobile.locator('[data-act="nav:Orders"]')).to_have_attribute("aria-current", "page")
+        self.assertNotEqual(page.evaluate("location.hash"), route)
