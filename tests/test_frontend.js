@@ -71,6 +71,7 @@ async function harness(role){
    return result;
   }
   if(endpoint==="/reports"){
+   if(fixture.reportFailure)return response({detail:"Report unavailable"},503);
    const result=response({...report,...fixture.dashboardReport,movements:fixture.movementMissing?undefined:fixture.movements,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
    if(fixture.holdReport){fixture.holdReport=false;return await new Promise(resolve=>fixture.releaseReport=()=>resolve(result));}
    return result;
@@ -104,6 +105,8 @@ async function harness(role){
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
   if(endpoint==="/admin/stores"&&fixture.storeListFailure)return response({detail:"Service unavailable"},503);
+  if(endpoint==="/health"&&fixture.healthFailure)return response({detail:"Health unavailable"},503);
+  if(endpoint==="/health"&&Object.hasOwn(fixture,"dashboardHealth"))return response(fixture.dashboardHealth);
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
   const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
    "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
@@ -932,4 +935,109 @@ test("staff dashboard failure and invalid scope cannot masquerade as zero or exp
  assert.match(empty,/No pending orders/);
  assert.match(empty,/No open purchase orders|No purchase orders awaiting receipt|No purchase orders due/);
  assert.doesNotMatch(empty,/Unavailable|data-act="(?:mg-stock|order|po|receive):/);
+});
+
+test("admin overview shows the verified point-in-time health check, store activation records and scoped aggregate report",async()=>{
+ const h=await harness("admin");
+ h.fixture.dashboardHealth={status:"ok",database:"supabase"};
+ h.fixture.stores=[store,{id:2,name:"Inactive <unsafe>",location:"Private location",active:0},{id:3,name:"Third store",active:1}];
+ const overview=await h.render("Overview");
+ assert.match(overview,/Platform overview/);
+ assert.match(overview,/Platform health/);
+ assert.match(overview,/Database check passed/);
+ assert.match(overview,/Supabase/);
+ assert.match(overview,/Store administration/);
+ assert.match(overview,/Registered stores<\/span><strong>3<\/strong>/);
+ assert.match(overview,/Active<\/span><strong>2<\/strong>/);
+ assert.match(overview,/Inactive<\/span><strong>1<\/strong>/);
+ assert.match(overview,/Inactive &lt;unsafe&gt;/);
+ assert.match(overview,/data-act="mg-store:2"/);
+ assert.match(overview,/data-act="nav:Stores"/);
+ assert.match(overview,/All stores \(aggregate\)/);
+ assert.match(overview,/Net sales/);
+ assert.match(overview,/Low-stock listings<\/p><strong>1<\/strong>/);
+ assert.match(overview,/data-act="bi-open:movements"/);
+ assert.doesNotMatch(overview,/Synthetic address|Synthetic contact|QA Staff|Rice &lt;unsafe&gt;|data-act="nav:Inventory"|Health check unavailable|Store information unavailable|Aggregate report unavailable/);
+ const requests=h.requests.filter(x=>x.method==="GET"&&!["/config","/me"].includes(x.endpoint));
+ assert.deepEqual(requests.map(x=>x.endpoint).sort(),["/admin/stores","/health","/reports"]);
+ assert.deepEqual(requests.find(x=>x.endpoint==="/reports").query,{start:"2000-01-01",end:"2099-12-31",category:""});
+ // Inactive stores are real directory records, not presumed pending applications.
+ const storeDetail=await h.action("mg-store:2");
+ assert.equal(h.run("page"),"Store detail");
+ assert.match(storeDetail,/Inactive &lt;unsafe&gt;/);
+ await h.render("Overview");
+ await h.action("bi-open:sales");
+ assert.equal(h.run("page"),"Reports");
+ assert.equal(Object.hasOwn(h.requests.filter(x=>x.endpoint==="/reports").at(-1).query,"store_id"),false);
+});
+
+test("admin overview keeps independent data surfaces truthful after failures, invalid data and retries",async()=>{
+ const h=await harness("admin");
+ h.fixture.healthFailure=true;
+ let overview=await h.render("Overview");
+ assert.match(overview,/Health check unavailable/);
+ assert.doesNotMatch(overview,/Database check passed/);
+ assert.match(overview,/Registered stores<\/span><strong>1<\/strong>/);
+ assert.match(overview,/Low-stock listings<\/p><strong>1<\/strong>/);
+ h.fixture.healthFailure=false;
+ for(const invalid of [null,{}, {status:"ok",database:"unknown"}, {status:"error",database:"sqlite"}]){
+  h.fixture.dashboardHealth=invalid;
+  overview=await h.render("Overview");
+  assert.match(overview,/Health check unavailable/);
+  assert.doesNotMatch(overview,/Database check passed/);
+ }
+ h.fixture.dashboardHealth={status:"ok",database:"sqlite"};
+ h.fixture.storeListFailure=true;
+ overview=await h.render("Overview");
+ assert.match(overview,/Database check passed/);
+ assert.match(overview,/Local SQLite|SQLite/);
+ assert.match(overview,/Store information unavailable/);
+ assert.doesNotMatch(overview,/No registered stores|Registered stores<\/span><strong>0<\/strong>/);
+ assert.match(overview,/Low-stock listings<\/p><strong>1<\/strong>/);
+ h.fixture.storeListFailure=false;
+ for(const invalid of [{bad:true},[{...store,active:2}],[{...store,id:"not-a-store"}],[{...store,name:null}],[store,{...store,name:"Duplicate ID"}]]){
+  h.fixture.stores=invalid;
+  overview=await h.render("Overview");
+  assert.match(overview,/Store information unavailable/);
+  assert.doesNotMatch(overview,/No registered stores|Registered stores<\/span><strong>0<\/strong>|data-act="mg-store:/);
+ }
+ h.fixture.stores=[];
+ overview=await h.action("reload");
+ assert.match(overview,/No registered stores/);
+ assert.match(overview,/Registered stores<\/span><strong>0<\/strong>/);
+ assert.doesNotMatch(overview,/Store information unavailable/);
+ h.fixture.stores=[store];
+ h.fixture.reportFailure=true;
+ overview=await h.render("Overview");
+ assert.match(overview,/Aggregate report unavailable/);
+ assert.doesNotMatch(overview,/Low-stock listings<\/p><strong>|Net sales trend/);
+ assert.match(overview,/Database check passed/);
+ assert.match(overview,/Registered stores<\/span><strong>1<\/strong>/);
+ h.fixture.reportFailure=false;
+ for(const invalid of [{sales:null},{trend:null},{orders:null},{inventory:null},{procurement:null},{low_stock:99}]){
+  h.fixture.dashboardReport=invalid;
+  overview=await h.render("Overview");
+  assert.match(overview,/Aggregate report unavailable/);
+  assert.doesNotMatch(overview,/Net sales trend/);
+  assert.match(overview,/Database check passed/);
+  assert.match(overview,/Registered stores<\/span><strong>1<\/strong>/);
+ }
+ h.fixture.dashboardReport={};
+ h.fixture.wrongStoreEcho=true;
+ overview=await h.render("Overview");
+ assert.match(overview,/Aggregate report unavailable/);
+ assert.match(overview,/Database check passed/);
+ assert.match(overview,/Store administration/);
+ h.fixture.wrongStoreEcho=false;
+ h.fixture.dashboardReport={sales:0,trend:[],orders:[],inventory:[],procurement:[],low_stock:0};
+ overview=await h.action("reload");
+ assert.match(overview,/Low-stock listings<\/p><strong>0<\/strong>/);
+ assert.match(overview,/No completed sales data/);
+ assert.doesNotMatch(overview,/Aggregate report unavailable/);
+ for(const role of ["manager","staff"]){
+  const scoped=await harness(role);
+  const html=await scoped.render("Overview");
+  assert.doesNotMatch(html,/Platform health|Store administration/);
+  assert.ok(!scoped.requests.some(x=>["/health","/admin/stores","/admin/users"].includes(x.endpoint)));
+ }
 });

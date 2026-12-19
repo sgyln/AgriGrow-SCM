@@ -1541,6 +1541,159 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(page, "PO-0001")
         self.expect(page.locator("#main tbody tr").filter(has_text=receipt_ref)).to_have_count(1)
 
+    def test_admin_overview_real_aggregate_health_and_store_navigation(self):
+        page = self.start_role("admin", 1440)
+        main = page.locator("#main")
+        self.ready(page, "Platform overview")
+        headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def get(path):
+            response = page.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+
+        stores = get("/admin/stores")
+        report = get("/reports")
+        self.assertTrue(stores, "The disposable fixture contains registered stores")
+        self.assertEqual(get("/health"), {"status": "ok", "database": "sqlite"})
+        calls = []
+        page.on("request", lambda r: calls.append(urlsplit(r.url)))
+        main.locator('[data-act="reload"]').click()
+        self.ready(page, "Platform overview")
+        paths = [url.path for url in calls]
+        for endpoint in ("/health", "/admin/stores", "/reports"):
+            self.assertIn("/api/v1" + endpoint, paths)
+        self.assertNotIn("/api/v1/admin/users", paths)
+        request = next(url for url in calls if url.path == "/api/v1/reports")
+        self.assertNotIn("store_id", parse_qs(request.query))
+        self.expect(main.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
+        self.expect(main.locator(".bi-scope-bar")).to_contain_text("All recorded dates")
+        self.expect(main.locator('[name="store_id"]')).to_have_count(0)
+
+        health = main.locator("section").filter(has=page.get_by_role("heading", name="Platform health", exact=True))
+        administration = main.locator("section").filter(has=page.get_by_role("heading", name="Store administration", exact=True))
+        self.expect(health).to_contain_text("Database check passed")
+        self.expect(health).to_contain_text("Local SQLite")
+        for label, value in (("Registered stores", len(stores)), ("Active", sum(x["active"] == 1 for x in stores)),
+                             ("Inactive", sum(x["active"] == 0 for x in stores))):
+            metric = administration.locator(".bi-mini-metrics").get_by_text(label, exact=True).locator("..")
+            self.expect(metric.locator("strong")).to_have_text(f"{value:,}")
+        store_ids = administration.locator('button[data-act^="mg-store:"]').evaluate_all(
+            "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
+        self.assertEqual(len(store_ids), min(5, len(stores)))
+        self.assertEqual(len(set(store_ids)), len(store_ids))
+        store_by_id = {s["id"]: s for s in stores}
+        for store_id in store_ids:
+            self.assertIn(store_id, store_by_id)
+            record = store_by_id[store_id]
+            row = administration.locator("tbody tr").filter(has=page.locator(f'[data-act="mg-store:{store_id}"]'))
+            self.expect(row).to_contain_text(record["name"])
+            self.expect(row.get_by_text("Active" if record["active"] else "Inactive", exact=True)).to_be_visible()
+
+        # Each displayed count must agree with the real authorized aggregate
+        # response, rather than a store-specific report or fabricated zero.
+        for label, value in (("Orders created", sum(x["count"] for x in report["orders"])),
+                             ("Low-stock listings", report["low_stock"]),
+                             ("Purchase orders", sum(x["count"] for x in report["procurement"]))):
+            metric = main.locator(".bi-metric").filter(has=page.get_by_text(label, exact=True))
+            self.expect(metric.locator("strong")).to_have_text(f"{value:,}")
+        self.expect(main.get_by_role("button", name="View movement report", exact=True)).to_be_visible()
+        self.expect(main.locator('[data-act="newpo"]')).to_have_count(0)
+        self.expect(main.locator('[data-act^="order:"]')).to_have_count(0)
+        for width in (1024, 768, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            self.expect(health).to_be_visible()
+            self.expect(administration).to_be_visible()
+            self.no_page_overflow(page)
+
+        selected = store_ids[0]
+        administration.locator(f'[data-act="mg-store:{selected}"]').click()
+        self.ready(page, store_by_id[selected]["name"])
+        self.go(page, "Overview", 390)
+        administration.locator('[data-act="nav:Stores"]').click()
+        self.ready(page, "Stores")
+        self.go(page, "Overview", 390)
+        main.get_by_role("button", name="View movement report", exact=True).click()
+        self.ready(page, "Business intelligence")
+        self.expect(main.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
+        self.expect(main.locator('[data-act="bi-tab:movements"]')).to_have_attribute("aria-pressed", "true")
+
+    def test_admin_overview_independent_source_failures_and_recovery(self):
+        page = self.start_role("admin", 390)
+        main = page.locator("#main")
+        health = main.locator("section").filter(has=page.get_by_role("heading", name="Platform health", exact=True))
+        administration = main.locator("section").filter(has=page.get_by_role("heading", name="Store administration", exact=True))
+        orders = main.locator(".bi-metric").filter(has=page.get_by_text("Orders created", exact=True))
+        headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+        response = page.request.get(self.url + "/api/v1/reports", headers=headers)
+        self.assertEqual(response.status, 200)
+        report = response.json()
+
+        def refresh():
+            main.locator('[data-act="reload"]').click()
+            self.ready(page, "Platform overview")
+
+        # Fault injections affect only the browser's test requests; the
+        # disposable server and its records remain untouched.
+        cases = (
+            ("health", "Health check unavailable", {"status": "ok", "database": "unknown"}),
+            ("admin/stores", "Store information unavailable", [{"id": 1, "active": 1}]),
+            ("reports?*", "Aggregate report unavailable", {**report, "store_id": 1}),
+            ("reports?*", "Aggregate report unavailable", {**report, "inventory": None}),
+        )
+        for endpoint, unavailable, malformed in cases:
+            for status, data in ((503, {"detail": "Synthetic unavailable source"}), (200, malformed)):
+                with self.subTest(endpoint=endpoint, status=status):
+                    pattern = "**/api/v1/" + endpoint
+
+                    def fail_source(route):
+                        route.fulfill(status=status, json=data)
+
+                    page.route(pattern, fail_source)
+                    try:
+                        refresh()
+                        self.expect(main).to_contain_text(unavailable)
+                        if endpoint == "health":
+                            self.expect(health).not_to_contain_text("Database check passed")
+                        else:
+                            self.expect(health).to_contain_text("Database check passed")
+                        if endpoint == "admin/stores":
+                            self.expect(administration).not_to_contain_text("No registered stores")
+                            self.expect(administration.locator('button[data-act^="mg-store:"]')).to_have_count(0)
+                        else:
+                            self.expect(administration).not_to_contain_text("Store information unavailable")
+                            self.expect(administration.locator('button[data-act^="mg-store:"]').first).to_be_visible()
+                        if endpoint.startswith("reports"):
+                            self.expect(orders).to_have_count(0)
+                        else:
+                            self.expect(orders.locator("strong")).to_have_text(f'{sum(x["count"] for x in report["orders"]):,}')
+                        self.no_page_overflow(page)
+                    finally:
+                        page.unroute(pattern, fail_source)
+                    refresh()
+                    self.expect(main).not_to_contain_text(unavailable)
+                    self.expect(health).to_contain_text("Database check passed")
+                    self.expect(orders).to_be_visible()
+                    self.expect(administration.locator('button[data-act^="mg-store:"]').first).to_be_visible()
+
+        # Only an explicitly successful, valid empty directory is a verified
+        # zero; an unavailable or malformed response must not imply zero.
+        pattern = "**/api/v1/admin/stores"
+        def empty_stores(route):
+            route.fulfill(status=200, json=[])
+        page.route(pattern, empty_stores)
+        try:
+            refresh()
+            self.expect(administration).to_contain_text("No registered stores")
+            self.expect(administration).not_to_contain_text("Store information unavailable")
+            self.expect(administration.locator('button[data-act^="mg-store:"]')).to_have_count(0)
+            self.expect(health).to_contain_text("Database check passed")
+            self.expect(orders).to_be_visible()
+        finally:
+            page.unroute(pattern, empty_stores)
+        refresh()
+        self.expect(administration).not_to_contain_text("No registered stores")
+
     def test_admin_store_staff_and_audit_workflow(self):
         admin = self.start_role("admin", 390)
         self.go(admin, "Stores", 390)
