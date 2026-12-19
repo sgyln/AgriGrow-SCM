@@ -69,3 +69,8 @@
 .bi-task-purchasing .tablebox{margin-top:10px}
 .bi-task-purchasing td:nth-child(2){overflow-wrap:anywhere}
 .bi-task-purchasing td button{min-height:44px}
+
+/* A01: distinguish a point-in-time successful check from monitor history. */
+.bi-health-result{background:#eef5ed;border:1px solid #d3e4d4;border-radius:10px;padding:18px;display:grid;gap:8px;color:var(--dark)}
+.bi-health-result strong{font-size:18px;color:var(--green)}
+.bi-health-result span{font-size:14px;color:var(--muted)}

@@ -20,7 +20,7 @@ function biStoreFilter(filters,value){
  if(!/^[1-9]\d*$/.test(String(value))||!Number.isSafeInteger(id))throw Error("Select a valid store.");
  return {...filters,store_id:id};
 }
-const biStoreDirectory=value=>Array.isArray(value)&&value.every(x=>x&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.name==="string"&&[0,1].includes(x.active))?value:null;
+const biStoreDirectory=value=>Array.isArray(value)&&value.every(x=>x&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.name==="string"&&[0,1].includes(x.active))&&new Set(value.map(x=>x.id)).size===value.length?value:null;
 const biStoreLabel=store=>store.name+" (#"+store.id+")"+(store.active?"":" · Inactive");
 function biScope(filters,stores=null){
  if(user.role!=="admin")return "Your store · "+(user.store_name||"Store "+user.store_id);
@@ -259,24 +259,41 @@ function biStaffOverview(inventoryRows,orders,poRows){
  <div class="bi-grid-panels bi-task-panels">${biTaskStockPanel(inventory,risks)}${biTaskOrderPanel(pending,"Current pending orders in your store.")}</div>
  ${biStaffPurchasePanel(open)}</div>`;
 }
-function biOverviewView(r,f,orders,stores){
- if(user.role==="manager")return biManagerOverview(r,f,orders);
- const admin=user.role==="admin", total=biSum(r.orders,"count");
- let blocks="";
- if(admin){
-  blocks=stores===null?`<section class="card">${biHead("Store administration","Store status could not be loaded.",btn("Open stores","nav:Stores","secondary"))}${biEmpty("Store information unavailable","Refresh the overview to try again.")}</section>`:`<section class="card">${biHead("Store administration","Current onboarding and activation status.",btn("Open stores","nav:Stores","secondary"))}
-    <div class="bi-mini-metrics"><div><span>Registered stores</span><strong>${fmt(stores.length)}</strong></div><div><span>Active</span><strong>${fmt(stores.filter(x=>x.active).length)}</strong></div><div><span>Inactive</span><strong>${fmt(stores.filter(x=>!x.active).length)}</strong></div></div>
-    ${stores.length?"":biEmpty("No registered stores","Onboard a store from the Stores workspace.")}</section>`;
-
- }
- return title(admin?"Platform overview":"Store overview",admin?"Aggregate performance across the supply chain.":"Monitor daily operations and supply chain performance.",btn("Explore reports","bi-open:sales","secondary"))+
-  `<div class="bi-page"><div class="bi-scope-bar"><div><strong>${e(biScope(f,stores))}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}Refreshed ${e(biNowLabel(r.refreshed_at))}</span>${btn("Refresh","reload","secondary")}</div></div>
-  ${biSummary(r)}
-  <div class="bi-grid-panels"><section class="card">${biHead("Net sales trend","Daily net sales by UTC completion date.",btn("View sales report","bi-open:sales","secondary"))}${biSalesBars(r,8)}</section>${biOrderPanel(r,true)}</div>
-  <div class="bi-grid-panels">${biInventoryPanel(r,true)}${biPurchasePanel(r,true)}</div>
-  ${biMovementPanel(r,true)}
-  ${blocks}
-  <p class="bi-note">${fmt(total)} orders match the overview period. Inventory and operational queues are current snapshots; no forecasts or unsupported service-level estimates are shown.</p></div>`;
+// The overview must not convert a failed or malformed aggregate into a
+// successful zero-valued KPI. Validate data needed by its summary panels.
+function biAdminAggregate(r,f){
+ const integer=n=>Number.isSafeInteger(n)&&n>=0;
+ return biReportMatches(r,f)&&integer(r.sales)&&
+  Array.isArray(r.trend)&&r.trend.every(x=>x&&typeof x.date==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)&&integer(x.sales)&&integer(x.units))&&
+  biSum(r.trend,"sales")===r.sales&&
+  Array.isArray(r.orders)&&r.orders.every(x=>x&&[...biPendingStatuses,"Completed","Cancelled"].includes(x.status)&&integer(x.count)&&x.count>0)&&
+  biStockRows(r.inventory)!==null&&r.inventory.every(x=>typeof x.category==="string")&&
+  integer(r.low_stock)&&r.low_stock===r.inventory.filter(x=>x.available<=x.threshold).length&&
+  biManagerOpenPO(r.procurement)!==null;
+}
+function biPlatformHealth(health){
+ const valid=health?.status==="ok"&&["sqlite","supabase"].includes(health.database);
+ return `<section class="card">${biHead("Platform health","Point-in-time API and database connectivity check.")}
+ ${valid?`<div class="bi-health-result"><strong>Database check passed</strong><span>${health.database==="supabase"?"Supabase PostgreSQL":"Local SQLite"}</span></div><p class="bi-note">The health endpoint responded and its database check completed. This does not establish uptime, service availability for every function or historical incident status.</p>`:biEmpty("Health check unavailable","The platform did not return a recognized health response. Refresh to try again.")}</section>`;
+}
+function biPlatformStores(stores){
+ return `<section class="card">${biHead("Store administration","Registered stores and current activation status.",btn("Open stores","nav:Stores","secondary"))}
+ ${stores===null?biEmpty("Store information unavailable","Refresh the overview to try again."):`
+ <div class="bi-mini-metrics"><div><span>Registered stores</span><strong>${fmt(stores.length)}</strong></div><div><span>Active</span><strong>${fmt(stores.filter(x=>x.active).length)}</strong></div><div><span>Inactive</span><strong>${fmt(stores.filter(x=>!x.active).length)}</strong></div></div>
+ ${stores.length?`<p class="bi-note">Showing ${fmt(Math.min(stores.length,5))} of ${fmt(stores.length)} registered stores</p>${table(["Store","Status","Action"],[...stores].sort((a,b)=>a.active-b.active||a.name.localeCompare(b.name)||a.id-b.id).slice(0,5).map(x=>[e(x.name)+" · #"+fmt(x.id),pill(x.active?"Active":"Inactive"),btn("Details","mg-store:"+x.id,"secondary","Details for "+x.name)]))}`:biEmpty("No registered stores","Onboard a store from the Stores workspace.")}`}</section>`;
+}
+function biAdminOverview(r,f,stores,health){
+ const report=biAdminAggregate(r,f)?r:null;
+ return title("Platform overview","Monitor platform connectivity, store activation and authorized aggregate performance.",btn("Explore reports","bi-open:sales","secondary"))+
+  `<div class="bi-page">
+  <div class="bi-grid-panels bi-task-panels">${biPlatformHealth(health)}${biPlatformStores(stores)}</div>
+  <div class="bi-scope-bar"><div><strong>${e(biScope(f,stores))}</strong><p>${biRangeTitle(f)}</p></div><div><span>${config.demo===true?"Local demo data · ":""}${report?"Refreshed "+e(biNowLabel(report.refreshed_at)):"Aggregate refresh unavailable"}</span>${btn("Refresh","reload","secondary")}</div></div>
+  ${report?`${biSummary(report)}
+  <div class="bi-grid-panels"><section class="card">${biHead("Net sales trend","Daily net sales by UTC completion date.",btn("View sales report","bi-open:sales","secondary"))}${biSalesBars(report,8)}</section>${biOrderPanel(report,true)}</div>
+  <div class="bi-grid-panels">${biInventoryPanel(report,true)}${biPurchasePanel(report,true)}</div>
+  ${biMovementPanel(report,true)}
+  <p class="bi-note">${fmt(biSum(report.orders,"count"))} orders match the overview period. Inventory is a current snapshot; no forecasts or unsupported service-level estimates are shown.</p>`:`<section class="card">${biEmpty("Aggregate report unavailable","No verified aggregate totals are available. Refresh to try again.")}</section>`}
+  </div>`;
 }
 async function biScreen(){
  if(!user||!["manager","admin","staff"].includes(user.role)||!["Reports","Overview"].includes(page))return null;
@@ -294,13 +311,17 @@ async function biScreen(){
  const filters=biStoreFilter({start:requested.start,end:requested.end,category:requested.category},requested.store_id);
  const query="/reports?"+new URLSearchParams(filters);
  if(currentPage==="Overview"){
-  // The aggregate report is essential; store queue or store administration
-  // is supplemental, so an independent failure is not represented as zero.
-  const [report,extra]=await Promise.all([api(query),api(currentUser.role==="manager"?"/orders":"/admin/stores").then(rows=>currentUser.role==="manager"?rows:biArray(rows)).catch(()=>null)]);
+  if(currentUser.role==="admin"){
+   const [report,stores,health]=await Promise.all([api(query).catch(()=>null),api("/admin/stores").then(biStoreDirectory).catch(()=>null),api("/health").catch(()=>null)]);
+   if(!current())return "";
+   state.biOverviewFilters=filters;
+   return biAdminOverview(report,filters,stores,health);
+  }
+  const [report,orders]=await Promise.all([api(query),api("/orders").catch(()=>null)]);
   if(!current())return "";
   if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
   state.biOverviewFilters=filters;
-  return biOverviewView(report,filters,user.role==="manager"?extra:null,user.role==="admin"?extra:null);
+  return biManagerOverview(report,filters,orders);
  }
  const [report,stores]=await Promise.all([api(query),user.role==="admin"?api("/admin/stores").then(biStoreDirectory).catch(()=>null):Promise.resolve(null)]);
  if(!current())return "";
