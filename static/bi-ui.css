@@ -65,3 +65,7 @@
 .bi-overview-report-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
 @media(max-width:1100px){.bi-task-panels{grid-template-columns:1fr}}
 @media(max-width:460px){.bi-task-metrics .bi-metric strong{font-size:20px}}
+
+.bi-task-purchasing .tablebox{margin-top:10px}
+.bi-task-purchasing td:nth-child(2){overflow-wrap:anywhere}
+.bi-task-purchasing td button{min-height:44px}
