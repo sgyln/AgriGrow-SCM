@@ -97,6 +97,10 @@ async function harness(role){
    if(fixture.holdAudit){fixture.holdAudit=false;return await new Promise(resolve=>fixture.releaseAudit=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/inventory"&&fixture.inventoryFailure)return response({detail:"Inventory unavailable"},503);
+  if(endpoint==="/inventory"&&Object.hasOwn(fixture,"dashboardInventory"))return response(fixture.dashboardInventory);
+  if(endpoint==="/purchase-orders"&&fixture.purchaseOrdersFailure)return response({detail:"Purchase orders unavailable"},503);
+  if(endpoint==="/purchase-orders"&&Object.hasOwn(fixture,"dashboardPurchaseOrders"))return response(fixture.dashboardPurchaseOrders);
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
   if(endpoint==="/admin/stores"&&fixture.storeListFailure)return response({detail:"Service unavailable"},503);
@@ -858,4 +862,74 @@ test("manager dashboard distinguishes failed, malformed and out-of-scope queue f
  assert.doesNotMatch(invalid,/No matching purchase orders/);
  h.fixture.dashboardReport={procurement:[{status:"Approved",count:2,ordered:1,received:2}]};
  assert.match(await h.render("Overview"),/Purchase order data unavailable/);
+});
+
+
+test("staff operational dashboard uses only authorized current tasks, active stock and receipt queues",async()=>{
+ const h=await harness("staff");
+ const costless=Object.fromEntries(Object.entries(po).filter(([k])=>k!=="cost"));
+ h.fixture.dashboardInventory=[product,{...product,id:102,name:"Healthy active",on_hand:15,available:13},{...product,id:103,name:"Inactive risk",active:0}];
+ h.fixture.dashboardOrders=[{...order,id:7,status:"Submitted"},{...order,id:4,status:"Confirmed"},{...order,id:6,status:"Ready"},completed,{...order,id:9,status:"Cancelled"}];
+ h.fixture.dashboardPurchaseOrders=[{...costless,id:411,status:"Draft",received:0},{...costless,id:412,status:"Approved",received:0,product:"Approved <unsafe>",supplier:"Private supplier name"},{...costless,id:413,status:"Partial"},{...costless,id:414,status:"Received",received:5}];
+ const html=await h.render("Overview");
+ assert.match(html,/Active listings<\/p><strong>2<\/strong>/);
+ assert.match(html,/Low-stock listings<\/p><strong>1<\/strong>/);
+ assert.match(html,/Pending orders<\/p><strong>3<\/strong>/);
+ assert.match(html,/Open purchase orders<\/p><strong>2<\/strong>/);
+ assert.match(html,/Stock risks/);
+ assert.match(html,/Store order queue/);
+ assert.match(html,/Purchase orders awaiting receipt/);
+ assert.match(html,/Rice &lt;unsafe&gt;/);
+ assert.match(html,/Approved &lt;unsafe&gt;/);
+ assert.match(html,/data-act="mg-stock:101"/);
+ assert.doesNotMatch(html,/Healthy active|Inactive risk|data-act="mg-stock:(102|103)"|Synthetic address|Synthetic contact/);
+ assert.deepEqual([...html.matchAll(/data-act="order:(\d+)"/g)].map(x=>x[1]).sort(),["4","6","7"]);
+ assert.match(html,/data-act="(?:po|receive):412"/);
+ assert.match(html,/data-act="(?:po|receive):413"/);
+ assert.doesNotMatch(html,/data-act="(?:po|receive):(411|414)"|data-act="(?:newpo|approve:|bi-open:|mg-adjust:|nav:Reports|nav:Audit|nav:Staff|nav:Users)/);
+ const receipt=html.slice(html.indexOf("Purchase orders awaiting receipt"));
+ assert.doesNotMatch(receipt,/₱|Unit cost|Total cost|Purchase cost|Private supplier name|data-act="approve:/i);
+ const requests=h.requests.filter(x=>x.method==="GET"&&!["/config","/me"].includes(x.endpoint));
+ assert.deepEqual(requests.map(x=>x.endpoint).sort(),["/inventory","/orders","/purchase-orders"]);
+ assert.ok(requests.every(x=>!Object.hasOwn(x.query,"store_id")));
+});
+
+test("staff dashboard failure and invalid scope cannot masquerade as zero or expose neighboring-store records",async()=>{
+ const h=await harness("staff");
+ const costless=Object.fromEntries(Object.entries(po).filter(([k])=>k!=="cost"));
+ const inventory=[product], orders=[order], pos=[costless];
+ const cases=[
+  ["inventoryFailure","dashboardInventory",[{...product,store_id:2,name:"Foreign stock"}],/Active listings<\/p><strong>Unavailable<\/strong>/,/Stock data unavailable/,/No stock alerts|Foreign stock|data-act="mg-stock:101"/],
+  ["orderQueueFailure","dashboardOrders",[{...order,store_id:2}],/Pending orders<\/p><strong>Unavailable<\/strong>/,/Order queue unavailable/,/No pending orders|data-act="order:201"/],
+  ["purchaseOrdersFailure","dashboardPurchaseOrders",[{...costless,store_id:2,supplier:"Foreign supplier"}],/Open purchase orders<\/p><strong>Unavailable<\/strong>/,/Purchase order data unavailable/,/No open purchase orders|No purchase orders awaiting receipt|Foreign supplier|data-act="(?:po|receive):401"/]
+ ];
+ for(const [flag,field,foreign,metric,unavailable,hidden] of cases){
+   h.fixture.dashboardInventory=inventory;h.fixture.dashboardOrders=orders;h.fixture.dashboardPurchaseOrders=pos;
+   h.fixture[flag]=true;
+   let html=await h.render("Overview");
+   assert.match(html,metric);assert.match(html,unavailable);assert.doesNotMatch(html,hidden);
+   // Independent source failure leaves each unaffected task count truthful.
+   const unaffected=[...(field==="dashboardInventory"?[]:["Active listings","Low-stock listings"]),...(field==="dashboardOrders"?[]:["Pending orders"]),...(field==="dashboardPurchaseOrders"?[]:["Open purchase orders"])];
+   for(const name of unaffected)assert.ok(html.includes(name+"</p><strong>1</strong>"),name+" should retain its verified count");
+   h.fixture[flag]=false;
+   for(const invalid of [foreign,{bad:true}]){
+    h.fixture[field]=invalid;html=await h.render("Overview");
+    assert.match(html,metric);assert.match(html,unavailable);assert.doesNotMatch(html,hidden);
+    for(const name of unaffected)assert.ok(html.includes(name+"</p><strong>1</strong>"),name+" should retain its verified count");
+   }
+ }
+ h.fixture.dashboardInventory=[{...product,active:2}];h.fixture.dashboardOrders=[order];h.fixture.dashboardPurchaseOrders=[{...costless,status:"Approved",received:6}];
+ const corrupt=await h.render("Overview");
+ assert.match(corrupt,/Stock data unavailable/);assert.match(corrupt,/Purchase order data unavailable/);
+ h.fixture.dashboardPurchaseOrders=[{...costless,status:"Received",received:2}];
+ assert.match(await h.render("Overview"),/Purchase order data unavailable/);
+ h.fixture.dashboardInventory=[];h.fixture.dashboardOrders=[completed];h.fixture.dashboardPurchaseOrders=[{...costless,status:"Received",received:5}];
+ const empty=await h.render("Overview");
+ for(const metric of ["Active listings","Low-stock listings","Pending orders","Open purchase orders"]){
+  assert.ok(empty.includes(metric+"</p><strong>0</strong>"),metric+" should show verified zero");
+ }
+ assert.match(empty,/No stock alerts|No active listings/);
+ assert.match(empty,/No pending orders/);
+ assert.match(empty,/No open purchase orders|No purchase orders awaiting receipt|No purchase orders due/);
+ assert.doesNotMatch(empty,/Unavailable|data-act="(?:mg-stock|order|po|receive):/);
 });

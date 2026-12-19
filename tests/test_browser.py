@@ -1347,6 +1347,166 @@ class BrowserAcceptance(unittest.TestCase):
         page.reload()
         self.ready(page, "Hybrid corn seeds")  # reload never initiates a write
 
+    def test_staff_overview_scoped_tasks_and_responsive_navigation(self):
+        page = self.start_role("staff", 1440)
+        token = page.evaluate("sessionStorage.getItem('agri_token')")
+        headers = {"Authorization": "Bearer " + token}
+
+        def get(path):
+            response = page.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+
+        # Create positive, real scoped and foreign order fixtures; no fake browser
+        # API response is used for the successful operational dashboard.
+        farmer = page.request.post(self.url + "/api/v1/auth/demo-sign-in", data={"role": "farmer"})
+        self.assertEqual(farmer.status, 200)
+        farmer_headers = {"Authorization": "Bearer " + farmer.json()["token"]}
+        response = page.request.get(self.url + "/api/v1/listings", headers=farmer_headers)
+        self.assertEqual(response.status, 200)
+        products = response.json()
+        created = []
+        for sid in (1, 2):
+            item = next(x for x in products if x["store_id"] == sid and x["available"] > 0)
+            placed = page.request.post(self.url + "/api/v1/orders",
+                headers={**farmer_headers, "Idempotency-Key": secrets.token_urlsafe(18)},
+                data={"store_id": sid, "lines": [{"listing_id": item["id"], "quantity": 1,
+                                                "expected_unit_price": item["price"]}],
+                      "fulfillment": "Pickup", "payment_method": "Cash", "contact": "Synthetic staff overview QA"})
+            self.assertEqual(placed.status, 200)
+            order_id = placed.json()["id"]
+            created.append(order_id)
+
+            def cleanup_pending(id=order_id):
+                cancelled = page.request.post(self.url + f"/api/v1/orders/{id}/cancel",
+                    headers={**farmer_headers, "Idempotency-Key": secrets.token_urlsafe(18)},
+                    data={"reason": "Synthetic QA cleanup"})
+                self.assertEqual(cancelled.status, 200)
+            self.addCleanup(cleanup_pending)
+        # Compare visible task metrics to current, server-scoped source records.
+        inventory, orders, pos = get("/inventory"), get("/orders"), get("/purchase-orders")
+        self.assertTrue(all(r["store_id"] == 1 for r in inventory + orders + pos))
+        self.assertTrue(all("cost" not in p for p in pos))
+        active = [x for x in inventory if x["active"] == 1]
+        risk = [x for x in active if x["available"] <= x["threshold"]]
+        pending = {x["id"] for x in orders if x["status"] in ("Submitted", "Confirmed", "Ready")}
+        terminal = {x["id"] for x in orders if x["status"] in ("Completed", "Cancelled")}
+        receipt = {p["id"] for p in pos if p["status"] in ("Approved", "Partial")}
+        self.assertIn(created[0], pending)
+        self.assertNotIn(created[1], pending)
+        # Seed PO 0001 is deliberately kept open by the existing suite (the
+        # later staff receipt journey depends on its outstanding stock).
+        self.assertIn(1, receipt)
+        calls = []
+        def capture(request):
+            if "/api/v1/" in request.url:
+                calls.append(urlsplit(request.url).path)
+        page.on("request", capture)
+        page.locator('#main [data-act="reload"]').click()
+        self.ready(page, "Store overview")
+        self.assertTrue({"/api/v1/inventory", "/api/v1/orders", "/api/v1/purchase-orders"}.issubset(calls))
+        self.assertFalse(any(p.startswith(("/api/v1/reports", "/api/v1/admin", "/api/v1/suppliers")) for p in calls))
+        for name, count in (("Active listings", len(active)), ("Low-stock listings", len(risk)),
+                            ("Pending orders", len(pending)), ("Open purchase orders", len(receipt))):
+            metric = page.locator("#main .bi-metric").filter(
+                has=page.get_by_text(name, exact=True))
+            self.expect(metric.locator("strong")).to_have_text(f"{count:,}")
+        queue = page.locator("#main section").filter(has=page.get_by_role("heading", name="Store order queue", exact=True))
+        stock = page.locator("#main section").filter(has=page.get_by_role("heading", name="Stock risks", exact=True))
+        procurement = page.locator("#main section").filter(has=page.get_by_role("heading", name="Purchase orders awaiting receipt", exact=True))
+        self.expect(queue).to_be_visible()
+        self.expect(stock).to_be_visible()
+        self.expect(procurement).to_be_visible()
+        self.expect(page.locator("#main")).to_contain_text("Your store · AgriGrow Bacolod")
+        queue_ids = queue.locator('button[data-act^="order:"]').evaluate_all(
+            "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
+        self.assertEqual(len(queue_ids), min(5, len(pending)))
+        self.assertTrue(set(queue_ids).issubset(pending))
+        self.assertIn(created[0], queue_ids)
+        self.assertFalse(set(queue_ids) & (terminal | {created[1]}))
+        self.expect(queue).not_to_contain_text(f"ORD-{created[1]:04d}")
+        self.expect(queue).not_to_contain_text("Synthetic staff overview QA")
+        stock_ids = stock.locator('button[data-act^="mg-stock:"]').evaluate_all(
+            "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
+        self.assertEqual(len(stock_ids), min(5, len(risk)))
+        self.assertTrue(set(stock_ids).issubset({x["id"] for x in risk}))
+        for listing in risk if len(risk) <= 5 else []:
+            self.expect(stock).to_contain_text(listing["name"])
+        foreign_listing_ids = {x["id"] for x in products if x["store_id"] == 2}
+        self.assertTrue(foreign_listing_ids)
+        self.assertTrue(set(stock_ids).isdisjoint(foreign_listing_ids))
+        receipt_ids = procurement.locator('button[data-act^="po:"]').evaluate_all(
+            "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
+        self.assertEqual(len(receipt_ids), min(5, len(receipt)))
+        self.assertTrue(set(receipt_ids).issubset(receipt))
+        self.assertTrue(receipt_ids)
+        for po_id in receipt_ids:
+            record = next(x for x in pos if x["id"] == po_id)
+            row = procurement.locator("tbody tr").filter(has=page.locator(f'[data-act="po:{po_id}"]'))
+            cells = row.get_by_role("cell")
+            self.expect(cells.nth(0)).to_have_text(f"PO-{po_id:04d}")
+            self.expect(cells.nth(1)).to_have_text(record["product"])
+            self.expect(cells.nth(2)).to_have_text(record["eta"])
+            self.expect(cells.nth(3)).to_have_text(f"{record['qty'] - record['received']:,}")
+            self.expect(cells.nth(4)).to_have_text(record["status"])
+        self.expect(procurement).not_to_contain_text(re.compile(r"Unit cost|Purchase cost|₱|PHP", re.I))
+        self.expect(page.locator('#main [data-act="newpo"], #main [data-act^="bi-open:"]')).to_have_count(0)
+        for width in (1024, 768, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            self.expect(queue).to_be_visible()
+            self.expect(stock).to_be_visible()
+            self.expect(procurement).to_be_visible()
+            self.no_page_overflow(page)
+        queue.locator(f'[data-act="order:{created[0]}"]').click()
+        self.ready(page, f"ORD-{created[0]:04d}")
+        self.go(page, "Overview", 390)
+        if receipt_ids:
+            procurement.locator(f'[data-act="po:{receipt_ids[0]}"]').click()
+            self.ready(page, f"PO-{receipt_ids[0]:04d}")
+            self.expect(page.locator("#main")).not_to_contain_text("Unit cost")
+            self.go(page, "Overview", 390)
+        if stock_ids:
+            stock.locator(f'[data-act="mg-stock:{stock_ids[0]}"]').click()
+            self.ready(page, next(x["name"] for x in risk if x["id"] == stock_ids[0]))
+            self.go(page, "Overview", 390)
+        stock.locator('[data-act="nav:Stock alerts"]').click()
+        self.ready(page)
+
+    def test_staff_overview_independent_source_failure_and_recovery(self):
+        page = self.start_role("staff", 390)
+        panels = (("inventory", "Stock risks", "Stock data unavailable", "Low-stock listings"),
+                  ("orders", "Store order queue", "Order queue unavailable", "Pending orders"),
+                  ("purchase-orders", "Purchase orders awaiting receipt", "Purchase order data unavailable", "Open purchase orders"))
+        for endpoint, heading, unavailable, metric_name in panels:
+            pattern = "**/api/v1/" + endpoint
+
+            def fail_source(route):
+                route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic task source unavailable"}')
+
+            page.route(pattern, fail_source)
+            try:
+                page.locator('#main [data-act="reload"]').click()
+                self.ready(page, "Store overview")
+                panel = page.locator("#main section").filter(has=page.get_by_role("heading", name=heading, exact=True))
+                self.expect(panel).to_contain_text(unavailable)
+                metric = page.locator("#main .bi-metric").filter(has=page.get_by_text(metric_name, exact=True))
+                self.expect(metric.locator("strong")).to_have_text("Unavailable")
+                for _, sibling_heading, sibling_unavailable, sibling_metric in panels:
+                    if sibling_heading != heading:
+                        sibling = page.locator("#main section").filter(has=page.get_by_role("heading", name=sibling_heading, exact=True))
+                        self.expect(sibling).to_be_visible()
+                        self.expect(sibling).not_to_contain_text(sibling_unavailable)
+                        sibling_metric_card = page.locator("#main .bi-metric").filter(has=page.get_by_text(sibling_metric, exact=True))
+                        self.expect(sibling_metric_card.locator("strong")).not_to_have_text("Unavailable")
+                self.no_page_overflow(page)
+            finally:
+                page.unroute(pattern, fail_source)
+            page.locator('#main [data-act="reload"]').click()
+            self.ready(page, "Store overview")
+            self.expect(panel).not_to_contain_text(unavailable)
+            self.expect(metric.locator("strong")).not_to_have_text("Unavailable")
+            self.no_page_overflow(page)
+
     def test_staff_tablet_drawer_and_receipt(self):
         page = self.start_role("staff", 768)
         toggle = page.get_by_role("button", name="Open navigation", exact=True)
