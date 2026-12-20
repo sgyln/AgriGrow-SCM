@@ -520,6 +520,216 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(rows.filter(has_text="Issue")).to_have_count(1)
         self.expect(rows.filter(has_text="Return")).to_have_count(1)
 
+    def test_purchase_order_list_scoped_metrics_filters_and_recovery(self):
+        # The entire browser suite uses a temporary SQLite database and a
+        # loopback app. These otherwise independent fixtures are cleaned up.
+        prefix = "QA PO " + secrets.token_hex(4)
+        today = "2030-07-02"
+        yesterday = "2030-07-01"
+        tomorrow = "2030-07-03"
+        created = "2030-06-28T08:00:00+00:00"
+        ids = {}
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            supplier_id = db.execute(
+                "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(1,?,?,1)",
+                (prefix, "Synthetic local test only"),
+            ).lastrowid
+            foreign_supplier_id = db.execute(
+                "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(2,?,?,1)",
+                (prefix + " foreign", "Synthetic local test only"),
+            ).lastrowid
+            for name, store_id, supplier, listing, status, eta, accepted in (
+                ("Draft", 1, supplier_id, 1, "Draft", yesterday, 0),
+                ("Past", 1, supplier_id, 1, "Approved", yesterday, 0),
+                ("Due today", 1, supplier_id, 1, "Approved", today, 0),
+                ("Future", 1, supplier_id, 1, "Approved", tomorrow, 0),
+                ("Partial", 1, supplier_id, 1, "Partial", yesterday, 2),
+                ("Rejected only", 1, supplier_id, 1, "Partial", yesterday, 0),
+                ("Received", 1, supplier_id, 1, "Received", yesterday, 5),
+                ("Foreign", 2, foreign_supplier_id, 7, "Approved", yesterday, 0),
+            ):
+                po_id = db.execute(
+                    "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (store_id, supplier, listing, 5, 12345, accepted, status, eta, created),
+                ).lastrowid
+                ids[name] = po_id
+                if status in ("Partial", "Received"):
+                    db.execute(
+                        "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (po_id, accepted, int(name == "Rejected only"), "", "", "Test only", created),
+                    )
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                for po_id in ids.values():
+                    db.execute("DELETE FROM receipts WHERE po_id=?", (po_id,))
+                    db.execute("DELETE FROM pos WHERE id=?", (po_id,))
+                db.execute("DELETE FROM suppliers WHERE id IN (?,?)", (supplier_id, foreign_supplier_id))
+        self.addCleanup(remove_fixtures)
+
+        with sqlite3.connect(self.fixture_db) as db:
+            db.row_factory = sqlite3.Row
+            scoped = [dict(r) for r in db.execute("SELECT * FROM pos WHERE store_id=1")]
+        expected_ids = {r["id"] for r in scoped}
+        open_ids = {r["id"] for r in scoped if r["status"] in ("Approved", "Partial")}
+        draft_ids = {r["id"] for r in scoped if r["status"] == "Draft"}
+        received_ids = {r["id"] for r in scoped if r["status"] == "Received"}
+        overdue_ids = {r["id"] for r in scoped if r["id"] in open_ids and r["eta"] < today}
+
+        def rows(page):
+            return set(page.locator('#procurementTable [data-act^="po:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"
+            ))
+
+        def metric(page, name):
+            return page.locator(f'#main [data-act="po-list-filter:{name}"]')
+
+        def row(page, name):
+            return page.locator("#procurementTable tbody tr").filter(
+                has=page.locator(f'[data-act="po:{ids[name]}"]')
+            )
+
+        manager = self.start_role("manager", 1024)
+        # 17:00 UTC is the following business day in the Philippines. Freeze
+        # browser Date (not server time/timers) to make the date-boundary test
+        # deterministic and independent of the runner's own timezone.
+        manager.clock.set_fixed_time("2030-07-01T17:00:00Z")
+        self.go(manager, "Purchase orders", 1024)
+        self.ready(manager, "Purchase orders")
+        self.assertEqual(rows(manager), expected_ids)
+        for name, count in (("open", len(open_ids)), ("Draft", len(draft_ids)),
+                            ("overdue", len(overdue_ids)), ("Received", len(received_ids))):
+            self.expect(metric(manager, name).locator("strong")).to_have_text(f"{count:,}")
+        self.expect(manager.locator("#procurementTable").get_by_role("columnheader", name="Order date", exact=True)).to_be_visible()
+        self.expect(manager.locator("#procurementTable").get_by_role("columnheader", name="Expected delivery", exact=True)).to_be_visible()
+        self.expect(manager.locator("#procurementTable").get_by_role("columnheader", name="Ordered cost", exact=True)).to_be_visible()
+        self.expect(row(manager, "Past").get_by_role("cell").nth(2)).to_have_text("Jun 28, 2030")
+        self.expect(row(manager, "Past").get_by_role("cell").nth(3)).to_have_text(yesterday)
+        self.expect(row(manager, "Partial").get_by_role("cell").nth(4)).to_have_text("5")
+        self.expect(row(manager, "Partial").get_by_role("cell").nth(5)).to_have_text("2")
+        self.expect(row(manager, "Partial").get_by_role("cell").nth(6)).to_have_text("3")
+        self.expect(row(manager, "Past")).to_contain_text("617.25")
+        self.expect(row(manager, "Past")).to_contain_text("Approved")
+        self.expect(row(manager, "Past")).to_contain_text("Overdue")
+        self.expect(row(manager, "Partial")).to_contain_text("Partial")
+        self.expect(row(manager, "Partial")).to_contain_text("Overdue")
+        self.expect(row(manager, "Rejected only")).to_contain_text("Partial")
+        self.expect(row(manager, "Rejected only")).to_contain_text("Overdue")
+        for name in ("Draft", "Due today", "Future", "Received"):
+            self.expect(row(manager, name)).not_to_contain_text("Overdue")
+        self.expect(manager.locator("#main")).not_to_contain_text(prefix + " foreign")
+        self.expect(manager.locator(f'[data-act="approve:{ids["Draft"]}"]')).to_have_count(1)
+        self.expect(manager.locator('[data-act="newpo"]')).to_have_count(1)
+
+        filters = manager.locator("#procurementFilters")
+        status = filters.locator('select[name="status"]')
+        timing = filters.locator('select[name="timing"]')
+        supplier = filters.locator('select[name="supplier"]')
+        search = filters.get_by_role("searchbox")
+        clear = filters.get_by_role("button", name="Clear filters", exact=True)
+        metric(manager, "open").click()
+        self.expect(status).to_have_value("open")
+        self.expect(metric(manager, "open")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(rows(manager), open_ids)
+        metric(manager, "overdue").click()
+        self.expect(timing).to_have_value("overdue")
+        self.expect(metric(manager, "overdue")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(rows(manager), overdue_ids)
+        clear.click()
+        self.expect(status).to_have_value("")
+        self.expect(timing).to_have_value("")
+        self.expect(metric(manager, "overdue")).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(rows(manager), expected_ids)
+        timing.select_option(value="overdue")
+        self.expect(metric(manager, "overdue")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(rows(manager), overdue_ids)
+        clear.click()
+
+        # Combine remaining documented filters without resetting them when a
+        # summary shortcut is selected, and test reverse select/card syncing.
+        supplier.select_option(value=str(supplier_id))
+        search.fill(prefix)
+        filters.locator('input[name="eta"]').fill(today)
+        metric(manager, "open").click()
+        self.expect(supplier).to_have_value(str(supplier_id))
+        self.expect(search).to_have_value(prefix)
+        self.expect(filters.locator('input[name="eta"]')).to_have_value(today)
+        self.assertEqual(rows(manager), {ids[n] for n in ("Past", "Due today", "Partial", "Rejected only")})
+        status.select_option(value="Received")
+        self.expect(metric(manager, "Received")).to_have_attribute("aria-pressed", "true")
+        self.expect(metric(manager, "open")).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(rows(manager), {ids["Received"]})
+        search.fill(prefix + " does not exist")
+        self.expect(manager.locator("#procurementTable")).to_contain_text("No matching purchase orders.")
+        self.assertEqual(rows(manager), set())
+        self.expect(metric(manager, "Received").locator("strong")).to_have_text(f"{len(received_ids):,}")
+        clear.click()
+        status.select_option(value="Draft")
+        self.expect(metric(manager, "Draft")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(rows(manager), draft_ids)
+        clear.click()
+
+        for width in (390, 768, 1024, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(manager)
+        staff = self.start_role("staff", 390)
+        staff.clock.set_fixed_time("2030-07-01T17:00:00Z")
+        self.go(staff, "Purchase orders", 390)
+        self.assertEqual(rows(staff), expected_ids)
+        self.expect(staff.locator("#procurementTable").get_by_role("columnheader", name="Ordered cost", exact=True)).to_have_count(0)
+        self.expect(staff.locator("#procurementTable")).not_to_contain_text("617.25")
+        self.expect(staff.locator('#main [data-act^="approve:"]')).to_have_count(0)
+        self.expect(staff.locator('#main [data-act="newpo"]')).to_have_count(0)
+        self.expect(staff.locator(f'#main [data-act="receive:{ids["Partial"]}"]')).to_have_count(1)
+        metric(staff, "overdue").click()
+        self.assertEqual(rows(staff), overdue_ids)
+        for width in (390, 768, 1024, 1440):
+            staff.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(staff)
+
+        # Inject a malformed neighboring-store record in an otherwise real
+        # loopback response. It must never become an actionable PO or a false
+        # zero count. Retry after removing the interception uses real data.
+        staff.set_viewport_size({"width": 390, "height": 900})
+        pattern = "**/api/v1/purchase-orders"
+        def invalid_scope(route):
+            result = route.fetch().json()
+            route.fulfill(json=[*result, {**result[0], "id": ids["Foreign"],
+                                         "store_id": 2, "supplier": prefix + " foreign response"}])
+        staff.route(pattern, invalid_scope)
+        try:
+            staff.reload()
+            self.expect(staff.locator("#main .workspace-error")).to_contain_text("Purchase order data unavailable")
+            self.expect(staff.locator("#main")).not_to_contain_text(prefix + " foreign response")
+            self.expect(staff.locator("#main")).not_to_contain_text("No purchase orders yet.")
+            self.expect(staff.locator('#main [data-act^="po:"]')).to_have_count(0)
+            self.expect(staff.locator('#main [data-act^="po-list-filter:"]')).to_have_count(0)
+            self.no_page_overflow(staff)
+        finally:
+            staff.unroute(pattern, invalid_scope)
+        staff.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(staff, "Purchase orders")
+        staff.locator("#procurementFilters").get_by_role("button", name="Clear filters", exact=True).click()
+        self.assertEqual(rows(staff), expected_ids)
+
+        def empty_list(route):
+            route.fulfill(json=[])
+        staff.route(pattern, empty_list)
+        try:
+            staff.reload()
+            self.ready(staff, "Purchase orders")
+            self.expect(staff.locator("#procurementTable")).to_contain_text("No purchase orders yet.")
+            self.expect(staff.locator("#procurementTable")).not_to_contain_text("No matching purchase orders.")
+            self.assertEqual(rows(staff), set())
+            for name in ("open", "Draft", "overdue", "Received"):
+                self.expect(metric(staff, name).locator("strong")).to_have_text("0")
+        finally:
+            staff.unroute(pattern, empty_list)
+
     def test_manager_procurement_and_staff_receipt_recovery(self):
         manager = self.start_role("manager", 1024)
         self.go(manager, "Suppliers", 1024)

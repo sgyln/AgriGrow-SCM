@@ -515,6 +515,207 @@ test("order recovery survives status changes without editing the saved payload",
  assert.match(h.run('orderUIActionScreen(returnedOrder,"return",501)'),/Action no longer available/);
 });
 
+
+// December 19, 16:00 UTC is December 20 at midnight in the business's
+// timezone; overdue comparisons must never use a UTC-day cutoff instead.
+function fixProcurementClock(h,value="2026-12-19T16:00:00Z"){
+ h.context.fixtureClock=value;
+ h.run('Date=class extends Date{constructor(...args){super(...(args.length?args:[fixtureClock]));}static now(){return new Date(fixtureClock).getTime();}}');
+}
+const purchaseList=[
+ {...po,id:411,supplier_id:303,supplier:"First supplier <unsafe>",eta:"2026-12-19",status:"Approved",received:0,cost:987654},
+ {...po,id:412,eta:"2026-12-18",status:"Partial",received:2},
+ {...po,id:413,eta:"2026-12-20",status:"Approved",received:0},
+ {...po,id:414,eta:"2026-12-21",status:"Partial",received:2,supplier_id:302,supplier:"Another supplier",sku:"TOOL-2"},
+ {...draft,id:415,eta:"2026-12-18"},
+ {...po,id:416,eta:"2026-12-18",status:"Received",received:5},
+ // Rejected-only receipt is Partial with zero accepted (not Approved).
+ {...po,id:417,eta:"2026-12-18",status:"Partial",received:0}
+];
+const purchaseActionIds=html=>[...html.matchAll(/data-act="po:(\d+)"/g)].map(m=>Number(m[1])).sort((a,b)=>a-b);
+const purchaseRow=(html,id)=>[...html.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(m=>m[0]).find(row=>row.includes('data-act="po:'+id+'"'));
+function purchaseCard(html,action,label,count){
+ const markup=[...html.matchAll(/<button\b[\s\S]*?<\/button>/g)].map(m=>m[0]).find(card=>card.includes('data-act="po-list-filter:'+action+'"'));
+ assert.ok(markup,"Missing purchase order shortcut: "+action);
+ assert.match(markup,new RegExp(label,"i"));
+ assert.match(markup,new RegExp("<strong[^>]*>\\s*"+count+"\\s*<\\/strong>"));
+}
+
+test("purchase order summaries reconcile store-wide statuses and Manila overdue dates",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);fixProcurementClock(h);
+  // Deliberately include an unexpected cost field on the staff response:
+  // actual API omits it, and the UI must not leak it even when supplied.
+  h.fixture.dashboardPurchaseOrders=purchaseList;
+  assert.equal(h.run("procurementToday()"),"2026-12-20");
+  assert.equal(h.run('procurementToday(new Date("2026-12-19T15:59:59Z"))'),"2026-12-19");
+  const html=await h.render("Purchase orders");
+  assert.deepEqual(purchaseActionIds(html),[411,412,413,414,415,416,417]);
+  for(const [action,label,count] of [["open","Open orders",5],["Draft","Drafts",1],["overdue","Overdue",3],["Received","Received",1]])purchaseCard(html,action,label,count);
+  assert.match(purchaseRow(html,411),/Overdue/i);
+  assert.match(purchaseRow(html,412),/Overdue/i);
+  assert.match(purchaseRow(html,417),/Overdue/i);
+  for(const id of [413,414,415,416])assert.doesNotMatch(purchaseRow(html,id),/Overdue/i,"Due today, future, draft or received must not be marked overdue");
+  assert.match(purchaseRow(html,412),/Partial/);
+  assert.ok(html.includes(h.run('date("2026-12-17T01:00:00Z")')),"Show real creation date");
+  assert.match(html,/First supplier &lt;unsafe&gt;/);
+  assert.doesNotMatch(html,/Pending confirmation|Received this month|Created by|In transit/i);
+  if(role==="manager"){
+   assert.ok(html.includes(h.run("money(5*987654)")),"Manager sees the actual ordered cost");
+   assert.match(html,/data-act="approve:415"|data-act="newpo"/);
+  }else{
+   assert.doesNotMatch(html,/Ordered cost|Unit cost|data-act="(?:approve:|newpo")/);
+   assert.ok(!html.includes(h.run("money(5*987654)")),"Staff must not see ordered cost");
+   assert.match(html,/data-act="receive:411"/);
+  }
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+  assert.ok(h.requests.filter(r=>r.endpoint==="/purchase-orders").every(r=>!Object.hasOwn(r.query,"store_id")));
+ }
+});
+
+
+test("purchase order filters combine supplier, status, expected date, and overdue without mutating records",async()=>{
+ const h=await harness("manager");
+ fixProcurementClock(h);
+ h.context.purchaseFixture=purchaseList;
+ const filterIds=filters=>{
+  h.context.filterFixture={query:"",status:"",supplier:"",eta:"",timing:"",...filters};
+  return Array.from(h.run('procurementListRows(purchaseFixture,filterFixture,"2026-12-20").map(p=>p.id)')).sort((a,b)=>a-b);
+ };
+ assert.deepEqual(filterIds({}),[411,412,413,414,415,416,417]);
+ assert.deepEqual(filterIds({status:"open"}),[411,412,413,414,417]);
+ assert.deepEqual(filterIds({status:"Draft"}),[415]);
+ assert.deepEqual(filterIds({status:"Received"}),[416]);
+ assert.deepEqual(filterIds({timing:"overdue"}),[411,412,417]);
+ assert.deepEqual(filterIds({status:"Partial",timing:"overdue"}),[412,417]);
+ assert.deepEqual(filterIds({status:"Draft",timing:"overdue"}),[]);
+ assert.deepEqual(filterIds({eta:"2026-12-19",status:"open"}),[411,412,417]);
+ assert.deepEqual(filterIds({query:"TOOL-2",supplier:"302",status:"open",eta:"2026-12-21"}),[414]);
+ assert.deepEqual(filterIds({query:"  first supplier  "}),[411]);
+ assert.deepEqual(filterIds({query:"PO-0413"}),[413]);
+ assert.deepEqual(filterIds({query:"missing item"}),[]);
+ h.fixture.dashboardPurchaseOrders=[];
+ const empty=await h.render("Purchase orders");
+ assert.match(empty,/No purchase orders yet/i);
+ assert.doesNotMatch(empty,/No matching purchase orders|Purchase order data unavailable|data-act="po:/i);
+ h.fixture.dashboardPurchaseOrders=purchaseList;
+ assert.deepEqual(purchaseActionIds(await h.render("Purchase orders")),[411,412,413,414,415,416,417]);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+
+test("purchase order status shortcuts synchronize controls, result count and pressed state",async()=>{
+ const h=await harness("manager");fixProcurementClock(h);
+ h.fixture.dashboardPurchaseOrders=purchaseList;
+ await h.render("Purchase orders");
+ // Minimal DOM form double: native input changes and FormData observe the same
+ // values. The real browser suite covers actual selectors and interaction.
+ const values={query:"",status:"",supplier:"",eta:"",timing:""};
+ const controls=Object.fromEntries(Object.keys(values).map(k=>[k,{get value(){return values[k]},set value(v){values[k]=v}}]));
+ const filters=node();Object.defineProperty(filters,"_values",{get:()=>values});
+ filters.querySelector=selector=>controls[selector.match(/name="([^"]+)"/)?.[1]];
+ filters.reset=()=>Object.keys(values).forEach(k=>values[k]="");
+ const result=node(),count=node();
+ const cards=["open","Draft","overdue","Received"].map(key=>{
+  const n=node();n.dataset.poFilter=key;n.setAttribute=(name,v)=>{if(name==="aria-pressed")n.pressed=v;};return n;
+ });
+ const fallback=h.context.document.querySelector, allFallback=h.context.document.querySelectorAll;
+ h.context.document.querySelector=selector=>({"#procurementFilters":filters,"#procurementTable":result,"#procurementCount":count}[selector]||fallback(selector));
+ h.context.document.querySelectorAll=selector=>selector==="[data-po-filter]"?cards:allFallback(selector);
+ await h.action("po-list-filter:open");
+ assert.equal(values.status,"open");
+ assert.equal(values.timing,"");
+ assert.deepEqual(purchaseActionIds(result.innerHTML),[411,412,413,414,417]);
+ assert.equal(count.textContent,"5 purchase orders");
+ assert.equal(cards[0].pressed,"true");
+ values.supplier="301";
+ await h.action("po-list-filter:overdue");
+ assert.equal(values.status,"");
+ assert.equal(values.timing,"overdue");
+ assert.equal(values.supplier,"301","Shortcut should retain supplier filter");
+ assert.deepEqual(purchaseActionIds(result.innerHTML),[412,417]);
+ assert.equal(cards[0].pressed,"false");assert.equal(cards[2].pressed,"true");
+ values.status="Draft";h.run("procurementFiltered()");
+ assert.match(result.innerHTML,/No matching purchase orders/i);
+ assert.doesNotMatch(result.innerHTML,/No purchase orders yet|data-act="po:/i);
+ assert.equal(count.textContent,"0 purchase orders");
+ assert.equal(cards.every(c=>c.pressed==="false"),true);
+ await h.action("po-clear-filters");
+ assert.ok(Object.values(values).every(v=>v===""));
+ assert.deepEqual(purchaseActionIds(result.innerHTML),[411,412,413,414,415,416,417]);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("purchase order ordered cost uses exact centavo arithmetic for large legitimate quantities",async()=>{
+ const h=await harness("manager");
+ const amount=2147483647;
+ h.fixture.dashboardPurchaseOrders=[{...purchaseList[0],qty:amount,cost:amount}];
+ const markup=await h.render("Purchase orders");
+ const total=BigInt(amount)*BigInt(amount);
+ const pesos=new Intl.NumberFormat("en-PH").format(total/100n),cents=String(total%100n).padStart(2,"0");
+ assert.ok(markup.includes("₱"+pesos+"."+cents),"Unsafe Number multiplication would change centavos");
+ assert.doesNotMatch(markup,/NaN|Infinity/);
+});
+
+test("purchase order lists reject malformed or foreign store snapshots rather than fabricating counts",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);
+  const first=role==="manager"?purchaseList[0]:Object.fromEntries(Object.entries(purchaseList[0]).filter(([k])=>k!=="cost"));
+  const invalid=[
+   {bad:true},[null],[first,{...first,id:999,store_id:2,supplier:"Foreign supplier private record"}],
+   [first,{...first,sku:"Duplicate record"}],[{...first,id:0}],[{...first,supplier_id:0}],[{...first,listing_id:-1}],
+   [{...first,id:Number.MAX_SAFE_INTEGER+1}],[{...first,supplier:"  "}],[{...first,product:null}],
+   [{...first,sku:42}],[{...first,qty:0}],[{...first,qty:1.5}],[{...first,qty:Number.MAX_SAFE_INTEGER+1}],
+   [{...first,received:-1}],[{...first,received:6}],[{...first,received:"0"}],[{...first,status:"In transit"}],
+   [{...first,status:"Draft",received:1}],[{...first,status:"Approved",received:1}],
+   [{...first,status:"Partial",received:5}],
+   [{...first,status:"Received",received:4}],[{...first,eta:"2026-02-29"}],[{...first,eta:"2026-12-1"}],
+   [{...first,eta:"2026-13-01"}],[{...first,created:null}],[{...first,created:"not-a-date"}],
+   [{...first,created:"2026-12-17T01:00:00"}],[{...first,created:"2026-02-29T01:00:00Z"}]
+  ];
+  if(role==="manager")invalid.push([{...first,cost:-1}],[{...first,cost:"10"}],[{...first,cost:Number.MAX_SAFE_INTEGER+1}],[{...first,cost:undefined}]);
+  for(const payload of invalid){
+   h.fixture.dashboardPurchaseOrders=payload;
+   const result=await h.render("Purchase orders").then(markup=>({markup}),error=>({error}));
+   if(result.error){
+    assert.match(result.error.message,/Purchase order data unavailable/i);
+    assert.doesNotMatch(result.error.message,/Foreign supplier private record|Duplicate record/);
+   }else{
+    assert.match(result.markup,/Purchase order data unavailable/i);
+    assert.doesNotMatch(result.markup,/Foreign supplier private record|Duplicate record|data-act="(?:po:|receive:|approve:|po-list-filter:)|No purchase orders yet|No matching purchase orders/);
+   }
+  }
+  h.fixture.dashboardPurchaseOrders=[first];
+  assert.deepEqual(purchaseActionIds(await h.render("Purchase orders")),[411],"A valid snapshot recovers after invalid data");
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+});
+
+test("purchase order reload replaces earlier rows with a retryable error and restores only verified records",async()=>{
+ const h=await harness("manager",{hash:"#/purchase-orders",bootstrapOnly:true,session:"fixture-existing"});
+ // VM fake nodes do not parse the DOM, but real screen rendering and reload are exercised.
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ await h.run('action("reload")');
+ const main=()=>h.run('document.querySelector("#main").innerHTML');
+ assert.equal(h.run("page"),"Purchase orders");
+ assert.match(main(),/Rice &lt;unsafe&gt;/);
+ h.fixture.dashboardPurchaseOrders=[{...po,id:999,store_id:2,supplier:"Foreign supplier private record"}];
+ await h.run('action("reload")');
+ assert.match(main(),/Purchase order data unavailable/i);
+ assert.match(main(),/role="alert"/);
+ assert.match(main(),/data-act="reload"/);
+ assert.doesNotMatch(main(),/Foreign supplier private record|Rice &lt;unsafe&gt;|data-act="(?:po:|receive:|approve:)|No purchase orders yet/);
+ h.fixture.purchaseOrdersFailure=true;
+ await h.run('action("reload")');
+ assert.match(main(),/Purchase orders unavailable/i);
+ assert.doesNotMatch(main(),/Foreign supplier private record|Rice &lt;unsafe&gt;|No purchase orders yet/);
+ h.fixture.purchaseOrdersFailure=false;h.fixture.dashboardPurchaseOrders=[po];
+ await h.run('action("reload")');
+ assert.match(main(),/Rice &lt;unsafe&gt;/);
+ assert.doesNotMatch(main(),/role="alert"/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
 test("procurement uncertainty blocks additional drafts and preserves manager-only review",async()=>{
  const h=await harness("manager");
  h.run('state.procurementDraftNotice={payload:{supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-18"},supplier:"Supply <unsafe>",product:"Rice <unsafe>",inFlight:false}');
