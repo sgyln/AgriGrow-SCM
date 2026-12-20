@@ -17,7 +17,7 @@ button.text-button{background:none;border:0;color:var(--green);padding:6px 0;tex
 .notification-unread{background:#f1f7f1;border-radius:8px}
 .notice-icon{display:grid;place-items:center;width:42px;height:42px;border-radius:12px;background:var(--accent);color:var(--green);font-weight:800;font-size:20px;flex-shrink:0}
 .notice-main{flex:1;min-width:0;overflow-wrap:anywhere}
-.notice-meta{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px;margin-top:6px}
+.notice-meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--muted);font-size:13px;margin-top:6px}
 .workspace-error{justify-items:start;max-width:760px;padding:32px}
 @media(max-width:850px){.common-account{grid-template-columns:1fr}}
 @media(max-width:460px){.notification-item{flex-wrap:wrap}.notification-item button{margin-left:54px}.notice-icon{width:36px;height:36px}.workspace-error{padding:20px}}

@@ -104,10 +104,34 @@ function recoveryScreen(){
  app.innerHTML=authLayout("recoveryMain","Reset your password","Account recovery",`<div class="banner" role="status">Self-service password reset is not connected yet. No recovery email can be sent from this version.</div><p>Contact your authorized store administrator or platform administrator for help with your account. If you know your current password, sign in and change it from Account.</p>${btn("Back to sign in","back-sign-in")}`);
  document.querySelector("#recoveryMain")?.focus();
 }
+// The inbox API returns recipient-scoped rows. Validate the complete snapshot
+// before displaying any of it; this is a UI integrity check, not authorization.
+function noticeTimestamp(value){
+ if(typeof value!=="string"||!/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)||!Number.isFinite(Date.parse(value)))return false;
+ const day=value.slice(0,10),midnight=new Date(day+"T00:00:00Z");
+ return day.slice(0,4)!=="0000"&&Number.isFinite(midnight.getTime())&&midnight.toISOString().slice(0,10)===day;
+}
+function noticeSnapshot(rows,recipient){
+ if(!Number.isSafeInteger(recipient)||recipient<=0||!Array.isArray(rows))return null;
+ const seen=new Set(),result=[];
+ for(const n of rows){
+  if(!n||!Number.isSafeInteger(n.id)||n.id<=0||seen.has(n.id)||n.user_id!==recipient||typeof n.message!=="string"||!n.message.trim()||!noticeTimestamp(n.created)||![0,1].includes(n.read))return null;
+  seen.add(n.id);result.push({id:n.id,user_id:n.user_id,message:n.message,created:n.created,read:n.read});
+ }
+ return result;
+}
+const noticeTime=value=>new Intl.DateTimeFormat("en-PH",{year:"numeric",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZone:"Asia/Manila"}).format(new Date(value))+" PHT";
+function noticeDisabledButton(label,action,disabled){
+ return `<button type="button" class="secondary" data-act="${action}" ${disabled?"disabled":""}>${label}</button>`;
+}
+function noticeUnavailable(message,pending){
+ return title("Notifications","Review updates from your workspace.",noticeDisabledButton("Retry inbox","notice-refresh",pending))+
+ `<section class="card fields"><h2>Inbox unavailable</h2><p role="alert">${e(message)}</p><p class="muted" id="noticeStatus" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p></section>`;
+}
 function notificationRows(items,mode="all"){
  if(!items.length)return '<div class="empty"><h3>'+({unread:"No unread notifications",read:"No read notifications"}[mode]||"No notifications")+'</h3><p>'+(mode==="all"?"You’re up to date.":"Try another inbox filter.")+'</p></div>';
  return items.map(n=>{const match=String(n.message||"").match(/\bORD-(\d+)\b/);const orderId=match?Number(match[1]):0;
- return `<article class="notification-item ${n.read?"":"notification-unread"}"><div class="notice-icon" aria-hidden="true">${orderId?"▣":"◉"}</div><div class="notice-main"><strong>${e(n.message)}</strong><div class="notice-meta"><time datetime="${e(n.created)}">${e(date(n.created))}</time>${pill(n.read?"Read":"Unread")}</div></div>${orderId&&user.role!=="admin"&&Number.isSafeInteger(orderId)&&orderId>0?btn("View order","order:"+orderId,"secondary","View "+orderRef(orderId)):""}</article>`;}).join("");
+ return `<article class="notification-item ${n.read?"":"notification-unread"}"><div class="notice-icon" aria-hidden="true">${orderId?"▣":"◉"}</div><div class="notice-main"><strong>${e(n.message)}</strong><div class="notice-meta"><time datetime="${e(n.created)}">${e(noticeTime(n.created))}</time>${pill(n.read?"Read":"Unread")}</div></div>${orderId&&user.role!=="admin"&&Number.isSafeInteger(orderId)&&orderId>0?btn("View order","order:"+orderId,"secondary","View "+orderRef(orderId)):""}</article>`;}).join("");
 }
 function filterNotifications(mode){
  const list=document.querySelector("#noticeList");if(!list)return;
@@ -118,13 +142,28 @@ function filterNotifications(mode){
 }
 async function commonScreen(){
  if(page==="Notifications"){
-  const requestToken=token, version=renderId;
-  const rows=await api("/notifications");
-  if(requestToken!==token||version!==renderId||page!=="Notifications")return "";
-  if(!Array.isArray(rows))throw Error("The inbox response could not be read.");
-  state.notifications=rows;state.notificationVersion=version;const unread=rows.filter(x=>!x.read).length;
+  const requestToken=token, version=renderId, scope=state, recipient=user.id;
+  const current=()=>requestToken===token&&scope===state&&version===renderId&&page==="Notifications"&&user?.id===recipient;
+  // A new load cannot leave an older snapshot actionable, but obsolete
+  // asynchronous responses also cannot erase a newer verified inbox.
+  scope.notifications=null;scope.notificationVersion=null;
+  let rows;
+  try{
+   const response=await api("/notifications");
+   if(!current())return "";
+   rows=noticeSnapshot(response,recipient);
+   if(rows===null)return noticeUnavailable("The inbox response could not be verified. The notification list is hidden. Retry to check your inbox.",scope.noticeWrite?.inFlight===true);
+  }catch(err){
+   if(!current())return "";
+   return noticeUnavailable("The inbox could not be loaded. Retry to check your inbox.",scope.noticeWrite?.inFlight===true);
+  }
+  scope.notifications=rows;scope.notificationVersion=version;const unread=rows.filter(x=>!x.read).length;
+  if(scope.noticeAcknowledged){
+   scope.noticeMessage=unread?"The server acknowledged the read update. Some notifications are still unread; use the Unread filter to review them.":"Read status updated.";
+   scope.noticeAcknowledged=false;
+  }
   const mode=state.notificationMode||"all", pending=state.noticeWrite?.inFlight===true;
-  return title("Notifications","Review updates from your workspace.",'<div class="actions">'+btn("Refresh inbox","notice-refresh","secondary")+(unread?'<button type="button" class="secondary" data-act="read" '+(pending?"disabled":"")+'>Mark all read</button>':"")+'</div>')+
+  return title("Notifications","Review updates from your workspace.",'<div class="actions">'+noticeDisabledButton("Refresh inbox","notice-refresh",pending)+(unread?noticeDisabledButton("Mark all read","read",pending):"")+'</div>')+
   `<section class="card fields"><div class="sectionhead"><div><h2>Inbox</h2><p id="noticeCount" role="status">${fmt(unread)} unread · ${fmt(rows.length)} total</p></div></div><p class="muted">Mark all read applies to every notification currently on the server.</p><p id="noticeStatus" class="notice-status muted" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p><div id="notificationFilters" class="notice-filters" role="group" aria-label="Filter notifications">${[["all","All"],["unread","Unread"],["read","Read"]].map(([v,l])=>`<button type="button" class="secondary ${mode===v?"active":""}" data-notice-mode="${v}" aria-pressed="${mode===v}">${l}</button>`).join("")}</div><div id="noticeList">${notificationRows(rows.filter(n=>mode==="all"||(mode==="unread"?!n.read:!!n.read)),mode)}</div></section>`;
  }
  if(page==="Account"){
@@ -137,27 +176,45 @@ function commonBind(){
  const notice=document.querySelector("#notificationFilters");
  if(notice)notice.querySelectorAll("[data-notice-mode]").forEach(b=>b.addEventListener("click",()=>filterNotifications(b.dataset.noticeMode)));
 }
+// On explicit inbox refresh, keep keyboard users in the inbox. If a user
+// changes filters or moves focus during a pending write, restore that control
+// rather than forcing focus back to a disappeared Mark all read button.
+const noticeFocusKey=()=>({mode:document.activeElement?.dataset?.noticeMode,action:document.activeElement?.dataset?.act});
+async function noticeRender(focus=noticeFocusKey()){
+ const scope=state, version=renderId+1;
+ await render();
+ if(scope!==state||version!==renderId||page!=="Notifications"||!user)return;
+ const main=document.querySelector("#main");
+ if(document.activeElement&&document.activeElement!==document.body&&document.activeElement.isConnected)return;
+ const controls=Array.from(document.querySelectorAll("[data-notice-mode], [data-act]"));
+ const target=controls.find(b=>!b.disabled&&b.getClientRects?.().length&&(focus.mode?b.dataset.noticeMode===focus.mode:focus.action&&focus.action!=="read"&&b.dataset.act===focus.action));
+ (target||document.querySelector('[data-act="notice-refresh"]:not([disabled])')||main)?.focus?.();
+}
 async function markNotificationsRead(){
  if(!user||page!=="Notifications"||state.noticeWrite?.inFlight||state.notificationVersion!==renderId||!state.notifications?.some(n=>!n.read))return;
  const requestToken=token, scope=state;
  const write={inFlight:true};scope.noticeWrite=write;
- scope.noticeMessage="";
+ scope.noticeMessage="";scope.noticeAcknowledged=false;
  const status=document.querySelector("#noticeStatus");if(status)status.textContent="Updating read status…";
+ document.querySelectorAll('[data-act="read"], [data-act="notice-refresh"]').forEach(b=>b.disabled=true);
  try{
   const result=await api("/notifications/read","POST");
   if(result?.ok!==true)throw Error("Read status was not confirmed.");
   if(token!==requestToken||scope!==state)return;
-  scope.noticeMessage="Read status updated.";
-  // Only refresh the active inbox. Do not navigate away from a newer screen.
+  scope.noticeAcknowledged=true;
+  scope.noticeMessage="The server acknowledged the read update. Refresh the inbox to verify current status.";
+  // Never mutate the cached rows based on an acknowledgement alone.
   write.inFlight=false;
-  if(page==="Notifications")await render();
+  if(page==="Notifications")await noticeRender();
  }catch(err){
   if(token!==requestToken||scope!==state)return;
-  scope.noticeMessage="Read status could not be confirmed. Refresh the inbox or try again.";
+  scope.noticeMessage="Read status could not be confirmed. Refresh the inbox to check current status or try again.";
   write.inFlight=false;
   if(page==="Notifications"){
    const msg=document.querySelector("#noticeStatus");if(msg)msg.textContent=scope.noticeMessage;
-   const button=document.querySelector('[data-act="read"]');if(button)button.disabled=false;
+   document.querySelectorAll('[data-act="read"], [data-act="notice-refresh"]').forEach(b=>b.disabled=false);
+   const focus=document.activeElement;
+   if(!focus||focus===document.body||focus.dataset?.act==="read")(document.querySelector('[data-act="read"]')||document.querySelector('[data-act="notice-refresh"]'))?.focus?.();
   }
  }finally{if(scope===state&&scope.noticeWrite===write)write.inFlight=false;}
 }
@@ -225,7 +282,7 @@ async function commonAction(op){
   const p=document.querySelector('#loginform input[name="password"]'),b=document.querySelector('[data-act="toggle-login-password"]');if(p&&b){p.type=p.type==="password"?"text":"password";b.textContent=p.type==="password"?"Show":"Hide";b.setAttribute("aria-pressed",String(p.type==="text"))}return true
  }
  if(op==="read"){await markNotificationsRead();return true}
- if(op==="notice-refresh"){if(user&&page==="Notifications"){if(!state.noticeWrite?.inFlight)state.noticeMessage="";await render(true);}return true}
+ if(op==="notice-refresh"){if(user&&page==="Notifications"&&!state.noticeWrite?.inFlight){if(!state.noticeAcknowledged)state.noticeMessage="";await noticeRender();}return true}
  return false;
 }
 function workspaceError(err){
