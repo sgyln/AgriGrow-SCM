@@ -160,6 +160,176 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(page.locator(".farmer-desktop-nav")).to_be_visible()
         self.no_page_overflow(page)
 
+    def test_farmer_catalog_cart_conflict_focus_and_snapshot_recovery(self):
+        # Read-only journey using isolated rows in the disposable local DB; no
+        # order is submitted. The large fixture reproduces a fractional-cent
+        # presentation error that binary floating-point currency formatting
+        # would otherwise cause for a valid, representable centavo total.
+        prefix = f"QA-FARMER-{secrets.token_hex(4)}"
+        ids = {}
+        with sqlite3.connect(self.fixture_db) as db:
+            for label, store_id, category, price, stock in (
+                ("Packed", 1, "Seeds", 10001, 2),
+                ("Unavailable", 1, "Seeds", 15000, 0),
+                ("Other store", 2, "Seeds", 20000, 3),
+                ("Other category", 1, "Tools", 25000, 3),
+                ("Exact price", 1, "Tools", 2147483647, 4000003),
+            ):
+                ids[label] = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,"
+                    "reserved,threshold,active) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (store_id, f"{prefix}-{label}", f"{prefix} {label}", category,
+                     "pack", price, stock, 0, 0, 1),
+                ).lastrowid
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("DELETE FROM listings WHERE sku LIKE ?", (prefix + "-%",))
+        self.addCleanup(remove_fixtures)
+
+        page = self.start_role("farmer", 390)
+        order_posts = []
+        page.on("request", lambda req: order_posts.append(req.url)
+                if req.method == "POST" and urlsplit(req.url).path == "/api/v1/orders"
+                else None)
+
+        def card(label):
+            return page.locator(".farmer-product").filter(
+                has=page.get_by_role("heading", name=f"{prefix} {label}", exact=True))
+
+        def add_button(label):
+            return card(label).get_by_role("button", name=f"Add {prefix} {label} to cart",
+                                           exact=True)
+
+        def assert_cart_subtotal(amount):
+            self.expect(page.locator(".farmer-summary").locator(".lineitem")
+                        .filter(has_text="Product subtotal")).to_contain_text(amount)
+
+        # Intersect search, category, store and the new out-of-stock filter.
+        page.locator("#farmerSearch").fill(prefix)
+        page.locator('[name="farmerCategory"]').select_option("Seeds")
+        page.locator('[name="farmerStore"]').select_option("1")
+        page.locator('[name="farmerStock"]').select_option("out")
+        self.expect(card("Unavailable")).to_be_visible()
+        self.expect(add_button("Unavailable")).to_be_disabled()
+        self.expect(page.locator(".farmer-product")).to_have_count(1)
+        page.locator('[name="farmerStock"]').select_option("in")
+        self.expect(page.locator(".farmer-product")).to_have_count(1)
+        self.expect(card("Packed")).to_be_visible()
+
+        # Keyboard adds retain focus, and an exhausted card offers a usable
+        # fallback rather than losing focus or advertising another unit.
+        add_button("Packed").focus()
+        add_button("Packed").press("Enter")
+        self.expect(card("Packed")).to_contain_text("1 in cart")
+        self.expect(add_button("Packed")).to_be_focused()
+        add_button("Packed").press("Enter")
+        self.expect(card("Packed")).to_contain_text("2 in cart")
+        self.expect(add_button("Packed")).to_be_disabled()
+        self.expect(card("Packed").get_by_role("button",
+                    name=f"Details for {prefix} Packed", exact=True)).to_be_focused()
+
+        # A malformed (duplicate listing ID) snapshot must not masquerade as
+        # an empty catalog, expose stale Add controls, or discard the cart.
+        pattern = "**/api/v1/listings"
+
+        def duplicate_listing(route):
+            rows = route.fetch().json()
+            packed = next(row for row in rows if row["id"] == ids["Packed"])
+            route.fulfill(json=[*rows, {**packed, "name": prefix + " malformed"}])
+
+        page.route(pattern, duplicate_listing)
+        try:
+            page.locator('.farmer-bottom-nav [data-act="nav:Browse"]').click()
+            self.expect(page.locator("#main .workspace-error")).to_contain_text(
+                "Product data could not be verified.")
+            self.expect(page.locator("#main .farmer-product")).to_have_count(0)
+            self.expect(page.locator('#main [data-act^="add:"]')).to_have_count(0)
+            self.expect(page.locator("#main")).not_to_contain_text(prefix + " malformed")
+            self.expect(page.locator("#main")).not_to_contain_text("No products available")
+        finally:
+            page.unroute(pattern, duplicate_listing)
+        page.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(page)
+        self.expect(card("Packed")).to_contain_text("2 in cart")
+        self.expect(add_button("Packed")).to_be_disabled()
+
+        # Empty successful snapshots have a different message; normal
+        # browsing afterward must still retain the existing cart.
+        def empty_catalog(route):
+            route.fulfill(json=[])
+
+        page.route(pattern, empty_catalog)
+        try:
+            page.locator('.farmer-bottom-nav [data-act="nav:Browse"]').click()
+            self.expect(page.locator("#main")).to_contain_text("No products available")
+            self.expect(page.locator("#main .workspace-error")).to_have_count(0)
+            self.expect(page.locator('#main [data-act^="add:"]')).to_have_count(0)
+        finally:
+            page.unroute(pattern, empty_catalog)
+        self.go(page, "Cart", 390)
+        assert_cart_subtotal("200.02")
+        checkout = page.get_by_role("button", name="Proceed to checkout", exact=True)
+        self.expect(checkout).to_be_enabled()
+        decrement = page.get_by_role("button", name=f"Decrease {prefix} Packed quantity", exact=True)
+        increment = page.get_by_role("button", name=f"Increase {prefix} Packed quantity", exact=True)
+        decrement.focus()
+        decrement.press("Enter")
+        assert_cart_subtotal("100.01")
+        self.expect(decrement).to_be_focused()
+        increment.press("Enter")
+        assert_cart_subtotal("200.02")
+        self.expect(increment).to_be_disabled()
+
+        # A price/stock change is shown on the *existing* line; an explicit
+        # price acceptance does not silently resolve insufficient stock.
+        def changed_listing(route):
+            rows = route.fetch().json()
+            route.fulfill(json=[{**row, "price": 10151, "available": 1}
+                                if row["id"] == ids["Packed"] else row for row in rows])
+
+        page.route(pattern, changed_listing)
+        try:
+            self.go(page, "Cart", 390)
+            row = page.locator(".farmer-cart-row")
+            self.expect(row).to_have_count(1)
+            self.expect(row).to_contain_text("Only 1 currently available")
+            self.expect(row).to_contain_text("Current price:")
+            self.expect(row).to_contain_text("101.51")
+            assert_cart_subtotal("200.02")
+            self.expect(checkout).to_be_disabled()
+            row.get_by_role("button", name="Accept updated price", exact=True).click()
+            assert_cart_subtotal("203.02")
+            self.expect(checkout).to_be_disabled()
+            decrement.press("Enter")
+            assert_cart_subtotal("101.51")
+            self.expect(checkout).to_be_enabled()
+        finally:
+            page.unroute(pattern, changed_listing)
+
+        # A valid high order amount retains the exact centavo across detail,
+        # cart and checkout review without actually posting the order.
+        page.get_by_role("button", name=f"Remove {prefix} Packed", exact=True).click()
+        self.expect(page.locator("#main")).to_contain_text("Your cart is empty")
+        page.set_viewport_size({"width": 1440, "height": 900})
+        self.go(page, "Browse", 1440)
+        page.locator('[name="farmerCategory"]').select_option("")
+        page.locator('[name="farmerStock"]').select_option("all")
+        page.locator("#farmerSearch").fill(prefix + " Exact price")
+        card("Exact price").get_by_role("button", name=f"Details for {prefix} Exact price",
+                                       exact=True).click()
+        self.ready(page, prefix + " Exact price")
+        page.locator("#farmerQty").fill("4000003")
+        page.get_by_role("button", name="Add to cart", exact=True).click()
+        self.expect(page.locator("#main")).to_contain_text("4,000,003 already in your cart.")
+        self.go(page, "Cart", 1440)
+        assert_cart_subtotal("85,899,410,304,509.41")
+        checkout.click()
+        self.ready(page, "Checkout")
+        assert_cart_subtotal("85,899,410,304,509.41")
+        self.no_page_overflow(page)
+        self.assertEqual(order_posts, [], "This read/review journey must not submit an order")
+
     def test_inventory_and_alerts_scoped_status_shortcuts_and_recovery(self):
         # Isolated read-only UI fixtures in the disposable test database. Keep
         # every balance internally consistent and give the low-stock fixture

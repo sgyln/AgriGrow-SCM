@@ -68,9 +68,24 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   }
   if(method==="POST"&&endpoint==="/orders"){
    if(fixture.timeoutCheckout){fixture.timeoutCheckout=false;throw Error("Synthetic network timeout");}
-   return response({...order,id:203,status:"Submitted",lines:[{...order.lines[0],id:503,order_id:203}]});
+   const submitted=JSON.parse(opts.body), listings=fixture.browseListings||[product];
+   const lines=submitted.lines.map((x,i)=>{
+    const listing=listings.find(l=>l.id===x.listing_id)||product;
+    return {...order.lines[0],id:503+i,order_id:203,listing_id:x.listing_id,name:listing.name,
+      sku:listing.sku,unit:listing.unit,qty:x.quantity,price:x.expected_unit_price,returned:0};
+   });
+   const confirmed={...order,id:203,farmer_id:who.id,store_id:submitted.store_id,
+    status:"Submitted",payment_status:"Unpaid",fulfillment:submitted.fulfillment,payment_method:submitted.payment_method,
+    contact:submitted.contact,address:submitted.address,total:lines.reduce((n,x)=>n+x.qty*x.price,0),lines};
+   return response(fixture.modifyCheckoutResponse?fixture.modifyCheckoutResponse(confirmed):confirmed);
   }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
+  if(endpoint==="/listings"){
+   if(fixture.listingsFailure)return response({detail:"Product catalog unavailable"},503);
+   const result=response(Object.hasOwn(fixture,"browseListings")?fixture.browseListings:[product]);
+   if(fixture.holdListings){fixture.holdListings=false;return await new Promise(resolve=>fixture.releaseListings=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/config"&&failConfig)return response({detail:"Configuration unavailable"},503);
   if(endpoint==="/me"&&fixture.failMe)return response({detail:"Identity unavailable"},503);
   if(["/reports/export","/reports/export/movements"].includes(endpoint)){
@@ -2777,4 +2792,222 @@ test("account workspace discards a stale snapshot when navigation changes during
  assert.equal(await late,null);
  assert.equal(h.run("state.accounts[0].name"),"QA Staff");
  assert.doesNotMatch(h.context.lastMarkup,/Delayed private fixture/);
+});
+
+const browseProducts=[
+ product,
+ {...product,id:102,name:"Garden tools",sku:"TOOL-2",category:"Tools",unit:"pc",available:0},
+ {...product,id:103,name:"Other-store seed",sku:"SEED-3",store_id:2,store_name:"Other store <unsafe>",available:4}
+];
+const farmerCardIds=html=>[...html.matchAll(/data-act="productdetail:(\d+)"/g)].map(m=>Number(m[1])).sort((a,b)=>a-b);
+test("farmer browse filters verified public listings by name or SKU, category, store and stock",async()=>{
+ const h=await harness("farmer");h.fixture.browseListings=browseProducts;
+ const initial=await h.render("Browse");
+ assert.deepEqual(farmerCardIds(initial),[101,102,103]);
+ assert.deepEqual(JSON.parse(h.run('JSON.stringify(Object.keys(state.products[0]).sort())')),["available","category","id","name","price","sku","store_id","store_name","unit"]);
+ assert.match(initial,/Other store &lt;unsafe&gt;/);
+ assert.match(initial,/Out of stock/);
+ assert.match(initial,/data-act="add:102"[^>]*disabled/);
+ if(initial.includes('value="out"')){
+  h.run('farmerState().filters.stock="out"');assert.deepEqual(farmerCardIds(await h.render("Browse")),[102]);
+ }
+ for(const [filters,expected] of [
+  [{query:"seed-1"},[101]],[{query:"GARDEN"},[102]],[{category:"Tools"},[102]],
+  [{store:"2"},[103]],[{stock:"in"},[101,103]],
+  [{category:"Seeds",store:"2",stock:"in"},[103]],[{query:"not listed"},[]]
+ ]){
+  h.context.browseFilter={query:"",category:"",store:"",stock:"all",...filters};
+  h.run("farmerState().filters=browseFilter");
+  assert.deepEqual(farmerCardIds(await h.render("Browse")),expected,JSON.stringify(filters));
+ }
+ h.context.browseFilter={query:"",category:"",store:"",stock:"all"};
+ await h.action("farmer-clear-filters");
+ assert.deepEqual(farmerCardIds(h.context.lastMarkup),[101,102,103]);
+ await h.action("add:101");assert.match(h.context.lastMarkup,/1 in cart/);
+ const detail=await h.action("productdetail:101");
+ assert.match(detail,/SEED-1/); assert.match(detail,/bag/); assert.match(detail,/QA Store/);
+ h.fixture.browseListings=[];
+ assert.match(await h.render("Product detail"),/Product unavailable/);
+ assert.doesNotMatch(h.context.lastMarkup,/farmer-detail-add/);
+});
+
+test("farmer product snapshots reject malformed fields, duplicate listing IDs, and contradictory store metadata",async()=>{
+ const h=await harness("farmer");
+ for(const payload of [
+  null,{},[null],[product,{...product,name:"Duplicate fixture"}],
+  [{...product,id:0}],[{...product,id:"101"}],[{...product,id:2147483648}],
+  [{...product,store_id:0}],[{...product,store_id:"1"}],[{...product,store_id:2147483648}],
+  [{...product,name:" "}],[{...product,sku:null}],[{...product,category:""}],
+  [{...product,unit:5}],[{...product,store_name:" "}],[{...product,price:-1}],
+  [{...product,price:0.5}],[{...product,price:Number.MAX_SAFE_INTEGER+1}],
+  [{...product,available:-1}],[{...product,available:"3"}],[{...product,available:Number.MAX_SAFE_INTEGER+1}],
+  [{...product,active:0}],[{...product,active:"1"}],
+  [product,{...product,id:102,store_name:"Contradictory store"}]
+ ]){
+  h.fixture.browseListings=[product];await h.render("Browse");
+  h.fixture.browseListings=payload;
+  await assert.rejects(h.render("Browse"),/Product data could not be verified/i);
+  assert.equal(h.run("state.products"),null);
+  await assert.rejects(h.action("add:101"),/product|catalog|stock|listing/i);
+  assert.equal(h.run("cart.length"),0);
+ }
+ h.fixture.browseListings=[product];await h.render("Browse");
+ h.fixture.listingsFailure=true;
+ await assert.rejects(h.render("Browse"),/Product catalog unavailable|product data/i);
+ assert.equal(h.run("state.products"),null);
+ h.fixture.listingsFailure=false;
+ assert.match(await h.render("Browse"),/Rice &lt;unsafe&gt;/);
+ assert.ok(h.requests.every(x=>x.method==="GET"));
+});
+
+test("farmer browse ignores a stale listing response rather than overwriting a newer snapshot",async()=>{
+ const h=await harness("farmer");
+ h.fixture.browseListings=[{...product,name:"Delayed fixture"}];h.fixture.holdListings=true;
+ const late=h.run("farmerLoadListings()");
+ await new Promise(setImmediate);
+ assert.ok(h.fixture.releaseListings);
+ h.fixture.browseListings=[product];
+ assert.match(await h.render("Browse"),/Rice &lt;unsafe&gt;/);
+ h.fixture.releaseListings();
+ assert.equal(await late,false);
+ assert.equal(h.run("state.products[0].name"),product.name);
+});
+
+test("farmer cart keeps exact centavo totals and never silently proceeds with unavailable or repriced stock",async()=>{
+ const h=await harness("farmer");
+ const expensive={...product,price:Number.MAX_SAFE_INTEGER-1,available:3};
+ h.fixture.browseListings=[expensive];await h.render("Browse");await h.action("add:101");
+ const cartMarkup=await h.render("Cart");
+ assert.match(cartMarkup,/₱90,071,992,547,409\.90/);
+ h.fixture.browseListings=[{...expensive,price:expensive.price-1}];
+ const repriced=await h.render("Cart");
+ assert.match(repriced,/Current price: ₱90,071,992,547,409\.89/);
+ assert.match(repriced,/data-act="checkout"[^>]*disabled/);
+ await h.action("farmer-accept-price:101");
+ assert.equal(h.run("cart[0].price"),expensive.price-1);
+ h.fixture.browseListings=[];const unavailable=await h.render("Cart");
+ assert.match(unavailable,/no longer available/i);
+ assert.match(unavailable,/data-act="checkout"[^>]*disabled/);
+ assert.ok(h.requests.every(x=>x.method==="GET"));
+});
+
+test("farmer checkout retains the exact request and cart when a confirmation cannot be verified",async()=>{
+ const invalid=[
+  o=>({...o,farmer_id:999}),o=>({...o,store_id:999}),o=>({...o,status:"Ready"}),
+  o=>({...o,payment_status:"Paid"}),o=>({...o,fulfillment:"Delivery",address:"Wrong address"}),
+  o=>({...o,payment_method:"Bank transfer"}),o=>({...o,contact:"Wrong contact"}),
+  o=>({...o,address:"Wrong address"}),o=>({...o,total:o.total+1}),
+  o=>({...o,lines:o.lines.map(x=>({...x,listing_id:999}))}),
+  o=>({...o,lines:o.lines.map(x=>({...x,qty:x.qty+1})),total:o.total*2}),
+  o=>({...o,lines:o.lines.map(x=>({...x,price:x.price-1})),total:o.total-1}),
+  o=>({...o,lines:[]}),o=>({...o,id:0})
+ ];
+ const h=await harness("farmer");
+ await h.render("Browse");await h.action("add:101");await h.action("checkout");
+ const payload={fulfillment:"Pickup",payment_method:"Cash",contact:"Private checkout contact",address:""};
+ for(const modify of invalid){
+  h.fixture.modifyCheckoutResponse=modify;
+  h.context.fixtureForm=form(payload);
+  await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+  assert.equal(h.run("page"),"Checkout");
+  assert.equal(h.run("cart.length"),1);
+  assert.ok(h.run("!!farmerState().pending"));
+  assert.doesNotMatch(h.context.lastMarkup,/Order submitted/);
+  const persisted=h.storage.get("agri_pending_checkout:2");
+  assert.ok(persisted);assert.doesNotMatch(persisted,/Private checkout contact|contact|address/);
+ }
+ delete h.fixture.modifyCheckoutResponse;
+ h.context.fixtureForm=form(payload);
+ await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ assert.equal(h.run("page"),"Order confirmation");
+ assert.match(h.context.lastMarkup,/ORD-0203/);
+ assert.equal(h.run("cart.length"),0);
+ assert.equal(h.storage.has("agri_pending_checkout:2"),false);
+ const attempts=h.requests.filter(x=>x.endpoint==="/orders"&&x.method==="POST");
+ assert.equal(attempts.length,invalid.length+1);
+ assert.equal(new Set(attempts.map(x=>x.headers["Idempotency-Key"])).size,1);
+ assert.equal(new Set(attempts.map(x=>x.body)).size,1);
+});
+
+test("farmer orderable quantity and cart limits match the API without rounding or allowing a write",async()=>{
+ const h=await harness("farmer");
+ h.fixture.browseListings=[{...product,available:Number.MAX_SAFE_INTEGER,price:1}];
+ await h.render("Browse");
+ const detail=await h.action("productdetail:101");
+ assert.match(detail,/max="2147483647"/);
+ await assert.rejects(h.run('farmerAdd(101,2147483648)'),/quantity|limit/i);
+ assert.equal(h.run("cart.length"),0);
+ await h.run('farmerAdd(101,2147483647)');
+ assert.equal(h.run("cart[0].qty"),2147483647);
+ await assert.rejects(h.action("increment:101"),/quantity|stock|limit/i);
+ // Construct a maximally full valid cart without making 100 redundant page renders.
+ h.fixture.browseListings=Array.from({length:101},(_,i)=>({...product,id:i+1,sku:"QA-"+(i+1)}));
+ await h.render("Browse");
+ h.run("cart=state.products.slice(0,100).map(x=>({...x,qty:1}))");
+ await assert.rejects(h.action("add:101"),/cart|line|product|100|limit/i);
+ assert.equal(h.run("cart.length"),100);
+ // A single line fits safely, two units exceed JS/API integer total range.
+ h.fixture.browseListings=[{...product,price:Number.MAX_SAFE_INTEGER,available:3}];
+ h.run("cart=[]");await h.render("Browse");await h.action("add:101");
+ await assert.rejects(h.action("increment:101"),/total|limit|range/i);
+ assert.equal(h.run("cart[0].qty"),1);
+ assert.ok(h.requests.every(x=>x.method==="GET"));
+});
+
+test("farmer submission from a stale or invalidated checkout cannot reserve stock",async()=>{
+ const h=await harness("farmer");
+ await h.render("Browse");await h.action("add:101");await h.action("checkout");
+ h.context.fixtureForm=form({fulfillment:"Pickup",payment_method:"Cash",contact:"Synthetic checkout contact",address:""});
+ // A checkout DOM is no longer current once a later render navigates away.
+ await h.render("Browse");
+ await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ assert.equal(h.requests.filter(x=>x.endpoint==="/orders"&&x.method==="POST").length,0);
+ await h.action("checkout");
+ h.fixture.browseListings=[{...product,price:-1}];
+ await assert.rejects(h.render("Checkout"),/Product data could not be verified/i);
+ // The VM render override throws the catalog failure rather than displaying
+ // the browser's generic workspace error + retry.
+ await assert.rejects(h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})'),/Product data could not be verified/i);
+ assert.equal(h.requests.filter(x=>x.endpoint==="/orders"&&x.method==="POST").length,0);
+ assert.equal(h.run("cart.length"),1);
+ assert.equal(h.run("!!farmerState().pending"),false);
+});
+
+test("farmer reload restores an outstanding attempt and can retry while catalog is unavailable",async()=>{
+ const h=await harness("farmer");
+ await h.render("Browse");await h.action("add:101");await h.action("checkout");
+ const payload={fulfillment:"Delivery",payment_method:"Bank transfer",contact:"Private fixture phone",address:"Private fixture delivery address"};
+ h.fixture.timeoutCheckout=true;h.context.fixtureForm=form(payload);
+ await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ const stored=h.storage.get("agri_pending_checkout:2");
+ assert.ok(stored);assert.doesNotMatch(stored,/Private fixture|contact|address/);
+ h.run("state={};cart=[]");
+ h.fixture.listingsFailure=true;
+ const reads=h.requests.filter(r=>r.endpoint==="/listings").length;
+ const frozenCart=await h.render("Cart");
+ assert.match(frozenCart,/Original submitted cart/);assert.match(frozenCart,/Recover order/);
+ assert.doesNotMatch(frozenCart,/This listing is no longer available/);
+ const recovery=await h.action("checkout");
+ assert.match(recovery,/Recover your order/);
+ assert.match(recovery,/Re-enter the same contact and delivery address/);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/listings").length,reads);
+ assert.equal(h.run("farmerState().pending.restored"),true);
+ h.context.fixtureForm=form(payload);
+ await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ assert.equal(h.run("page"),"Order confirmation");
+ assert.equal(h.storage.has("agri_pending_checkout:2"),false);
+ const posted=h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="POST");
+ assert.equal(posted.length,2);
+ assert.equal(posted[0].headers["Idempotency-Key"],posted[1].headers["Idempotency-Key"]);
+ assert.equal(posted[0].body,posted[1].body);
+});
+
+test("farmer only clears confirmed API rejections and compares server-normalized contact text",async()=>{
+ const h=await harness("farmer");
+ assert.equal(h.run('farmerDefinitiveRejection({status:503,message:"Insufficient available stock"})'),false);
+ assert.equal(h.run('farmerDefinitiveRejection({message:"Record not found"})'),false);
+ assert.equal(h.run('farmerDefinitiveRejection({status:409,message:"Price changed; review cart"})'),true);
+ assert.equal(h.run('farmerDefinitiveRejection({status:422,message:"Idempotency-Key required"})'),false);
+ assert.equal(h.run('farmerDefinitiveRejection({status:404,message:"Record not found"})'),true);
+ assert.equal(h.run('farmerServerText("\u0085\u001c contact \u0085")'),"contact");
 });
