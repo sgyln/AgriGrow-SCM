@@ -16,8 +16,8 @@ const product={id:101,store_id:1,name:"Rice <unsafe>",sku:"SEED-1",category:"See
 const supplier={id:301,store_id:1,name:"Supply <unsafe>",contact:"QA contact",lead_days:3,active:1};
 const po={id:401,store_id:1,supplier_id:301,listing_id:101,supplier:supplier.name,product:product.name,sku:product.sku,qty:5,cost:1500,received:2,eta:"2026-12-18",status:"Partial",created:date,outstanding:3,rejected_total:1,history_reconciled:true,receipt_history:[{id:601,created:date,accepted:2,rejected:1,lot:"Lot 1",expiry:"2027-01-01",reason:"QA reason"}]};
 const draft={...po,id:402,status:"Draft",received:0,outstanding:5,rejected_total:0,receipt_history:[]};
-const order={id:201,store_id:1,farmer_id:2,contact:"Synthetic contact",address:"Synthetic address",status:"Ready",fulfillment:"Pickup",payment_method:"Cash",payment_status:"Unpaid",total:25000,created:date,updated:date,notes:"QA notes",lines:[{id:501,listing_id:101,name:product.name,sku:product.sku,unit:product.unit,qty:2,price:product.price,returned:0}]};
-const completed={...order,id:202,status:"Completed",completed_at:date,payment_status:"Paid"};
+const order={id:201,store_id:1,farmer_id:2,contact:"Synthetic contact",address:"",status:"Ready",fulfillment:"Pickup",payment_method:"Cash",payment_status:"Unpaid",total:25000,created:date,updated:date,completed_at:null,notes:"QA notes",lines:[{id:502,order_id:201,listing_id:101,name:product.name,sku:product.sku,unit:product.unit,qty:2,price:product.price,returned:0}]};
+const completed={...order,id:202,status:"Completed",completed_at:date,payment_status:"Paid",lines:[{...order.lines[0],id:501,order_id:202}]};
 const store={id:1,name:"QA Store",location:"Bacolod",active:1};
 const account={id:3,name:"QA Staff",email:"staff@example.invalid",role:"staff",store_id:1,active:1};
 const audit={id:701,entity:"Inventory",ref:101,actor:"QA manager",created:date,action:"Adjusted",reason:"QA reason",store_id:1};
@@ -68,7 +68,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   }
   if(method==="POST"&&endpoint==="/orders"){
    if(fixture.timeoutCheckout){fixture.timeoutCheckout=false;throw Error("Synthetic network timeout");}
-   return response({...order,id:203,status:"Submitted"});
+   return response({...order,id:203,status:"Submitted",lines:[{...order.lines[0],id:503,order_id:203}]});
   }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
   if(endpoint==="/config"&&failConfig)return response({detail:"Configuration unavailable"},503);
@@ -1844,4 +1844,298 @@ test("catalog price display and range maintain adjacent centavos at the maximum 
  markup=await h.render("Catalog");assert.deepEqual(catalogActionIds(markup),[107]);
  catalogFilters(h,{min_price:"12.",max_price:"12."});
  markup=await h.render("Catalog");assert.deepEqual(catalogActionIds(markup),[108]);
+});
+
+// S16: fixture records share the production order/line schema and represent
+// only scoped snapshots, not real customer or transaction data.
+function orderFixture(id,options={}){
+ const {line={},...fields}=options;
+ const o={...order,id,...fields};
+ const l={...order.lines[0],id:id+1000,order_id:id,...line};
+ return {...o,lines:[l]};
+}
+const queueOrders=[
+ orderFixture(211,{status:"Submitted",contact:"QA <unsafe> contact",created:"2026-12-19T15:59:59Z",updated:"2026-12-19T15:59:59Z"}),
+ orderFixture(212,{status:"Submitted",farmer_id:5,created:"2026-12-19T16:00:00Z",updated:"2026-12-19T16:00:00Z"}),
+ orderFixture(213,{status:"Confirmed",fulfillment:"Delivery",address:"Synthetic delivery address"}),
+ orderFixture(214,{status:"Ready",fulfillment:"Delivery",address:"Synthetic delivery address",payment_status:"Paid"}),
+ orderFixture(215,{status:"Completed",completed_at:date,payment_status:"Paid"}),
+ orderFixture(216,{status:"Cancelled",line:{name:"Cancelled <unsafe> item",sku:"CANCEL-1"}})
+];
+const queueRow=(html,id)=>[...html.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(match=>match[0]).find(row=>row.includes('data-act="order:'+id+'"'));
+function queueCard(html,status,label,count){
+ const markup=[...html.matchAll(/<button\b[\s\S]*?<\/button>/g)].map(m=>m[0]).find(card=>card.includes('data-ou-status="'+status+'"'));
+ assert.ok(markup,"Missing order status shortcut: "+status);
+ assert.match(markup,new RegExp(label,"i"));
+ assert.match(markup,new RegExp("<strong[^>]*>\\s*"+count+"\\s*<\\/strong>"));
+}
+function queueFilters(h,filters){
+ h.context.orderFilterFixture=filters;
+ h.run('orderUIState().filters={...orderFilterFixture}');
+}
+const queueActionIds=html=>[...new Set([...html.matchAll(/data-act="order:(\d+)"/g)].map(m=>Number(m[1])))].sort((a,b)=>a-b);
+
+test("store order queue cards count actual scoped statuses and retain independent fulfillment and payment",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);h.fixture.dashboardOrders=queueOrders;
+  const html=await h.render("Orders");
+  for(const [status,label,count] of [["Submitted","Awaiting confirmation",2],["Confirmed","Processing",1],["Ready","Ready for handover",1],["Completed","Completed",1]])queueCard(html,status,label,count);
+  assert.deepEqual(queueActionIds(html),[211,212,213,214,215,216]);
+  assert.match(queueRow(html,214),/Ready/);
+  assert.match(queueRow(html,214),/Delivery/);
+  assert.match(queueRow(html,214),/Paid/);
+  assert.match(queueRow(html,216),/Cancelled/);
+  assert.match(html,/Order tracking/i);
+  assert.doesNotMatch(html,/Synthetic delivery address|QA &lt;unsafe&gt; contact/,"Queue should not display contact/address");
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+  assert.ok(h.requests.filter(r=>r.endpoint==="/orders").every(r=>!Object.hasOwn(r.query,"store_id")));
+  if(role==="staff")assert.doesNotMatch(html,/data-act="return:|data-act="neworder/);
+ }
+});
+
+test("order queue filters intersect and use Manila calendar days; invalid dates remove actionable rows",async()=>{
+ const h=await harness("manager");h.fixture.dashboardOrders=queueOrders;
+ const apply=async(filters,expected)=>{
+  queueFilters(h,filters);
+  const html=await h.render("Orders");
+  assert.deepEqual(queueActionIds(html),expected);
+  queueCard(html,"Submitted","Awaiting confirmation",2);
+  queueCard(html,"Confirmed","Processing",1);
+  return html;
+ };
+ await apply({status:"Submitted"},[211,212]);
+ await apply({q:"  qa <unsafe> contact ",status:"Submitted"},[211]);
+ await apply({status:"Ready",fulfillment:"Delivery",payment:"Paid"},[214]);
+ await apply({status:"Confirmed",fulfillment:"Delivery",payment:"Paid"},[]);
+ await apply({from:"2026-12-19",to:"2026-12-19",status:"Submitted"},[211]);
+ await apply({from:"2026-12-20",to:"2026-12-20",status:"Submitted"},[212]);
+ const invalid=await apply({from:"2026-12-20",to:"2026-12-19"},[]);
+ assert.match(invalid,/Start date must not be after end date|Invalid date range/i);
+ assert.doesNotMatch(invalid,/No orders match|No orders yet\./i);
+ const nomatch=await apply({q:"not a real order"},[]);
+ assert.match(nomatch,/No orders match|No matching orders/i);
+ queueFilters(h,{});h.fixture.dashboardOrders=[];
+ const empty=await h.render("Orders");
+ assert.match(empty,/No orders yet/i);
+ assert.doesNotMatch(empty,/No orders match|No matching orders|Invalid date range/i);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("order snapshot validation rejects duplicates, corrupt totals, invalid line references and unknown workflow states",async()=>{
+ const h=await harness("manager",{demo:false});
+ const first=queueOrders[0];
+ const invalid=[
+  null,{orders:[first]},[null],[first,first],[{...first,id:0}],[{...first,id:Number.MAX_SAFE_INTEGER+1}],
+  [{...first,store_id:2,contact:"Foreign private contact"}],[{...first,farmer_id:0}],
+  [{...first,status:"Dispatched"}],[{...first,fulfillment:"Courier"}],[{...first,payment_method:"Card"}],[{...first,payment_status:"Refunded"}],
+  [{...first,total:-1}],[{...first,total:25001}],[{...first,total:"25000"}],[{...first,created:"not-a-date"}],
+  [{...first,updated:null}],[{...first,status:"Completed",completed_at:null}],[{...first,contact:null}],
+  [{...first,created:"2026-12-17T01:00:00"}],[{...first,created:"2026-12-17"}],
+  [{...first,lines:[]}],[{...first,lines:[{...first.lines[0],order_id:999}]}],
+  [{...first,lines:[{...first.lines[0],listing_id:0}]}],
+  [{...first,lines:[{...first.lines[0],qty:0}]}],
+  [{...first,lines:[{...first.lines[0],qty:1.5}]}],
+  [{...first,lines:[{...first.lines[0],price:-1}]}],
+  [{...first,lines:[{...first.lines[0],returned:3}]}],
+  [{...first,total:50000,lines:[first.lines[0],first.lines[0]]}],
+  [first,{...queueOrders[1],lines:[{...queueOrders[1].lines[0],id:first.lines[0].id}]}]
+ ];
+ h.context.validOrders=queueOrders;
+ assert.equal(h.run("orderUIValid(validOrders)"),true);
+ for(const payload of invalid){
+  h.context.invalidOrders=payload;
+  assert.equal(h.run("orderUIValid(invalidOrders)"),false,JSON.stringify(payload));
+  h.fixture.dashboardOrders=payload;
+  await assert.rejects(h.render("Orders"),/order.*unavailable|invalid.*order/i);
+  assert.equal(h.run("state.orders==null||state.orders.length===0"),true,"Invalid read must clear stale orders");
+ }
+ h.fixture.dashboardOrders=queueOrders;
+ assert.deepEqual(queueActionIds(await h.render("Orders")),[211,212,213,214,215,216]);
+});
+
+test("order read validates manager and staff store scope and farmers' own orders, including direct actions",async()=>{
+ for(const role of ["manager","staff","farmer"]){
+  const h=await harness(role);
+  const foreign=role==="farmer"?{...order,farmer_id:99}:{...order,store_id:99};
+  h.fixture.dashboardOrders=[foreign];
+  await assert.rejects(h.render("Orders"),/order.*unavailable|invalid.*order/i);
+  await assert.rejects(h.action("order:201"),/order.*unavailable|invalid.*order/i);
+  if(role!=="farmer")await assert.rejects(h.action("transition:201:handover"),/order.*unavailable|invalid.*order/i);
+  h.fixture.dashboardOrders=role==="farmer"?[order,{...completed,store_id:2}]:[order,completed];
+  const html=await h.render("Orders");
+  assert.ok(html.includes("ORD-0201"));
+  assert.ok(html.includes("ORD-0202"));
+  const detail=await h.action("order:202");
+  if(role!=="manager")assert.doesNotMatch(detail,/data-act="return:/);
+  if(role==="farmer")assert.doesNotMatch(detail,/data-act="transition:\d+:(?:confirm|prepare|handover|payment)/);
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+ const admin=await harness("admin");
+ await assert.rejects(admin.action("order:201"),/unavailable/i);
+ assert.ok(admin.requests.every(r=>r.endpoint!=="/orders"));
+});
+
+test("order tracking uses actual submitted/completed timestamps and never invents dispatch events",async()=>{
+ const h=await harness("manager");
+ const created="2026-12-19T15:55:00Z",completed_at="2026-12-19T18:00:00Z";
+ const example=orderFixture(301,{status:"Completed",fulfillment:"Delivery",address:"QA address",created,updated:completed_at,completed_at});
+ h.fixture.dashboardOrders=[example];
+ const markup=await h.render("Orders");
+ assert.match(markup,/Order tracking/i);
+ assert.match(markup,/ORD-0301/);
+ for(const t of [created,completed_at])assert.ok(markup.includes(h.run("orderUITime("+JSON.stringify(t)+")")),"Missing actual timestamp");
+ assert.match(markup,/Time not recorded separately/i);
+ assert.match(markup,/aria-current="step"[^>]*class="ou-current"|class="ou-current"[^>]*aria-current="step"/);
+ // Unsupported delivery lifecycle must not appear as a completed step.
+ assert.doesNotMatch(markup,/<strong>\s*(?:Dispatched|Out for delivery|Picked &amp; packed|Delivered)\s*<\/strong>/i);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("order reload discards invalid and failed snapshots, offers retry and restores only verified data",async()=>{
+ const h=await harness("manager",{hash:"#/orders",bootstrapOnly:true,session:"fixture-existing"});
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ const main=()=>h.run('document.querySelector("#main").innerHTML');
+ await h.run('action("reload")');
+ assert.match(main(),/ORD-0201/);
+ h.fixture.dashboardOrders=[{...order,store_id:9,contact:"Foreign private contact"}];
+ await h.run('action("reload")');
+ assert.match(main(),/order.*unavailable|invalid.*order/i);
+ assert.match(main(),/data-act="reload"/);
+ assert.doesNotMatch(main(),/ORD-0201|Foreign private contact|data-act="order:|No orders yet/);
+ h.fixture.orderQueueFailure=true;
+ await h.run('action("reload")');
+ assert.match(main(),/unavailable/i);
+ assert.doesNotMatch(main(),/ORD-0201|Foreign private contact|No orders yet/);
+ h.fixture.orderQueueFailure=false;h.fixture.dashboardOrders=[order];
+ await h.run('action("reload")');
+ assert.match(main(),/ORD-0201/);
+ assert.doesNotMatch(main(),/role="alert"[^>]*class="workspace-error"/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("order queue displays exact centavos at the supported maximum safe total",async()=>{
+ const h=await harness("manager");
+ const amount=Number.MAX_SAFE_INTEGER;
+ const max=orderFixture(222,{total:amount,line:{qty:1,price:amount}});
+ const adjacent=orderFixture(223,{total:amount-1,line:{qty:1,price:amount-1}});
+ h.fixture.dashboardOrders=[max,adjacent];
+ const markup=await h.render("Orders");
+ assert.match(queueRow(markup,222),/₱90,071,992,547,409\.91/);
+ assert.match(queueRow(markup,223),/₱90,071,992,547,409\.90/);
+ assert.doesNotMatch(markup,/NaN|Infinity/);
+});
+
+test("order table prioritizes submitted then confirmed then ready, with newest same-status orders first",async()=>{
+ const h=await harness("manager");
+ h.fixture.dashboardOrders=[queueOrders[4],queueOrders[5],queueOrders[1],queueOrders[3],queueOrders[2],queueOrders[0]];
+ const html=await h.render("Orders");
+ const ids=[...html.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(m=>m[0].match(/data-act="order:(\d+)"/)?.[1]).filter(Boolean).map(Number);
+ assert.deepEqual(ids,[212,211,213,214,215,216]);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("order status shortcuts and selected tracking synchronize with live filters and clear invalid previews",async()=>{
+ const h=await harness("manager");h.fixture.dashboardOrders=queueOrders;
+ await h.render("Orders");
+ assert.equal(h.run("orderUIState().trackingId"),212);
+ const events={},resultEvents={};
+ const values={q:"",status:"",fulfillment:"",payment:"",from:"",to:""};
+ const controls=Object.keys(values).map(name=>({name,get value(){return values[name]},set value(v){values[name]=v}}));
+ for(const control of controls)controls[control.name]=control;
+ const filters=node(),error=node(),result=node(),count=node(),tracking=node();
+ filters.elements=controls;
+ Object.defineProperty(filters,"_values",{get:()=>values});
+ filters.querySelector=s=>s==="#ou-filter-error"?error:null;
+ filters.addEventListener=(type,fn)=>{events[type]=fn};
+ const shortcuts=["Submitted","Confirmed","Ready","Completed"].map(status=>{
+  const el=node();el.dataset.ouStatus=status;
+  el.addEventListener=(type,fn)=>{el[type]=fn};
+  el.setAttribute=(name,v)=>{if(name==="aria-pressed")el.pressed=v};
+  return el;
+ });
+ const tracks=queueOrders.map(o=>{
+  const el=node();el.dataset.ouTrack=String(o.id);
+  el.setAttribute=(name,v)=>{if(name==="aria-pressed")el.pressed=v};
+  return el;
+ });
+ result.addEventListener=(type,fn)=>{resultEvents[type]=fn};
+ result.querySelectorAll=s=>s==="[data-ou-track]"?tracks:[];
+ const fallback=h.context.document.querySelector, allFallback=h.context.document.querySelectorAll;
+ h.context.document.querySelector=s=>s==="#ou-operation-form"?null:({"#ou-filters":filters,"#ou-results":result,"#ou-results-count":count,"#ou-tracking":tracking}[s]||fallback(s));
+ h.context.document.querySelectorAll=s=>s==="[data-ou-status]"?shortcuts:allFallback(s);
+ // Bind the real event handlers to the VM fixtures. The CI browser tests
+ // exercise the actual DOM, keyboard and responsive implementation separately.
+ h.run("orderBind()");
+ events.input();
+ assert.deepEqual(queueActionIds(result.innerHTML),[211,212,213,214,215,216]);
+ assert.match(tracking.innerHTML,/ORD-0212/);
+ resultEvents.click({target:{closest:()=>tracks[0]}});
+ assert.match(tracking.innerHTML,/ORD-0211/);
+ assert.equal(h.run("orderUIState().trackingId"),211);
+ assert.equal(tracks[0].pressed,"true");assert.equal(tracks[1].pressed,"false");
+ values.fulfillment="Delivery";events.input();
+ assert.deepEqual(queueActionIds(result.innerHTML),[213,214]);
+ assert.match(tracking.innerHTML,/ORD-0213/);
+ assert.match(tracking.innerHTML,/Dispatch and in-transit tracking are not available/);
+ shortcuts[2].click();
+ assert.equal(values.status,"Ready");assert.equal(values.fulfillment,"Delivery");
+ assert.equal(shortcuts[2].pressed,"true");
+ assert.deepEqual(queueActionIds(result.innerHTML),[214]);
+ assert.match(tracking.innerHTML,/ORD-0214/);
+ // The previously selected row is not visible: a stale track click cannot
+ // restore its details while filters are active.
+ resultEvents.click({target:{closest:()=>tracks[0]}});
+ assert.match(tracking.innerHTML,/ORD-0214/);
+ shortcuts[2].click();
+ assert.equal(values.status,"");assert.equal(values.fulfillment,"Delivery");
+ assert.equal(shortcuts[2].pressed,"false");
+ assert.deepEqual(queueActionIds(result.innerHTML),[213,214]);
+ assert.match(tracking.innerHTML,/ORD-0214/,"Keep selected order if still visible");
+ values.from="2026-12-20";values.to="2026-12-19";events.input();
+ assert.match(error.textContent,/Start date must not be after end date/);
+ assert.match(count.textContent,/Invalid date range/);
+ assert.deepEqual(queueActionIds(result.innerHTML),[]);
+ assert.match(tracking.innerHTML,/No order selected/);
+ assert.doesNotMatch(tracking.innerHTML,/ORD-0214/);
+ assert.equal(h.run("orderUIState().trackingId"),null);
+ values.from="";values.to="";events.input();
+ assert.equal(error.textContent,"");
+ assert.match(count.textContent,/2 of 6 orders/);
+ assert.match(tracking.innerHTML,/ORD-0213/);
+ values.q="missing";events.input();
+ assert.match(result.innerHTML,/No orders match your filters/);
+ assert.match(tracking.innerHTML,/No order selected/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("only local demo pickup rows permit legacy null contact/address without inventing customer details",async()=>{
+ const local=await harness("manager");
+ const production=await harness("manager",{demo:false});
+ assert.equal(local.run("config.demo"),true);
+ assert.equal(production.run("config.demo"),false);
+ const legacy={...completed,contact:null,address:null};
+ for(const status of ["Submitted","Confirmed","Ready","Completed","Cancelled"]){
+  const seed={...legacy,status,completed_at:status==="Completed"?date:null};
+  local.fixture.dashboardOrders=[seed];
+  const queue=await local.render("Orders");
+  assert.match(queue,/ORD-0202/);
+  assert.match(queue,/Farmer #2/);
+  assert.doesNotMatch(queue,/\bnull\b|Synthetic contact/);
+  const detail=await local.action("order:202");
+  assert.match(detail,/Not recorded/);
+  production.fixture.dashboardOrders=[seed];
+  await assert.rejects(production.render("Orders"),/Order data unavailable/i);
+ }
+ for(const payload of [
+  [{...legacy,fulfillment:"Delivery"}],
+  [{...legacy,fulfillment:"Delivery",contact:"QA contact",address:""}],
+  [{...order,contact:" "}],[{...order,address:42}]
+ ]){
+  local.fixture.dashboardOrders=payload;
+  await assert.rejects(local.render("Orders"),/Order data unavailable/i);
+  production.fixture.dashboardOrders=payload;
+  await assert.rejects(production.render("Orders"),/Order data unavailable/i);
+ }
+ production.fixture.dashboardOrders=[order];
+ assert.match(await production.render("Orders"),/ORD-0201/,"Canonical pickup address is an empty string");
 });

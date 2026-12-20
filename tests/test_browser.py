@@ -816,6 +816,241 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(rows.filter(has_text="Issue")).to_have_count(1)
         self.expect(rows.filter(has_text="Return")).to_have_count(1)
 
+    def test_order_queue_scoped_status_filters_tracking_and_recovery(self):
+        # Exercise the real workflow in the loopback test database. Compare
+        # queue totals and rows to the authenticated store API, not canned UI
+        # values; use interception only for explicit failure/empty cases.
+        manager = self.start_role("manager", 1440)
+        manager_token = manager.evaluate("sessionStorage.getItem('agri_token')")
+        farmer_login = manager.request.post(self.url + "/api/v1/auth/demo-sign-in",
+                                            data={"role": "farmer"})
+        self.assertEqual(farmer_login.status, 200)
+        farmer_token = farmer_login.json()["token"]
+        prefix = "Order QA " + secrets.token_hex(4)
+
+        def call(path, token, data=None):
+            headers = {"Authorization": "Bearer " + token}
+            if data is None:
+                response = manager.request.get(self.url + "/api/v1" + path, headers=headers)
+            else:
+                response = manager.request.post(
+                    self.url + "/api/v1" + path, data=data,
+                    headers={**headers, "Idempotency-Key": secrets.token_urlsafe(18)})
+            self.assertEqual(response.status, 200, response.text())
+            return response.json()
+
+        products = call("/listings", farmer_token)
+        scoped = next(x for x in products if x["store_id"] == 1 and x["available"] >= 4)
+        neighbor = next(x for x in products if x["store_id"] == 2 and x["available"] >= 1)
+        fixtures = {}
+
+        def place(label, item, fulfillment):
+            record = call("/orders", farmer_token, {
+                "store_id": item["store_id"],
+                "lines": [{"listing_id": item["id"], "quantity": 1,
+                           "expected_unit_price": item["price"]}],
+                "fulfillment": fulfillment, "payment_method": "Cash",
+                "contact": prefix + " " + label,
+                "address": "Synthetic local test address" if fulfillment == "Delivery" else "",
+            })
+            fixtures[label] = record
+
+            def restore_stock(id=record["id"]):
+                latest = next(x for x in call("/orders", farmer_token) if x["id"] == id)
+                if latest["status"] in ("Submitted", "Confirmed", "Ready"):
+                    call(f"/orders/{id}/cancel", farmer_token, {"reason": "Synthetic QA cleanup"})
+                elif latest["status"] == "Completed":
+                    for line in latest["lines"]:
+                        remaining = line["qty"] - line["returned"]
+                        if remaining:
+                            call(f"/orders/{id}/return", manager_token, {
+                                "line_id": line["id"], "qty": remaining,
+                                "reason": "Synthetic QA cleanup"})
+            self.addCleanup(restore_stock)
+
+        place("Submitted", scoped, "Pickup")
+        place("Confirmed", scoped, "Delivery")
+        place("Ready", scoped, "Delivery")
+        place("Completed", scoped, "Delivery")
+        place("Foreign", neighbor, "Delivery")
+
+        def transition(label, action, data):
+            record = call(f"/orders/{fixtures[label]['id']}/{action}", manager_token, data)
+            fixtures[label] = record
+
+        transition("Confirmed", "confirm", {})
+        transition("Ready", "confirm", {})
+        transition("Ready", "prepare", {})
+        transition("Completed", "confirm", {})
+        transition("Completed", "prepare", {})
+        transition("Completed", "payment", {"payment_status": "Paid"})
+        transition("Completed", "handover", {"notes": "Synthetic delivery handover"})
+        orders = call("/orders", manager_token)
+        ids = {o["id"] for o in orders}
+        self.assertTrue(all(o["store_id"] == 1 for o in orders))
+        self.assertNotIn(fixtures["Foreign"]["id"], ids)
+        counts = {status: sum(o["status"] == status for o in orders)
+                  for status in ("Submitted", "Confirmed", "Ready", "Completed")}
+
+        self.go(manager, "Orders", 1440)
+        self.ready(manager, "Orders queue")
+
+        def card(page, status):
+            return page.locator(f'[data-ou-status="{status}"]')
+
+        def check_summary(page):
+            labels = {"Submitted": "Awaiting confirmation", "Confirmed": "Processing",
+                      "Ready": "Ready for handover", "Completed": "Completed"}
+            for status, label in labels.items():
+                metric = card(page, status)
+                self.expect(metric).to_contain_text(label)
+                self.expect(metric.locator("strong")).to_have_text(f"{counts[status]:,}")
+
+        def rows(page):
+            return set(page.locator('#ou-results [data-act^="order:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"))
+
+        def ref(label):
+            return f"ORD-{fixtures[label]['id']:04d}"
+
+        def track(page, label):
+            page.locator(f'#ou-results [data-ou-track="{fixtures[label]["id"]}"]').click()
+            self.expect(page.locator("#ou-tracking")).to_contain_text(ref(label))
+
+        def clear(page):
+            page.locator("#ou-filters").get_by_role("button", name="Clear filters", exact=True).click()
+            self.expect(page.locator("#ou-filters [name='status']")).to_have_value("")
+            self.expect(page.locator("#ou-filters [name='q']")).to_have_value("")
+            self.assertEqual(rows(page), ids)
+
+        check_summary(manager)
+        self.assertEqual(rows(manager), ids)
+        self.expect(manager.locator("#ou-results")).not_to_contain_text(ref("Foreign"))
+        filters = manager.locator("#ou-filters")
+        filters.get_by_label("Search orders").fill(prefix)
+        fixture_ids = {fixtures[label]["id"] for label in counts}
+        self.assertEqual(rows(manager), fixture_ids)
+
+        # Choose the actual delivered/handed-over order rather than a copied
+        # prototype timeline; payment and fulfillment remain independent.
+        track(manager, "Completed")
+        panel = manager.locator("#ou-tracking")
+        self.expect(panel.locator('[aria-current="step"]')).to_contain_text("Completed")
+        self.expect(panel).to_contain_text("Dispatch and in-transit tracking are not available.")
+        self.expect(panel).not_to_contain_text("Out for delivery")
+        self.expect(panel).not_to_contain_text("Synthetic local test address")
+
+        card(manager, "Ready").click()
+        self.expect(card(manager, "Ready")).to_have_attribute("aria-pressed", "true")
+        self.expect(filters.locator('[name="status"]')).to_have_value("Ready")
+        self.assertEqual(rows(manager), {fixtures["Ready"]["id"]})
+        self.expect(panel).to_contain_text(ref("Ready"))
+        self.expect(panel.locator('[aria-current="step"]')).to_contain_text("Ready for handover")
+        self.expect(panel).to_contain_text("Time not recorded separately")
+        filters.locator('[name="fulfillment"]').select_option("Pickup")
+        self.expect(manager.locator("#ou-results")).to_contain_text("No orders match")
+        self.assertEqual(rows(manager), set())
+        self.expect(panel).not_to_contain_text(ref("Ready"))
+        self.expect(card(manager, "Ready").locator("strong")).to_have_text(f"{counts['Ready']:,}")
+        filters.locator('[name="fulfillment"]').select_option("Delivery")
+        self.assertEqual(rows(manager), {fixtures["Ready"]["id"]})
+        card(manager, "Ready").click()
+        self.expect(card(manager, "Ready")).to_have_attribute("aria-pressed", "false")
+        self.expect(filters.locator('[name="status"]')).to_have_value("")
+        self.assertEqual(rows(manager), {fixtures["Confirmed"]["id"], fixtures["Ready"]["id"],
+                                         fixtures["Completed"]["id"]})
+        filters.locator('[name="payment"]').select_option("Paid")
+        self.assertEqual(rows(manager), {fixtures["Completed"]["id"]})
+        self.expect(panel).to_contain_text(ref("Completed"))
+        from datetime import datetime, timedelta, timezone
+        pht_day = datetime.fromisoformat(fixtures["Completed"]["created"]).astimezone(
+            timezone(timedelta(hours=8))).date().isoformat()
+        filters.locator('[name="from"]').fill(pht_day)
+        filters.locator('[name="to"]').fill(pht_day)
+        self.assertEqual(rows(manager), {fixtures["Completed"]["id"]})
+        total_cents = fixtures["Completed"]["total"]
+        self.expect(manager.locator("#ou-results tbody tr")).to_contain_text(
+            f"₱{total_cents // 100:,}.{total_cents % 100:02d}")
+        # A reversed date range must hide previously actionable rows and
+        # tracking, not leave stale data behind while showing a form error.
+        filters.locator('[name="from"]').fill("2099-12-31")
+        filters.locator('[name="to"]').fill("2000-01-01")
+        self.expect(filters.locator("#ou-filter-error")).to_have_text(
+            "Start date must not be after end date.")
+        self.assertEqual(rows(manager), set())
+        self.expect(manager.locator('#ou-results [data-ou-track]')).to_have_count(0)
+        self.expect(panel).not_to_contain_text(ref("Completed"))
+        check_summary(manager)
+        clear(manager)
+
+        # Resize with both the queue and the real tracking preview displayed.
+        track(manager, "Confirmed")
+        for width in (1024, 768, 390, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.expect(panel).to_be_visible()
+            self.expect(panel).to_contain_text(ref("Confirmed"))
+            self.no_page_overflow(manager)
+        manager.get_by_role("button", name="View " + ref("Confirmed"), exact=True).click()
+        self.ready(manager, ref("Confirmed"))
+        self.expect(manager.get_by_role("button", name="Mark ready", exact=True)).to_be_visible()
+
+        staff = self.start_role("staff", 390)
+        self.go(staff, "Orders", 390)
+        self.ready(staff, "Orders queue")
+        self.assertEqual(rows(staff), ids)
+        check_summary(staff)
+        self.expect(staff.locator("#ou-results")).not_to_contain_text(ref("Foreign"))
+        staff.locator("#ou-filters").get_by_label("Search orders").fill(prefix)
+        card(staff, "Ready").click()
+        self.assertEqual(rows(staff), {fixtures["Ready"]["id"]})
+        self.expect(staff.locator("#ou-tracking")).to_contain_text(ref("Ready"))
+        staff.get_by_role("button", name="View " + ref("Ready"), exact=True).click()
+        self.ready(staff, ref("Ready"))
+        self.expect(staff.get_by_role("button", name="Complete handover", exact=True)).to_be_visible()
+        self.expect(staff.get_by_role("button", name="Record return", exact=True)).to_have_count(0)
+        staff.get_by_role("button", name="Back to orders", exact=True).click()
+        self.ready(staff, "Orders queue")
+        clear(staff)
+
+        # Scope mismatch and malformed line totals must fail closed and retry
+        # the real endpoint. An empty valid snapshot is not a failure.
+        pattern = "**/api/v1/orders"
+        foreign = fixtures["Foreign"]
+        def invalid_scope(route):
+            route.fulfill(json=[*route.fetch().json(), foreign])
+
+        def invalid_line(route):
+            result = route.fetch().json()
+            result[0]["lines"][0]["qty"] += 1
+            route.fulfill(json=result)
+
+        for handler in (invalid_scope, invalid_line):
+            staff.route(pattern, handler)
+            try:
+                staff.reload()
+                self.expect(staff.locator("#main .workspace-error")).to_be_visible()
+                self.expect(staff.locator("#ou-results")).to_have_count(0)
+                self.expect(staff.locator("#ou-tracking")).to_have_count(0)
+                self.expect(staff.locator("#main")).not_to_contain_text(ref("Foreign"))
+            finally:
+                staff.unroute(pattern, handler)
+            staff.get_by_role("button", name="Retry", exact=True).click()
+            self.ready(staff, "Orders queue")
+            self.assertEqual(rows(staff), ids)
+
+        def empty_orders(route):
+            route.fulfill(json=[])
+        staff.route(pattern, empty_orders)
+        try:
+            staff.reload()
+            self.ready(staff, "Orders queue")
+            self.expect(staff.locator("#ou-results")).to_contain_text("No orders yet.")
+            self.assertEqual(rows(staff), set())
+            for status in counts:
+                self.expect(card(staff, status).locator("strong")).to_have_text("0")
+        finally:
+            staff.unroute(pattern, empty_orders)
+
     def test_purchase_order_list_scoped_metrics_filters_and_recovery(self):
         # The entire browser suite uses a temporary SQLite database and a
         # loopback app. These otherwise independent fixtures are cleaned up.
