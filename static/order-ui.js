@@ -434,8 +434,12 @@ function orderBind() {
     });
     filterForm.addEventListener("submit", event=>{event.preventDefault();applyFilters();});
     filterForm.addEventListener("input",applyFilters);
-    filterForm.addEventListener("reset",()=>{
-      queueMicrotask(()=>{for(const input of filterForm.elements)if(input.name)input.value="";applyFilters();});
+    filterForm.addEventListener("reset",event=>{
+      // The rendered form's defaults can contain retained filters. Cancel the
+      // native reset so it cannot restore those values after the clear.
+      event.preventDefault();
+      for(const input of filterForm.elements)if(input.name)input.value="";
+      applyFilters();
     });
   }
   const form = document.querySelector("#ou-operation-form");
