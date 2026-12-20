@@ -262,6 +262,128 @@ test("farmer product → cart → checkout retries the same request after an unc
  assert.equal(posted[0].headers["Idempotency-Key"],posted[1].headers["Idempotency-Key"]);
  assert.equal(posted[0].body,posted[1].body);
 });
+const stockList=[
+ product,
+ {...product,id:102,sku:"TOOL-2",name:"Healthy tool",category:"Tools",unit:"pc",on_hand:12,reserved:2,available:10},
+ {...product,id:103,sku:"ZERO-3",name:"Reserved everything",on_hand:5,reserved:5,available:0},
+ {...product,id:104,sku:"OLD-4",name:"Inactive listing",active:0,on_hand:0,reserved:0,available:0}
+];
+const stockActionIds=html=>[...html.matchAll(/data-act="mg-stock:(\d+)"/g)].map(m=>Number(m[1])).sort((a,b)=>a-b);
+test("inventory summary distinguishes positive low stock, fully reserved stock and inactive listings",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);h.fixture.dashboardInventory=stockList;
+  const html=await h.render("Inventory");
+  assert.match(html,/Current stock/i);
+  for(const label of ["On hand","Reserved","Available","Threshold","Unit"])assert.ok(html.includes("<th scope=\"col\">"+label+"</th>"),label+" column missing");
+  assert.deepEqual(stockActionIds(html),[101,102,103,104]);
+  assert.match(html,/Rice &lt;unsafe&gt;/);
+  for(const [label,count] of [["Total listings",4],["Low stock",1],["Out of stock",1],["Inactive listings",1]]){
+   assert.match(html,new RegExp(label+"<\\/[^>]+>\\s*<strong[^>]*>"+count+"<\\/strong>","i"));
+  }
+  assert.match(html,/3 active listings/i);
+  if(role==="manager")assert.match(html,/data-act="adjust:101"/);else assert.doesNotMatch(html,/data-act="adjust:/);
+  assert.match(html,/data-act="mg-stock-filter:Low stock"/);
+  await h.action("mg-stock-filter:Low stock");
+  assert.equal(h.run('mgFilter("inventory").status'),"Low stock");
+  const lows=await h.render("Inventory");
+  assert.deepEqual(stockActionIds(lows),[101]);
+  assert.match(lows,/<option value="Low stock" selected>/);
+  await h.action("mg-stock-filter:Out of stock");
+  assert.deepEqual(stockActionIds(await h.render("Inventory")),[103]);
+  await h.action("mg-stock-filter:Inactive");
+  assert.deepEqual(stockActionIds(await h.render("Inventory")),[104]);
+  await h.action("mg-stock-filter:all");
+  assert.equal(h.run('mgFilter("inventory").status')||"","");
+  assert.deepEqual(stockActionIds(await h.render("Inventory")),[101,102,103,104]);
+  const alerts=await h.render("Stock alerts");
+  assert.deepEqual(stockActionIds(alerts),[101,103],"only active listings at or below threshold qualify");
+  assert.match(alerts,/Total alerts<\/[^>]+>\s*<strong[^>]*>2<\/strong>/i);
+  assert.doesNotMatch(alerts,/data-act="mg-stock-filter:Inactive"/);
+  assert.match(alerts,/Expiry alerts and acknowledgement/);
+  await h.action("mg-stock-filter:Out of stock");
+  assert.deepEqual(stockActionIds(await h.render("Stock alerts")),[103]);
+  h.run('mgFilter("alerts").q="not-a-real-sku"');
+  const filteredAlerts=await h.render("Stock alerts");
+  assert.match(filteredAlerts,/No matching alerts\./i);
+  assert.doesNotMatch(filteredAlerts,/data-act="mg-stock:/);
+  await h.action("mg-clear:alerts");
+  assert.deepEqual(stockActionIds(await h.render("Stock alerts")),[101,103]);
+  assert.ok(h.requests.every(r=>r.method==="GET"),"stock filters must never post stock mutations");
+  assert.ok(h.requests.filter(r=>r.endpoint==="/inventory").every(r=>!Object.hasOwn(r.query,"store_id")),"inventory requests must use the authenticated store scope");
+ }
+});
+
+test("inventory, stock alerts and catalog reject malformed and neighboring-store snapshots",async()=>{
+ const h=await harness("manager");
+ const invalid=[
+  {bad:true},[null],[product,{...product,store_id:2,id:999,name:"Foreign store private stock"}],
+  [product,{...product,name:"Duplicate record"}],[{...product,id:0}],
+  [{...product,on_hand:-1}],[{...product,reserved:6}],[{...product,available:4}],
+  [{...product,available:"3"}],[{...product,threshold:1.5}],[{...product,price:-1}],
+  [{...product,price:Number.MAX_SAFE_INTEGER+1}],[{...product,active:2}],
+  [{...product,sku:""}],[{...product,unit:null}],
+  [{...product,name:42}],[{...product,category:"   "}]
+ ];
+ for(const page of ["Inventory","Stock alerts","Catalog"]){
+  h.fixture.dashboardInventory=[product];
+  assert.match(await h.render(page),/Rice &lt;unsafe&gt;/);
+  for(const payload of invalid){
+   h.fixture.dashboardInventory=payload;
+   // The production render catches a thrown validation error and shows the workspace error.
+   // This VM harness invokes the screen directly, so check both supported error paths.
+   const outcome=await h.render(page).then(html=>({html}),error=>({error}));
+   if(outcome.error){assert.match(outcome.error.message,/Inventory data unavailable/i);assert.doesNotMatch(outcome.error.message,/Foreign store private stock|Duplicate record/);}
+   else{
+    assert.match(outcome.html,/Inventory data unavailable/i);
+    assert.doesNotMatch(outcome.html,/data-act="(?:mg-stock|mg-listing|adjust|edit):|Foreign store private stock|Duplicate record|Rice &lt;unsafe&gt;|No inventory listings|No alerts|No records yet/);
+   }
+  }
+ }
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("a failed inventory reload replaces existing records with a retryable workspace error",async()=>{
+ const h=await harness("manager",{hash:"#/inventory",bootstrapOnly:true,session:"fixture-existing"});
+ // Binding requires parsed DOM form nodes, which the VM deliberately does not provide.
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ await h.run('action("reload")');
+ const main=()=>h.run('document.querySelector("#main").innerHTML');
+ assert.equal(h.run("page"),"Inventory");
+ assert.match(main(),/Rice &lt;unsafe&gt;/);
+ h.fixture.dashboardInventory=[{...product,id:999,store_id:2,name:"Foreign store private stock"}];
+ await h.run('action("reload")');
+ assert.match(main(),/Inventory data unavailable/i);
+ assert.match(main(),/role="alert"/);
+ assert.match(main(),/data-act="reload"/);
+ assert.doesNotMatch(main(),/Foreign store private stock|Rice &lt;unsafe&gt;|data-act="(?:mg-stock|adjust):|No inventory listings yet/);
+ h.fixture.inventoryFailure=true;
+ await h.run('action("reload")');
+ assert.match(main(),/Inventory unavailable/i);
+ assert.doesNotMatch(main(),/Foreign store private stock|Rice &lt;unsafe&gt;|No inventory listings yet/);
+ h.fixture.inventoryFailure=false;h.fixture.dashboardInventory=[product];
+ await h.run('action("reload")');
+ assert.match(main(),/Rice &lt;unsafe&gt;/);
+ assert.doesNotMatch(main(),/role="alert"/);
+});
+test("inventory reports distinguish a verified empty store from stock filtered out of view",async()=>{
+ const h=await harness("staff");
+ h.fixture.dashboardInventory=[];
+ const empty=await h.render("Inventory");
+ assert.match(empty,/No inventory listings yet\./i);
+ assert.doesNotMatch(empty,/unavailable|data-act="mg-stock:/i);
+ h.fixture.dashboardInventory=stockList;
+ h.run('mgFilter("inventory").q="not-a-real-sku"');
+ const filtered=await h.render("Inventory");
+ assert.match(filtered,/No matching listings\./i);
+ assert.doesNotMatch(filtered,/data-act="mg-stock:/);
+ await h.action("mg-clear:inventory");
+ assert.deepEqual(stockActionIds(await h.render("Inventory")),[101,102,103,104]);
+ h.fixture.dashboardInventory=[stockList[1],stockList[3]];
+ const noAlerts=await h.render("Stock alerts");
+ assert.match(noAlerts,/No stock alerts\./i);
+ assert.doesNotMatch(noAlerts,/data-act="mg-stock:/);
+});
+
 test("store manager gets inventory, supplier, PO, return and reporting drill-downs",async()=>{
  const h=await harness("manager");
  await h.render("Inventory");

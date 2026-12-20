@@ -160,6 +160,150 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(page.locator(".farmer-desktop-nav")).to_be_visible()
         self.no_page_overflow(page)
 
+    def test_inventory_and_alerts_scoped_status_shortcuts_and_recovery(self):
+        # Isolated read-only UI fixtures in the disposable test database. Keep
+        # every balance internally consistent and give the low-stock fixture
+        # reserved units so threshold comparisons must use availability.
+        prefix = f"QA-INV-{secrets.token_hex(4)}"
+        ids = {}
+        with sqlite3.connect(self.fixture_db) as db:
+            for label, store_id, on_hand, reserved, threshold, active in (
+                ("Healthy", 1, 8, 1, 3, 1),
+                ("Low", 1, 7, 4, 3, 1),
+                ("Zero", 1, 5, 5, 3, 1),
+                ("Inactive", 1, 0, 0, 3, 0),
+                ("Foreign", 2, 1, 0, 3, 1),
+            ):
+                ids[label] = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,"
+                    "reserved,threshold,active) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (store_id, f"{prefix}-{label}", f"{prefix} {label}", "Seeds",
+                     "QA pack", 100, on_hand, reserved, threshold, active),
+                ).lastrowid
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("DELETE FROM listings WHERE sku LIKE ?", (prefix + "-%",))
+        self.addCleanup(remove_fixtures)
+
+        with sqlite3.connect(self.fixture_db) as db:
+            db.row_factory = sqlite3.Row
+            scoped = [dict(row) for row in db.execute(
+                "SELECT *,on_hand-reserved AS available FROM listings WHERE store_id=1")]
+        low_ids = {r["id"] for r in scoped if r["active"] and 0 < r["available"] <= r["threshold"]}
+        zero_ids = {r["id"] for r in scoped if r["active"] and r["available"] == 0}
+        inactive_ids = {r["id"] for r in scoped if not r["active"]}
+
+        def detail_ids(p, kind):
+            return set(p.locator(f'[data-mg-table="{kind}"] [data-act^="mg-stock:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"
+            ))
+
+        def shortcut(p, name):
+            return p.locator(f'#main [data-act="mg-stock-filter:{name}"]')
+
+        manager = self.start_role("manager", 1024)
+        self.go(manager, "Inventory", 1024)
+        self.ready(manager, "Inventory")
+        self.expect(manager.get_by_role("heading", name="Current stock", exact=True)).to_be_visible()
+        self.assertEqual(detail_ids(manager, "inventory"), {r["id"] for r in scoped})
+        for name, count in (("all", len(scoped)), ("Low stock", len(low_ids)),
+                            ("Out of stock", len(zero_ids)), ("Inactive", len(inactive_ids))):
+            self.expect(shortcut(manager, name).locator("strong")).to_have_text(f"{count:,}")
+        self.expect(manager.locator(f'#main [data-act="adjust:{ids["Low"]}"]')).to_have_count(1)
+        inventory_filters = manager.locator('[data-mg-filter="inventory"]')
+        inventory_status = inventory_filters.locator('select[name="status"]')
+        shortcut(manager, "Low stock").click()
+        self.expect(inventory_status).to_have_value("Low stock")
+        self.expect(shortcut(manager, "Low stock")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(detail_ids(manager, "inventory"), low_ids)
+        inventory_status.select_option(value="Out of stock")
+        self.expect(shortcut(manager, "Out of stock")).to_have_attribute("aria-pressed", "true")
+        self.expect(shortcut(manager, "Low stock")).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(detail_ids(manager, "inventory"), zero_ids)
+        inventory_filters.get_by_role("button", name="Clear filters", exact=True).click()
+        self.expect(inventory_status).to_have_value("")
+        self.expect(shortcut(manager, "all")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(detail_ids(manager, "inventory"), {r["id"] for r in scoped})
+
+        search = inventory_filters.get_by_role("searchbox")
+        search.fill(prefix)
+        shortcut(manager, "Low stock").click()
+        self.expect(search).to_have_value(prefix)
+        self.assertEqual(detail_ids(manager, "inventory"), {ids["Low"]})
+        row = manager.locator('[data-mg-table="inventory"] tbody tr')
+        self.expect(row).to_contain_text("QA pack")
+        self.expect(row.get_by_role("cell").nth(3)).to_have_text("7")
+        self.expect(row.get_by_role("cell").nth(4)).to_have_text("4")
+        self.expect(row.get_by_role("cell").nth(5)).to_have_text("3")
+        search.fill(prefix + "-does-not-exist")
+        self.expect(manager.locator('[data-mg-table="inventory"]')).to_contain_text("No matching listings.")
+        self.assertEqual(detail_ids(manager, "inventory"), set())
+        self.expect(shortcut(manager, "Low stock").locator("strong")).to_have_text(f"{len(low_ids):,}")
+        inventory_filters.get_by_role("button", name="Clear filters", exact=True).click()
+
+        self.go(manager, "Stock alerts", 1024)
+        self.expect(manager.get_by_role("heading", name="Listings requiring replenishment", exact=True)).to_be_visible()
+        self.assertEqual(detail_ids(manager, "alerts"), low_ids | zero_ids)
+        self.expect(shortcut(manager, "all").locator("strong")).to_have_text(f"{len(low_ids | zero_ids):,}")
+        alert_filters = manager.locator('[data-mg-filter="alerts"]')
+        shortcut(manager, "Out of stock").click()
+        self.expect(alert_filters.locator('select[name="status"]')).to_have_value("Out of stock")
+        self.assertEqual(detail_ids(manager, "alerts"), zero_ids)
+        alert_filters.get_by_role("searchbox").fill(prefix + "-does-not-exist")
+        self.expect(manager.locator('[data-mg-table="alerts"]')).to_contain_text("No matching alerts.")
+        alert_filters.get_by_role("button", name="Clear filters", exact=True).click()
+        self.assertEqual(detail_ids(manager, "alerts"), low_ids | zero_ids)
+
+        staff = self.start_role("staff", 390)
+        self.go(staff, "Inventory", 390)
+        self.assertEqual(detail_ids(staff, "inventory"), {r["id"] for r in scoped})
+        self.expect(staff.locator('#main [data-act^="adjust:"]')).to_have_count(0)
+        for width in (390, 768, 1024, 1440):
+            staff.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(staff)
+        self.go(staff, "Stock alerts", 1440)
+        self.assertEqual(detail_ids(staff, "alerts"), low_ids | zero_ids)
+        self.expect(staff.locator('#main [data-act^="adjust:"]')).to_have_count(0)
+        staff.set_viewport_size({"width": 390, "height": 900})
+        self.no_page_overflow(staff)
+
+        # Only synthetic loopback response interception: if one foreign row is
+        # returned, fail closed rather than exposing it or showing false zero.
+        pattern = "**/api/v1/inventory"
+        def invalid_scope(route):
+            rows = route.fetch().json()
+            route.fulfill(json=[*rows, {**rows[0], "id": ids["Foreign"],
+                                       "store_id": 2, "name": prefix + " foreign response"}])
+        staff.route(pattern, invalid_scope)
+        try:
+            staff.reload()
+            error = staff.locator("#main .workspace-error")
+            self.expect(error).to_contain_text("Inventory data unavailable")
+            self.expect(staff.locator('#main [data-act^="mg-stock:"]')).to_have_count(0)
+            self.expect(staff.locator('#main [data-act^="mg-stock-filter:"]')).to_have_count(0)
+            self.expect(staff.locator("#main")).not_to_contain_text(prefix + " foreign response")
+            self.expect(staff.locator("#main")).not_to_contain_text("No stock alerts.")
+            self.no_page_overflow(staff)
+        finally:
+            staff.unroute(pattern, invalid_scope)
+        staff.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(staff, "Stock alerts")
+        self.assertEqual(detail_ids(staff, "alerts"), low_ids | zero_ids)
+
+        # Distinguish an actual empty response from filtered-empty or invalid.
+        def empty_stock(route):
+            route.fulfill(json=[])
+        staff.route(pattern, empty_stock)
+        try:
+            staff.reload()
+            self.ready(staff, "Stock alerts")
+            self.expect(staff.locator('[data-mg-table="alerts"]')).to_contain_text("No stock alerts.")
+            self.go(staff, "Inventory", 390)
+            self.expect(staff.locator('[data-mg-table="inventory"]')).to_contain_text("No inventory listings yet.")
+        finally:
+            staff.unroute(pattern, empty_stock)
+
     def test_manager_catalog_stock_and_farmer_price_snapshot(self):
         manager = self.start_role("manager", 1024)
         self.go(manager, "Catalog", 1024)
