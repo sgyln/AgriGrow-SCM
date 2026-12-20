@@ -97,3 +97,8 @@
  .farmer-confirm-facts{grid-template-columns:1fr;text-align:left}
  .farmer-confirm-facts>div{justify-items:start}
 }
+
+/* Keep verified cart context visible on listing cards without simulating a reservation. */
+.farmer-in-cart{flex-basis:100%;color:var(--green);font-size:12px;font-weight:650;line-height:1.4;overflow-wrap:anywhere}
+.farmer-price-row>strong,.farmer-cart-controls>strong{max-width:100%;min-width:0;overflow-wrap:anywhere}
+.farmer-product-actions button:focus-visible,.farmer-cart-controls button:focus-visible,.farmer-detail-buy button:focus-visible{outline:3px solid var(--green);outline-offset:2px}
