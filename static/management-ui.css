@@ -87,3 +87,23 @@
 .mg-listing-confirm label{display:flex;align-items:flex-start;gap:10px;font-size:14px;line-height:1.5}
 .mg-listing-confirm input[type="checkbox"]{width:20px;height:20px;flex:0 0 20px;margin-top:2px;accent-color:var(--green)}
 @media(max-width:460px){.mg-catalog-actions{width:100%}.mg-catalog-actions button{width:auto;flex:1 1 120px}.mg-catalog-overview .mg-stat{padding:12px}}
+
+/* User Management: account summary, read-only role guidance and scoped queue. */
+.mg-account-overview{display:grid;gap:9px;min-width:0}
+.mg-account-overview .mg-stat{min-width:0}
+.mg-account-overview .mg-stat>strong{font-size:clamp(22px,2.4vw,32px)}
+.mg-account-overview .mg-stat>small{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.mg-account-shortcut{min-width:0;text-align:left;background:#fff;border:1px solid var(--border);border-radius:12px;padding:17px;color:var(--dark);font-weight:400;white-space:normal;justify-content:start;align-items:start}
+.mg-account-shortcut:hover{background:#f7faf7;filter:none}
+.mg-account-shortcut[aria-pressed="true"]{border-color:#2e7d32;box-shadow:inset 0 0 0 1px #2e7d32;background:#f7faf7}
+.mg-account-shortcut:focus-visible,.mg-account-permissions summary:focus-visible{outline:3px solid #245a42;outline-offset:2px}
+.mg-account-overview .mg-account-active>small{color:#246b33}
+.mg-account-overview .mg-account-disabled>small{color:#a32727}
+.mg-account-scope{font-size:12px;line-height:1.45}
+.mg-account-permissions{min-width:0}
+.mg-account-permissions summary{cursor:pointer;font-weight:650;line-height:1.5}
+.mg-account-permissions[open]>p,.mg-account-permissions[open]>.mg-details{margin-top:14px}
+.mg-account-permissions .mg-details dd{font-size:13px;font-weight:400}
+.mg-account-panel .sectionhead h2{font-size:17px}
+.mg-account-panel .tablebox table{min-width:820px}
+@media(max-width:460px){.mg-account-overview .mg-stat{padding:12px}}
