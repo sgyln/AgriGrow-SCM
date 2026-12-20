@@ -74,3 +74,29 @@
 .bi-health-result{background:#eef5ed;border:1px solid #d3e4d4;border-radius:10px;padding:18px;display:grid;gap:8px;color:var(--dark)}
 .bi-health-result strong{font-size:18px;color:var(--green)}
 .bi-health-result span{font-size:14px;color:var(--muted)}
+
+/* S21/A05: report-family overview and honest monthly analytics. */
+.bi-report-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px 12px;min-width:0}
+.bi-report-actions .bi-note{margin:0}
+.bi-report-metrics .bi-metric{border-top:1px solid var(--border);min-width:0}
+.bi-report-metrics .bi-metric:last-child strong{font-size:clamp(19px,2.35vw,27px);color:var(--muted)}
+.bi-report-secondary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.bi-report-secondary>div{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;border:1px solid var(--border);background:white;border-radius:10px;padding:12px 16px;min-width:0}
+.bi-report-secondary span{font-size:13px;color:var(--muted)}
+.bi-report-secondary strong{font-size:18px;color:var(--dark);overflow-wrap:anywhere}
+.bi-report-secondary button{margin-left:auto;background:transparent;color:var(--green);font-size:13px;font-weight:700;padding:8px;min-height:40px}
+.bi-report-secondary button:hover{text-decoration:underline}
+.bi-report-overview{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(0,1fr);gap:16px;align-items:stretch;min-width:0}
+.bi-report-overview>.card{min-width:0}
+.bi-month-scroll{max-width:100%;overflow-x:auto;padding:5px 0}
+.bi-month-chart{display:grid;grid-template-columns:repeat(var(--bi-months),minmax(76px,1fr));gap:8px;min-width:calc(var(--bi-months) * 84px - 8px);align-items:end}
+.bi-month-column{display:grid;grid-template-rows:minmax(32px,auto) 132px auto;align-items:end;gap:8px;text-align:center;min-width:0}
+.bi-month-amount{font-size:12px;font-weight:700;color:var(--dark);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.bi-month-track{height:132px;display:flex;align-items:flex-end;justify-content:center;border-bottom:1px solid var(--border)}
+.bi-month-fill{width:min(70%,40px);height:var(--bi-height);background:#2e7d32;border-radius:4px 4px 0 0}
+.bi-month-label{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.bi-outlook-unavailable{display:grid;gap:8px;border:1px dashed var(--border);border-radius:10px;background:#f7f9f6;padding:16px;line-height:1.5}
+.bi-outlook-unavailable strong{color:var(--dark);font-size:17px}
+.bi-outlook-unavailable p{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+@media(max-width:1100px){.bi-report-overview{grid-template-columns:1fr}.bi-report-actions{justify-content:flex-start}}
+@media(max-width:570px){.bi-report-secondary{grid-template-columns:1fr}.bi-report-secondary>div{padding:10px 12px}.bi-report-metrics .bi-metric:last-child strong{font-size:19px}}

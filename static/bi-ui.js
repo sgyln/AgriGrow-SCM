@@ -9,6 +9,12 @@ const biDefaultFilters=()=>({start:"2000-01-01",end:"2099-12-31",category:""});
 const biTabs=[["sales","Sales"],["orders","Orders"],["inventory","Inventory"],["purchasing","Purchasing"],["movements","Movements"]];
 const biArray=value=>Array.isArray(value)?value:[];
 const biSum=(items,field)=>biArray(items).reduce((total,item)=>total+(Number(item[field])||0),0);
+// Keep the original integer centavos exact, including values near MAX_SAFE_INTEGER.
+const biMoney=cents=>{
+ if(!Number.isSafeInteger(cents)||cents<0)return "Unavailable";
+ const n=BigInt(cents);
+ return "₱"+new Intl.NumberFormat("en-PH").format(n/100n)+"."+String(n%100n).padStart(2,"0");
+};
 const biPct=(part,total)=>total>0?Math.min(100,Math.max(0,Number(part)/Number(total)*100)):0;
 const biPercent=(part,total)=>total>0?new Intl.NumberFormat("en-PH",{maximumFractionDigits:1}).format(biPct(part,total))+"%":"—";
 const biRangeLabel=f=>f.start==="2000-01-01"&&f.end==="2099-12-31"?"All recorded dates":f.start+" – "+f.end;
@@ -69,10 +75,48 @@ function biMetric(heading,value,description,section){
 function biSummary(r){
  const orders=biSum(r.orders,"count"), purchases=biSum(r.procurement,"count"), low=Number(r.low_stock)||0;
  return `<div class="bi-grid-metrics">
-  ${biMetric("Net sales",money(r.sales),biArray(r.trend).length?"Completed line sales less accepted returns":"No completed sales records in selected dates","sales")}
+  ${biMetric("Net sales",biMoney(r.sales),biArray(r.trend).length?"Completed line sales less accepted returns":"No completed sales records in selected dates","sales")}
   ${biMetric("Orders created",fmt(orders),biArray(r.orders).length?"All current statuses of orders created in this period":"No order records in selected dates","orders")}
   ${biMetric("Low-stock listings",fmt(low),biArray(r.inventory).length?"Available at/below threshold · current snapshot":"No active listing records in this scope","inventory")}
   ${biMetric("Purchase orders",fmt(purchases),biArray(r.procurement).length?"Purchase orders created in this period":"No purchase orders in selected dates","purchasing")}
+ </div>`;
+}
+// Reports overview follows the draft's report-family cards, but only uses
+// metrics supplied by the current scoped report contract.
+function biReportSummary(r){
+ const purchases=biSum(r.procurement,"count"), orders=biSum(r.orders,"count"), movements=biMovementRows(r);
+ const purchaseNote=r.procurement.length?fmt(biSum(r.procurement,"received"))+" accepted recorded units · POs created in period":"No purchase orders in selected dates";
+ return `<div class="bi-grid-metrics bi-report-metrics">
+  ${biMetric("Inventory report",fmt(r.inventory.length),r.inventory.length?fmt(r.low_stock)+" at/below threshold · current active listings":"No active listings in scope","inventory")}
+  ${biMetric("Net sales",biMoney(r.sales),r.trend.length?"Completed line sales less accepted returns · selected UTC dates":"No completed sales records in selected dates","sales")}
+  ${biMetric("Procurement report",fmt(purchases),purchaseNote,"purchasing")}
+  ${biMetric("Supplier performance","Unavailable","On-time full receipt metrics are not recorded",null)}
+ </div><div class="bi-report-secondary">
+  <div><span>Orders created in period</span><strong>${fmt(orders)}</strong>${btn("View orders","bi-open:orders","bi-metric-link")}</div>
+  <div><span>Posted stock movement groups</span><strong>${movements===null?"Unavailable":fmt(movements.length)}</strong>${btn("View movements","bi-open:movements","bi-metric-link")}</div>
+ </div>`;
+}
+// Only months with recorded completion rows are shown; do not assume missing
+// months have zero demand or align PO counts to a currency series.
+function biMonthlySales(r){
+ const months=new Map();
+ for(const row of r.trend){
+  const month=row.date.slice(0,7), value=months.get(month)||{month,sales:0,units:0};
+  value.sales+=row.sales;value.units+=row.units;months.set(month,value);
+ }
+ return [...months.values()].sort((a,b)=>a.month.localeCompare(b.month));
+}
+function biReportOverview(r){
+ const months=biMonthlySales(r), displayed=months.slice(-6), max=displayed.reduce((n,x)=>Math.max(n,x.sales),0);
+ const chart=months.length?`<p class="bi-chart-note"><span>PHP · UTC completion month</span><span>${e(displayed.length<months.length?"Latest 6 of "+months.length+" activity months":"All recorded activity months")}</span></p>
+  <div class="bi-month-scroll" tabindex="0" role="region" aria-label="Monthly net sales chart, scroll if needed"><div class="bi-month-chart" style="--bi-months:${displayed.length}" role="group" aria-label="Monthly net sales">
+  ${displayed.map(x=>`<div class="bi-month-column"><span class="bi-month-amount">${biMoney(x.sales)}</span><div class="bi-month-track" aria-hidden="true"><div class="bi-month-fill" style="--bi-height:${biPct(x.sales,max)}%"></div></div><span class="bi-month-label">${e(x.month)}</span></div>`).join("")}
+  </div></div>
+  <details class="bi-details bi-month-table"><summary>Monthly source totals · ${fmt(months.length)} months</summary>${table(["Completion month (UTC)","Net sales (PHP)","Net listing units"],months.map(x=>[e(x.month),biMoney(x.sales),fmt(x.units)]))}<p class="bi-note">Total: <strong>${biMoney(r.sales)}</strong>. Recorded units may differ by product; no weight or pack conversion is applied.</p></details>`:biEmpty("No completed sales data","No completed order lines match the applied date and category filters. No monthly activity is shown.");
+ return `<div class="bi-report-overview">
+  <section class="card">${biHead("Monthly net sales","Recorded completed sales less accepted returns; months follow UTC dates.")}${chart}
+  <p class="bi-note">Monthly procurement values unavailable. The current report supplies purchase order counts and quantities only, not monthly procurement costs.</p></section>
+  <section class="card bi-outlook-card">${biHead("Seasonal demand outlook","Forecasts and replenishment are conditional analytical features.")}<div class="bi-outlook-unavailable"><strong>Unavailable</strong><p>No validated SKU-level seasonal forecast, baseline, or holdout error is available. Historic sales alone do not establish future demand.</p></div><p class="bi-note">Review recorded sales and stock risks in the existing breakdowns; no demand ratings or automated recommendations are generated.</p></section>
  </div>`;
 }
 // Bars reflect the actual maximum in the displayed subset, including zero.
@@ -82,7 +126,7 @@ function biSalesBars(r,limit=12){
  const display=trend.slice(-limit), max=Math.max(0,...display.map(x=>Number(x.sales)||0));
  return `<div class="bi-bars" role="group" aria-label="Net sales by completion date, most recent activity dates">
   <div class="bi-chart-note"><span>Net sales (PHP)</span><span>${display.length<trend.length?e("Latest "+display.length+" of "+trend.length+" activity dates"):"All activity dates in scope"}</span></div>
-  ${display.map(x=>`<div class="bi-bar-row"><span class="bi-bar-label">${e(x.date)}</span><div class="bi-bar-track"><div class="bi-bar-fill" style="--bi-size:${biPct(x.sales,max)}%"></div></div><strong>${money(x.sales)}</strong></div>`).join("")}
+  ${display.map(x=>`<div class="bi-bar-row"><span class="bi-bar-label">${e(x.date)}</span><div class="bi-bar-track"><div class="bi-bar-fill" style="--bi-size:${biPct(x.sales,max)}%"></div></div><strong>${biMoney(x.sales)}</strong></div>`).join("")}
  </div>`;
 }
 function biSalesPanel(r){
@@ -90,7 +134,7 @@ function biSalesPanel(r){
  return `<section class="card">
   ${biHead("Daily net sales","Completed order lines less accepted returns; grouped by recorded UTC completion date.")}
   ${biSalesBars(r)}
-  ${trend.length?`<details class="bi-details" open><summary>Daily source totals · ${fmt(trend.length)} dates</summary>${table(["Completion date (UTC)","Net sales (PHP)","Net units"],trend.map(x=>[e(x.date),money(x.sales),fmt(x.units)]))}<p class="bi-note">Total: <strong>${money(r.sales)}</strong> across ${fmt(biSum(trend,"units"))} recorded listing units. Mixed listing units are not converted to weight or volume.</p></details>`:""}
+  ${trend.length?`<details class="bi-details" open><summary>Daily source totals · ${fmt(trend.length)} dates</summary>${table(["Completion date (UTC)","Net sales (PHP)","Net units"],trend.map(x=>[e(x.date),biMoney(x.sales),fmt(x.units)]))}<p class="bi-note">Total: <strong>${biMoney(r.sales)}</strong> across ${fmt(biSum(trend,"units"))} recorded listing units. Mixed listing units are not converted to weight or volume.</p></details>`:""}
   <p class="bi-note">Returns reduce the original completion-date total; this is not cash collected or an accounting statement. Export sales CSV requests the latest daily source rows using the applied filters. Refresh the report before comparing if transactions have changed.</p>
  </section>`;
 }
@@ -179,8 +223,8 @@ function biReportSection(r,active){return active==="sales"?biSalesPanel(r):activ
 function biReportView(r,f,stores){
  const active=biSections();
  const tabs=biTabs.map(([id,label])=>`<button class="bi-tab" data-act="bi-tab:${id}" type="button" aria-pressed="${id===active}">${e(label)}</button>`).join("");
- return title("Business intelligence","Analyze sales, order fulfillment, inventory, stock movements and procurement from transaction records.",'<button type="button" class="secondary" data-act="export" '+(biExportBusy()?"disabled":"")+'>Export sales CSV</button>')+
-  `<div class="bi-page">${biReportHeader(r,f,stores)}<p id="biExportStatus" class="bi-note" role="status">${e(biExportBusy()?"A CSV request is finishing. Exports are available when it completes.":biExportNote)}</p>${biSummary(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
+ return title("Business intelligence","Reports & analytics · inventory, sales, orders, movements and procurement.",'<div class="bi-report-actions"><button type="button" class="secondary" data-act="export" '+(biExportBusy()?"disabled":"")+'>Export sales CSV</button><span class="bi-note">PDF export unavailable</span></div>')+
+  `<div class="bi-page">${biReportHeader(r,f,stores)}<p id="biExportStatus" class="bi-note" role="status">${e(biExportBusy()?"A CSV request is finishing. Exports are available when it completes.":biExportNote)}</p>${biReportSummary(r)}${biReportOverview(r)}<div class="bi-tablist" role="group" aria-label="Report sections">${tabs}</div><div id="biBreakdown">${biReportSection(r,active)}</div>
   <p class="bi-note">Stock accuracy, historical stockout rates, delivery service levels, supplier lead-time performance and forecasts require additional verified records. These metrics are not calculated here.</p></div>`;
 }
 // The store task queue uses the authorized store order endpoint, not the
@@ -227,7 +271,7 @@ function biManagerOverview(r,f,orders){
    ${biTaskMetric("Open purchase orders",open,"Approved or partial · all recorded dates","nav:Purchase orders","Open purchase orders")}
   </div>
   <div class="bi-grid-panels bi-task-panels">${stockPanel}${queuePanel}</div>
-  <div class="bi-grid-metrics bi-overview-report-metrics">${biMetric("Net sales",money(r.sales),"Completed line sales less accepted returns","sales")}${biMetric("Orders created",fmt(biSum(r.orders,"count")),"All current statuses of orders created in this period","orders")}</div>
+  <div class="bi-grid-metrics bi-overview-report-metrics">${biMetric("Net sales",biMoney(r.sales),"Completed line sales less accepted returns","sales")}${biMetric("Orders created",fmt(biSum(r.orders,"count")),"All current statuses of orders created in this period","orders")}</div>
   <div class="bi-grid-panels"><section class="card">${biHead("Net sales trend","Daily net sales by UTC completion date.",btn("View sales report","bi-open:sales","secondary"))}${biSalesBars(r,8)}</section>${biOrderPanel(r,true)}</div>
   ${open===null?`<section class="card">${biHead("Purchase orders","Current purchase order status.",btn("Open purchase orders","nav:Purchase orders","secondary"))}${biEmpty("Purchase order data unavailable","Refresh the overview to try again.")}</section>`:biPurchasePanel(r,true)}
   ${biMovementPanel(r,true)}
@@ -270,6 +314,21 @@ function biAdminAggregate(r,f){
   biStockRows(r.inventory)!==null&&r.inventory.every(x=>typeof x.category==="string")&&
   integer(r.low_stock)&&r.low_stock===r.inventory.filter(x=>x.available<=x.threshold).length&&
   biManagerOpenPO(r.procurement)!==null;
+}
+// Core aggregates are a single report snapshot. Reject partial, malformed or
+// inconsistent data rather than converting it to zero totals. Movement data
+// remains independently optional/unavailable on its established contract.
+function biReportCore(r,f){
+ const integer=n=>Number.isSafeInteger(n)&&n>=0;
+ const unique=(rows,key)=>new Set(rows.map(x=>x[key])).size===rows.length;
+ const validDay=value=>typeof value==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(Date.parse(value))&&new Date(value+"T00:00:00Z").toISOString().slice(0,10)===value;
+ const safeTotals=(rows,keys)=>keys.every(k=>integer(biSum(rows,k)));
+ return biAdminAggregate(r,f)&&
+  typeof r.refreshed_at==="string"&&Number.isFinite(Date.parse(r.refreshed_at))&&
+  unique(r.trend,"date")&&r.trend.every(x=>validDay(x.date)&&x.date>=f.start&&x.date<=f.end)&&safeTotals(r.trend,["sales","units"])&&
+  unique(r.inventory,"id")&&r.inventory.every(x=>x.name.trim()&&x.unit.trim()&&(!f.category||x.category===f.category)&&integer(x.on_hand)&&integer(x.reserved)&&x.reserved<=x.on_hand&&x.available===x.on_hand-x.reserved)&&
+  unique(r.orders,"status")&&safeTotals(r.orders,["count"])&&
+  unique(r.procurement,"status")&&r.procurement.every(x=>x.ordered>=x.count&&(x.status==="Received"?x.received===x.ordered:x.received<x.ordered))&&safeTotals(r.procurement,["count","ordered","received"]);
 }
 function biPlatformHealth(health){
  const valid=health?.status==="ok"&&["sqlite","supabase"].includes(health.database);
@@ -326,6 +385,7 @@ async function biScreen(){
  const [report,stores]=await Promise.all([api(query),user.role==="admin"?api("/admin/stores").then(biStoreDirectory).catch(()=>null):Promise.resolve(null)]);
  if(!current())return "";
  if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
+ if(!biReportCore(report,filters))throw Error("The report response contains invalid or unreconciled totals. Refresh to try again.");
  state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
  return biReportView(report,filters,stores);
 }
