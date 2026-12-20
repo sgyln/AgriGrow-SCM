@@ -2165,6 +2165,59 @@ class BrowserAcceptance(unittest.TestCase):
             self.no_page_overflow(p)
         def sales_total(p, cents):
             self.expect(p.locator(".bi-metric").filter(has_text="Net sales").locator("strong")).to_have_text(f"₱{cents/100:,.2f}")
+        def report_overview(p, days, listing_count, purchase_count):
+            # Monthly totals are independently derived from the actual
+            # completed-order fixtures (including the accepted return), not
+            # from the report API's own aggregate. Keep all values in cents
+            # until comparing displayed PHP.
+            months = {}
+            for day, cents, units in days:
+                month = day[:7]
+                prior_cents, prior_units = months.get(month, (0, 0))
+                months[month] = (prior_cents + cents, prior_units + units)
+
+            metrics = p.locator(".bi-report-metrics")
+            self.expect(metrics.locator(".bi-metric")).to_have_count(4)
+            for heading, value in (
+                ("Inventory report", f"{listing_count:,}"),
+                ("Net sales", f"₱{sum(cents for cents, _ in months.values()) / 100:,.2f}"),
+                ("Procurement report", f"{purchase_count:,}"),
+                ("Supplier performance", "Unavailable"),
+            ):
+                metric = metrics.locator(".bi-metric").filter(has_text=heading)
+                self.expect(metric.locator("strong")).to_have_text(value)
+            overview = p.locator(".bi-report-overview")
+            self.expect(overview.get_by_role("heading", name="Monthly net sales", exact=True)).to_be_visible()
+            self.expect(overview).to_contain_text("Monthly procurement values unavailable")
+            self.expect(overview.get_by_role("heading", name="Seasonal demand outlook", exact=True)).to_be_visible()
+            self.expect(overview).to_contain_text("Unavailable")
+            self.expect(p.locator("#main")).to_contain_text("PDF export unavailable")
+            self.expect(p.get_by_role("button", name="Export PDF", exact=True)).to_have_count(0)
+            if not months:
+                self.expect(overview.locator(".bi-month-chart")).to_have_count(0)
+                self.expect(overview.locator(".bi-month-table tbody tr")).to_have_count(0)
+                return
+
+            chart = overview.locator(".bi-month-chart")
+            self.expect(chart).to_be_visible()
+            visible_months = sorted(months.items())[-6:]
+            self.expect(chart.locator(".bi-month-label")).to_have_text(
+                [month for month, _ in visible_months])
+            self.expect(chart.locator(".bi-month-amount")).to_have_text(
+                [f"₱{cents / 100:,.2f}" for _, (cents, _) in visible_months])
+            details = overview.locator(".bi-month-table")
+            summary = details.locator("summary")
+            self.expect(summary).to_contain_text("Monthly source totals")
+            if details.get_attribute("open") is None:
+                summary.click()
+            self.expect(details.locator("table")).to_be_visible()
+            actual_rows = [row.locator("td").all_inner_texts()
+                           for row in details.locator("tbody tr").all()]
+            self.assertEqual(actual_rows, [
+                [month, f"₱{cents / 100:,.2f}", f"{units:,}"]
+                for month, (cents, units) in sorted(months.items())
+            ])
+
         def export(p):
             with p.expect_download() as info:
                 p.get_by_role("button", name="Export sales CSV", exact=True).click()
@@ -2202,6 +2255,21 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Your store")
         self.expect(manager.locator('#biReportFilters select[name="store_id"]')).to_have_count(0)
         sales_total(manager, manager_cents)
+        manager_days = [(day1, manager_cents, 1)]
+        second_days = [(day2, second_cents, 3)]
+        report_overview(manager, manager_days, 2, 1)
+        # Render the same applied report at desktop, tablet and mobile
+        # widths; chart/table overflow belongs to its own container.
+        for width in (1440, 768, 390, 1024):
+            manager.set_viewport_size({"width": width, "height": 900})
+            report_overview(manager, manager_days, 2, 1)
+            self.no_page_overflow(manager)
+        manager.get_by_role("button", name="View breakdown for Inventory report", exact=True).click()
+        self.expect(manager.locator('#biBreakdown h2')).to_have_text("Inventory position")
+        self.expect(manager.locator('.bi-tab[data-act="bi-tab:inventory"]')).to_have_attribute("aria-pressed", "true")
+        report_overview(manager, manager_days, 2, 1)
+        manager.get_by_role("button", name="View breakdown for Net sales", exact=True).click()
+        self.expect(manager.locator('#biBreakdown h2')).to_have_text("Daily net sales")
         expected_manager_csv = [["Date", "Net sales PHP", "Units"], [day1, f"{manager_cents/100:.2f}", "1"]]
         self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(1)
         self.expect(manager.locator("#biBreakdown tbody tr")).to_contain_text(f"₱{manager_cents/100:,.2f}")
@@ -2213,6 +2281,7 @@ class BrowserAcceptance(unittest.TestCase):
         tab(manager, "Orders")
         self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
         self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Seeds")
+        report_overview(manager, manager_days, 2, 1)
         self.expect(manager.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
         self.assertEqual(export(manager), expected_manager_csv)
         assert_movements(manager, first_movements)
@@ -2241,6 +2310,7 @@ class BrowserAcceptance(unittest.TestCase):
             self.expect(store_filter.locator(f'option[value="{store_id}"]')).to_contain_text(store_names[store_id])
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
         sales_total(admin, manager_cents+second_cents)
+        report_overview(admin, manager_days + second_days, 3, 2)
         combined = {}
         for day, cents, qty in ((day1, manager_cents, 1), (day2, second_cents, 3)):
             prior = combined.get(day, (0, 0))
@@ -2263,6 +2333,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(store_filter).to_have_value("1")
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
         sales_total(admin, manager_cents+second_cents)
+        report_overview(admin, manager_days + second_days, 3, 2)
         self.assertEqual(export(admin), expected_admin_csv)
         admin.get_by_role("button", name="Apply filters", exact=True).click()
         self.ready(admin, "Business intelligence")
@@ -2271,6 +2342,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text(start+" – "+end)
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text("Seeds")
         sales_total(admin, manager_cents)
+        report_overview(admin, manager_days, 2, 1)
         self.assertEqual(export(admin), expected_manager_csv)
         tab(admin, "Orders")
         self.expect(admin.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
@@ -2291,6 +2363,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(admin.locator(".bi-scope-bar")).to_contain_text(store_names["2"])
         self.expect(admin.locator(".bi-scope-bar")).not_to_contain_text(store_names["1"])
         sales_total(admin, second_cents)
+        report_overview(admin, second_days, 1, 1)
         expected_second_csv = [["Date", "Net sales PHP", "Units"], [day2, f"{second_cents/100:.2f}", "3"]]
         self.assertEqual(export(admin), expected_second_csv)
         self.expect(admin.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
@@ -2320,6 +2393,7 @@ class BrowserAcceptance(unittest.TestCase):
         tab(manager, "Sales")
         self.expect(manager.locator("#biBreakdown")).to_contain_text("No completed sales data")
         sales_total(manager, 0)
+        report_overview(manager, [], 2, 0)
         self.assertEqual(export(manager), [["Date", "Net sales PHP", "Units"]])
         assert_movements(manager, [])
         tab(manager, "Inventory")
@@ -2336,6 +2410,89 @@ class BrowserAcceptance(unittest.TestCase):
         set_filters(manager, 1024, start, end, "Tools")
         assert_movements(manager, movement_rows(first_ledger, category="Tools"))
         self.no_page_overflow(manager)
+
+    def test_bi_invalid_core_report_fails_closed_and_movement_failure_is_independent(self):
+        manager = self.start_role("manager", 1024)
+        staff = self.start_role("staff", 768)
+        farmer = self.start_role("farmer", 390)
+
+        # Unauthorized roles cannot call the real report or export APIs; the
+        # manager's authenticated store scope must not be replaced by a query.
+        for page, endpoint in (
+            (staff, "/reports"),
+            (staff, "/reports/export"),
+            (farmer, "/reports"),
+            (farmer, "/reports/export/movements"),
+            (manager, "/reports?store_id=2"),
+            (manager, "/reports/export?store_id=2"),
+        ):
+            session = page.evaluate("sessionStorage.getItem('agri_token')")
+            result = page.request.get(self.url + "/api/v1" + endpoint,
+                                      headers={"Authorization": "Bearer " + session})
+            self.assertEqual(result.status, 403, "Reports scope denied: " + endpoint)
+        self.expect(staff.locator('#sidebar [data-act="nav:Reports"]')).to_have_count(0)
+        self.expect(farmer.locator('[data-act="nav:Reports"]')).to_have_count(0)
+
+        self.go(manager, "Reports", 1024)
+        self.ready(manager, "Business intelligence")
+        self.expect(manager.locator(".bi-report-metrics")).to_be_visible()
+        expected_amount = manager.locator(".bi-report-metrics .bi-metric").filter(
+            has_text="Net sales").locator("strong").inner_text()
+        pattern = "**/api/v1/reports?*"
+
+        def wrong_sales(route):
+            result = route.fetch().json()
+            result["sales"] += 1
+            route.fulfill(json=result)
+
+        def missing_stock(route):
+            result = route.fetch().json()
+            del result["inventory"]
+            route.fulfill(json=result)
+
+        for handler in (wrong_sales, missing_stock):
+            manager.route(pattern, handler)
+            try:
+                manager.get_by_role("button", name="Refresh", exact=True).click()
+                error = manager.locator("#main .workspace-error")
+                self.expect(error).to_contain_text("The report response contains invalid or unreconciled totals")
+                self.expect(manager.locator(".bi-report-metrics")).to_have_count(0)
+                self.expect(manager.locator(".bi-report-overview")).to_have_count(0)
+                self.expect(manager.locator("#biBreakdown")).to_have_count(0)
+                self.expect(manager.get_by_role("button", name="Export sales CSV", exact=True)).to_have_count(0)
+                self.expect(manager.get_by_role("button", name="Export movements CSV", exact=True)).to_have_count(0)
+            finally:
+                manager.unroute(pattern, handler)
+            manager.get_by_role("button", name="Retry", exact=True).click()
+            self.ready(manager, "Business intelligence")
+            self.expect(manager.locator(".bi-report-metrics .bi-metric").filter(
+                has_text="Net sales").locator("strong")).to_have_text(expected_amount)
+
+        def missing_movements(route):
+            result = route.fetch().json()
+            del result["movements"]
+            route.fulfill(json=result)
+
+        manager.route(pattern, missing_movements)
+        try:
+            manager.get_by_role("button", name="Refresh", exact=True).click()
+            self.ready(manager, "Business intelligence")
+            self.expect(manager.locator(".bi-report-metrics .bi-metric").filter(
+                has_text="Net sales").locator("strong")).to_have_text(expected_amount)
+            self.expect(manager.locator(".bi-report-overview")).to_be_visible()
+            self.expect(manager.get_by_role("button", name="Export sales CSV", exact=True)).to_be_enabled()
+            manager.get_by_role("group", name="Report sections").get_by_role(
+                "button", name="Movements", exact=True).click()
+            self.expect(manager.locator("#biBreakdown")).to_contain_text("Movement data unavailable")
+            self.expect(manager.get_by_role("button", name="Export movements CSV", exact=True)).to_have_count(0)
+        finally:
+            manager.unroute(pattern, missing_movements)
+        manager.get_by_role("button", name="Refresh", exact=True).click()
+        self.ready(manager, "Business intelligence")
+        self.expect(manager.locator("#biBreakdown")).not_to_contain_text("Movement data unavailable")
+        self.expect(manager.get_by_role("button", name="Export movements CSV", exact=True)).to_be_enabled()
+        self.expect(manager.locator(".bi-report-metrics .bi-metric").filter(
+            has_text="Net sales").locator("strong")).to_have_text(expected_amount)
 
     def test_shared_account_recovery_and_private_notifications(self):
         admin = self.start_role("admin", 390)

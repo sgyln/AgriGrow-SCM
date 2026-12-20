@@ -80,7 +80,12 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   }
   if(endpoint==="/reports"){
    if(fixture.reportFailure)return response({detail:"Report unavailable"},503);
-   const result=response({...report,...fixture.dashboardReport,movements:fixture.movementMissing?undefined:fixture.movements,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
+   // Default synthetic transactions are in Seeds on 2026-12-17; honor
+   // requested filters unless a case supplies explicit response overrides.
+   const categoryMatches=!query.category||query.category==="Seeds";
+   const periodMatches=categoryMatches&&(!query.start||query.start<="2026-12-17")&&(!query.end||query.end>="2026-12-17");
+   const scoped={...report,...(!categoryMatches?{inventory:[],low_stock:0}:{}),...(!periodMatches?{sales:0,trend:[],orders:[],procurement:[]}: {})};
+   const result=response({...scoped,...fixture.dashboardReport,movements:fixture.movementMissing?undefined:fixture.movements,...query,store_id:fixture.wrongStoreEcho?999:query.store_id?Number(query.store_id):null,...(fixture.wrongReportEcho?{category:"wrong"}:{})});
    if(fixture.holdReport){fixture.holdReport=false;return await new Promise(resolve=>fixture.releaseReport=()=>resolve(result));}
    return result;
   }
@@ -2400,4 +2405,202 @@ test("delivery handover cannot POST without explicit review; same-key retry keep
  assert.equal(pickupWrites.length,1);
  assert.equal(pickupWrites[0].endpoint,"/orders/509/handover");
  assert.deepEqual(JSON.parse(pickupWrites[0].body),{notes:"Pickup handover"});
+});
+
+// Reports & Analytics: local contract fixtures only. Production data remains
+// read through the existing scoped report endpoint; unsupported measurements
+// must not be manufactured by the redesigned summary.
+function biCardMarkup(markup,heading){
+ const cards=[...markup.matchAll(/<article\b[^>]*class="[^"]*\bbi-metric\b[^"]*"[^>]*>[\s\S]*?<\/article>/g)].map(x=>x[0]);
+ const card=cards.find(x=>x.includes(heading));
+ assert.ok(card,"Missing metric card: "+heading);
+ return card;
+}
+const reportMoney=cents=>"₱"+new Intl.NumberFormat("en-PH").format(BigInt(cents)/100n)+"."+String(BigInt(cents)%100n).padStart(2,"0");
+
+test("report landing cards reconcile the scoped source counts and show unavailable supplier or forecast values",async()=>{
+ const h=await harness("manager");
+ const markup=await h.render("Reports");
+ assert.match(markup,/Business intelligence/);
+ assert.match(markup,/bi-report-metrics/);
+ assert.match(markup,/bi-report-overview/);
+ assert.match(biCardMarkup(markup,"Inventory report"),/<strong>1<\/strong>/);
+ assert.match(biCardMarkup(markup,"Inventory report"),/current|active/i);
+ assert.match(biCardMarkup(markup,"Net sales"),/<strong>₱250\.00<\/strong>/);
+ assert.match(biCardMarkup(markup,"Procurement report"),/<strong>1<\/strong>/);
+ assert.match(biCardMarkup(markup,"Procurement report"),/purchase order|PO/i);
+ assert.match(biCardMarkup(markup,"Supplier performance"),/Unavailable/i);
+ assert.doesNotMatch(biCardMarkup(markup,"Supplier performance"),/<strong>\s*\d|\d+(?:\.\d+)?%/);
+ assert.match(markup,/Monthly net sales/i);
+ assert.match(markup,/Seasonal demand outlook/i);
+ assert.match(markup,/procurement[\s\S]{0,250}unavailable|unavailable[\s\S]{0,250}procurement/i);
+ assert.match(markup,/Seasonal demand outlook[\s\S]{0,450}(?:unavailable|not available)/i);
+ assert.match(markup,/data-act="bi-open:inventory"/);
+ assert.match(markup,/data-act="bi-open:purchasing"/);
+ assert.match(markup,/data-act="export"/);
+ assert.doesNotMatch(markup,/Export PDF|\b92%\b|₱3\.2M|₱1\.9M/);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports").length,1);
+ assert.equal(h.requests.some(r=>/supplier|forecast/.test(r.endpoint)),false);
+
+ const admin=await harness("admin");
+ const aggregate=await admin.render("Reports");
+ assert.match(aggregate,/All stores \(aggregate\)/);
+ assert.match(aggregate,/name="store_id"/);
+ assert.match(biCardMarkup(aggregate,"Supplier performance"),/Unavailable/i);
+ const overview=await admin.render("Overview");
+ assert.doesNotMatch(overview,/bi-report-metrics|bi-report-overview/);
+ assert.match(overview,/Platform overview/);
+ for(const role of ["farmer","staff"]){
+  const blocked=await harness(role);
+  await assert.rejects(blocked.action("bi-open:sales"),/unavailable for your role/);
+  assert.equal(blocked.requests.some(r=>r.endpoint==="/reports"),false);
+ }
+});
+
+test("monthly net sales groups exact daily centavos by recorded UTC month, without inventing absent months",async()=>{
+ const h=await harness("manager");
+ const trend=[
+  {date:"2025-01-31",sales:101,units:1},
+  {date:"2025-03-01",sales:199,units:2},
+  {date:"2025-03-31",sales:302,units:3},
+  {date:"2025-04-01",sales:0,units:0},
+  {date:"2025-06-30",sales:125,units:1},
+  {date:"2025-07-01",sales:25000,units:4},
+  {date:"2025-09-30",sales:525,units:5},
+  {date:"2025-12-01",sales:3456,units:6},
+ ];
+ h.fixture.dashboardReport={trend,sales:trend.reduce((sum,r)=>sum+r.sales,0)};
+ const markup=await h.render("Reports");
+ const months=JSON.parse(h.run("JSON.stringify(biMonthlySales(state.report))"));
+ assert.deepEqual(months,[
+  {month:"2025-01",sales:101,units:1},
+  {month:"2025-03",sales:501,units:5},
+  {month:"2025-04",sales:0,units:0},
+  {month:"2025-06",sales:125,units:1},
+  {month:"2025-07",sales:25000,units:4},
+  {month:"2025-09",sales:525,units:5},
+  {month:"2025-12",sales:3456,units:6},
+ ]);
+ assert.equal(months.reduce((sum,x)=>sum+x.sales,0),h.fixture.dashboardReport.sales);
+ assert.equal(months.reduce((sum,x)=>sum+x.units,0),trend.reduce((sum,x)=>sum+x.units,0));
+ const chartAt=markup.indexOf("bi-month-chart"),tableAt=markup.indexOf("bi-month-table");
+ assert.ok(chartAt>=0&&tableAt>chartAt,"Monthly chart and complete source table must be present");
+ const chart=markup.slice(chartAt,tableAt),table=markup.slice(tableAt);
+ // A chart discloses only the six latest activity months; the data
+ // alternative still contains all seven source month groups.
+ assert.doesNotMatch(chart,/2025-01/);
+ for(const {month,sales} of months){
+  if(month!=="2025-01")assert.ok(chart.includes(month),"Latest chart month missing: "+month);
+  assert.ok(table.includes(month),"Monthly data table missing: "+month);
+  assert.ok(table.includes(reportMoney(sales)),"Monthly data table missing exact PHP amount for "+month);
+ }
+ assert.doesNotMatch(chart,/2025-02|2025-05|2025-08|2025-10|2025-11/);
+ assert.doesNotMatch(table,/2025-02|2025-05|2025-08|2025-10|2025-11/);
+ assert.ok(biCardMarkup(markup,"Net sales").includes(reportMoney(h.fixture.dashboardReport.sales)));
+});
+
+test("report distinguishes no completed records from a recorded zero and formats safe large centavos exactly",async()=>{
+ const h=await harness("manager");
+ h.fixture.dashboardReport={sales:0,trend:[],inventory:[],orders:[],procurement:[],low_stock:0};
+ const empty=await h.render("Reports");
+ assert.match(biCardMarkup(empty,"Net sales"),/<strong>₱0\.00<\/strong>/);
+ assert.match(empty,/No completed sales data/i);
+ assert.deepEqual(JSON.parse(h.run("JSON.stringify(biMonthlySales(state.report))")),[]);
+ assert.equal(h.run("biReportReady()"),true);
+ h.fixture.dashboardReport={...h.fixture.dashboardReport,trend:[{date:"2026-12-17",sales:0,units:0}]};
+ const zero=await h.render("Reports");
+ assert.doesNotMatch(zero,/No completed sales data/i);
+ assert.deepEqual(JSON.parse(h.run("JSON.stringify(biMonthlySales(state.report))")),[{month:"2026-12",sales:0,units:0}]);
+ assert.match(zero,/bi-month-chart/);
+ assert.match(zero,/bi-month-table/);
+ const maximum=Number.MAX_SAFE_INTEGER;
+ h.fixture.dashboardReport={...h.fixture.dashboardReport,sales:maximum,trend:[{date:"2026-12-17",sales:maximum,units:2}]};
+ const large=await h.render("Reports");
+ assert.equal(reportMoney(maximum),"₱90,071,992,547,409.91");
+ assert.ok(biCardMarkup(large,"Net sales").includes(reportMoney(maximum)));
+ assert.ok(large.slice(large.indexOf("bi-month-table")).includes(reportMoney(maximum)));
+ assert.ok(large.slice(large.indexOf('id="biBreakdown"')).includes(reportMoney(maximum)));
+});
+
+test("unreconciled or malformed report core fails closed without allowing stale exports",async()=>{
+ const h=await harness("manager");
+ const malformed=[
+  ["missing trend",{trend:null}],
+  ["non-safe sales",{sales:Number.MAX_SAFE_INTEGER+1}],
+  ["negative sales",{sales:-1}],
+  ["string money",{sales:"25000"}],
+  ["unreconciled sales total",{sales:25001}],
+  ["duplicate trend dates",{trend:[{...report.trend[0],sales:12500},{...report.trend[0],sales:12500}]}],
+  ["impossible date",{trend:[{...report.trend[0],date:"2026-02-30"}]}],
+  ["negative trend units",{trend:[{...report.trend[0],units:-1}]}],
+  ["missing inventory",{inventory:null}],
+  ["duplicate listing identifiers",{inventory:[product,product],low_stock:2}],
+  ["invalid stock arithmetic",{inventory:[{...product,available:4}]}],
+  ["misstated low stock",{low_stock:0}],
+  ["negative threshold",{inventory:[{...product,threshold:-1}],low_stock:0}],
+  ["unknown order status",{orders:[{status:"Unknown",count:1}]}],
+  ["duplicate order status",{orders:[{status:"Ready",count:1},{status:"Ready",count:2}]}],
+  ["invalid order count",{orders:[{status:"Ready",count:0}]}],
+  ["duplicate procurement status",{procurement:[report.procurement[0],report.procurement[0]]}],
+  ["excess procurement receipt",{procurement:[{...report.procurement[0],received:6}]}],
+  ["invalid PO count",{procurement:[{...report.procurement[0],count:0}]}],
+  ["invalid received PO quantity",{procurement:[{status:"Received",count:1,ordered:5,received:2}]}],
+  ["invalid unreceived PO quantity",{procurement:[{status:"Partial",count:1,ordered:5,received:5}]}],
+  ["PO quantity smaller than count",{procurement:[{status:"Draft",count:5,ordered:4,received:0}]}],
+ ];
+ for(const [label,patch] of malformed){
+  h.fixture.dashboardReport={};
+  await h.render("Reports");
+  assert.equal(h.run("biReportReady()"),true,label);
+  h.fixture.dashboardReport=patch;
+  await assert.rejects(h.render("Reports"),/invalid or unreconciled totals/i,label);
+  assert.equal(h.run("biReportReady()"),false,label);
+  await assert.rejects(h.run("biExport()"),/current authorized report/,label);
+ }
+ h.run('state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds"}');
+ for(const patch of [
+  {trend:[{...report.trend[0],date:"2026-11-30"}]},
+  {trend:[{...report.trend[0],date:"2027-01-01"}]},
+  {inventory:[{...product,category:"Tools"}]},
+ ]){
+  h.fixture.dashboardReport=patch;
+  await assert.rejects(h.render("Reports"),/invalid or unreconciled totals/i);
+  assert.equal(h.run("biReportReady()"),false);
+ }
+ assert.equal(h.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,0);
+ // A missing movement aggregate is independently unavailable, and does not
+ // invalidate the core sales/inventory/order/procurement totals.
+ h.fixture.dashboardReport={};
+ h.fixture.movementMissing=true;
+ await h.render("Reports");
+ assert.equal(h.run("biReportReady()"),true);
+ await h.action("bi-tab:movements");
+ assert.match(h.run('document.querySelector("#biBreakdown").innerHTML'),/Movement data unavailable/i);
+ await assert.rejects(h.run('biExport("movements")'),/valid movement data/i);
+ await h.run("biExport()");
+ assert.deepEqual(h.downloads,["agrigrow-sales.csv"]);
+});
+
+test("monthly summary and existing CSV remain bound to applied scope while draft filters and drilldowns change",async()=>{
+ const h=await harness("admin");
+ h.fixture.stores=[store,{id:2,name:"Other store",location:"QA",active:1}];
+ h.run('state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:2}');
+ const markup=await h.render("Reports");
+ assert.match(markup,/Store · Other store \(#2\)/);
+ assert.match(biCardMarkup(markup,"Net sales"),/₱250\.00/);
+ const saved=h.run("JSON.stringify(biMonthlySales(state.report))");
+ const query={start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:"2"};
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/reports").at(-1).query,query);
+ h.run('document.querySelector("#biReportFilters [name=category]").value="Tools";document.querySelector("#biReportFilters [name=store_id]").value="1"');
+ await h.action("bi-open:inventory");
+ assert.equal(h.run("state.biTab"),"inventory");
+ assert.equal(h.run("state.filters.store_id"),2);
+ assert.equal(h.run("state.filters.category"),"Seeds");
+ assert.equal(h.run('document.querySelector("#biReportFilters [name=category]").value'),"Tools");
+ assert.equal(h.run('document.querySelector("#biReportFilters [name=store_id]").value'),"1");
+ assert.equal(h.run("JSON.stringify(biMonthlySales(state.report))"),saved);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports").length,1);
+ await h.run("biExport()");
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/reports/export").at(-1).query,query);
+ assert.deepEqual(h.downloads,["agrigrow-sales.csv"]);
 });
