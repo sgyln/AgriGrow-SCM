@@ -2801,6 +2801,49 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
         self.expect(notices).to_have_count(3)
 
+        # Reject the entire inbox if the response includes a different recipient,
+        # duplicate IDs or an invalid timestamp/read flag. All rows originate
+        # from the disposable loopback workflow; the failing GETs alone are
+        # intercepted. No mark-read action is allowed on an unverifiable list.
+        own_rows = api(farmer, "/notifications")
+        other_rows = api(other, "/notifications")
+        self.assertTrue(all(row["user_id"] == own_rows[0]["user_id"] for row in own_rows))
+        self.assertNotEqual(own_rows[0]["user_id"], other_rows[0]["user_id"])
+        self.expect(farmer.locator("#noticeList time").first).to_contain_text("PHT")
+        pattern = "**/api/v1/notifications"
+        bad_responses = [
+            (360, own_rows + [other_rows[0]]),
+            (390, own_rows + [own_rows[0]]),
+            (768, [{**own_rows[0], "created": "2026-02-30T01:00:00Z"}]),
+            (1440, [{**own_rows[0], "read": True}]),
+        ]
+        for width, invalid in bad_responses:
+            farmer.set_viewport_size({"width": width, "height": 900})
+
+            def bad_inbox(route):
+                route.fulfill(status=200, json=invalid)
+
+            farmer.route(pattern, bad_inbox)
+            try:
+                farmer.get_by_role("button", name="Refresh inbox", exact=True).focus()
+                farmer.keyboard.press("Enter")
+                self.ready(farmer, "Notifications")
+                self.expect(farmer.get_by_role("heading", name="Inbox unavailable")).to_be_visible()
+                self.expect(farmer.get_by_role("button", name="Retry inbox", exact=True)).to_be_focused()
+                self.expect(notices).to_have_count(0)
+                self.expect(farmer.locator("#noticeCount")).to_have_count(0)
+                self.expect(farmer.get_by_role("button", name="Mark all read", exact=True)).to_have_count(0)
+                self.expect(farmer.locator("#main")).not_to_contain_text(other_ref)
+            finally:
+                farmer.unroute(pattern, bad_inbox)
+            farmer.keyboard.press("Enter")
+            self.ready(farmer, "Notifications")
+            self.expect(notices).to_have_count(3)
+            self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
+            self.expect(farmer.get_by_role("button", name="Refresh inbox", exact=True)).to_be_focused()
+            self.no_page_overflow(farmer)
+        farmer.set_viewport_size({"width": 360, "height": 900})
+
         # Unavailable service must not fabricate success or remove unread
         # rows; the same account can retry, and the actual API confirms reads.
         mark_pattern = "**/api/v1/notifications/read"
@@ -2816,10 +2859,12 @@ class BrowserAcceptance(unittest.TestCase):
         mark.click()
         self.expect(farmer.locator("#noticeStatus")).to_contain_text("Read status could not be confirmed")
         self.expect(mark).to_be_enabled()
+        self.expect(mark).to_be_focused()
         self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(3)
         self.assertEqual([n["read"] for n in api(farmer, "/notifications")], [0, 0, 0])
         mark.click()
         self.expect(farmer.locator("#noticeList")).to_contain_text("No unread notifications")
+        self.expect(farmer.get_by_role("button", name="Refresh inbox", exact=True)).to_be_focused()
         self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
         self.assertEqual(mark_calls, ["POST", "POST"])
         self.assertEqual([n["read"] for n in api(farmer, "/notifications")], [1, 1, 1])

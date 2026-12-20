@@ -43,7 +43,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   location.hash=index===-1?"":value.slice(index);
  }
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
- const fixture={timeoutCheckout:false,movements:movementRows,suppliers:[{...supplier}],stores:[store],audits:[audit],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
+ const fixture={timeoutCheckout:false,movements:movementRows,suppliers:[{...supplier}],stores:[store],audits:[audit],notifications:[{id:1,user_id:who.id,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
  async function fetch(url,opts={}){
   const endpoint=String(url).replace(/^\/api\/v1/,"").split("?")[0],query=Object.fromEntries(new URLSearchParams(String(url).split("?")[1]||""));
   const method=opts.method||"GET";requests.push({endpoint,method,headers:opts.headers,body:opts.body,query});
@@ -57,12 +57,12 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return response({ok:true});
   }
   if(method==="POST"&&endpoint==="/notifications/read"){
-   const finish=()=>{if(fixture.failRead)return response({detail:"Unavailable"},503);fixture.notifications=fixture.notifications.map(n=>({...n,read:1}));return response({ok:true});};
+   const finish=()=>{if(fixture.failRead)return response({detail:"Unavailable"},503);if(Object.hasOwn(fixture,"readAck"))return response(fixture.readAck);fixture.notifications=fixture.notifications.map(n=>({...n,read:1}));return response({ok:true});};
    if(fixture.holdRead){fixture.holdRead=false;return await new Promise(resolve=>fixture.releaseRead=()=>resolve(finish()));}
    return finish();
   }
   if(endpoint==="/notifications"&&method==="GET"){
-   const result=response(fixture.notifications);
+   const result=fixture.noticeFailure?response({detail:"Unavailable"},503):response(fixture.notifications);
    if(fixture.holdNotice){fixture.holdNotice=false;return await new Promise(resolve=>fixture.releaseNotice=()=>resolve(result));}
    return result;
   }
@@ -1013,7 +1013,7 @@ test("inbox ignores obsolete loads and only confirms mark-read after server resp
  h.fixture.holdNotice=true;
  const old=h.run("render()");
  await new Promise(setImmediate);
- h.fixture.notifications=[{id:2,message:"ORD-0202 new",created:date,read:0}];
+ h.fixture.notifications=[{id:2,user_id:2,message:"ORD-0202 new",created:date,read:0}];
  await h.render("Notifications");
  h.fixture.releaseNotice();await old;
  assert.equal(h.run("state.notifications[0].id"),2);
@@ -1033,6 +1033,89 @@ test("inbox ignores obsolete loads and only confirms mark-read after server resp
  assert.match(await h.render("Notifications"),/0 unread · 1 total/);
  assert.match(h.run('notificationRows([],"unread")'),/No unread notifications/);
  assert.match(h.run('notificationRows([],"read")'),/No read notifications/);
+});
+test("notification inbox rejects unverifiable snapshots and drops stale actionable rows",async()=>{
+ const h=await harness("farmer");
+ const valid={id:5,user_id:2,message:"ORD-0201 verified",created:date,read:0};
+ h.fixture.notifications=[{...valid,private_fixture:"Do not retain this field"}];
+ let markup=await h.render("Notifications");
+ assert.match(markup,/ORD-0201 verified/);
+ assert.match(markup,/1 unread · 1 total/);
+ assert.equal(h.run('Object.hasOwn(state.notifications[0],"private_fixture")'),false);
+ assert.doesNotMatch(markup,/Do not retain this field/);
+ h.run('filterNotifications("unread")');
+ const badSnapshots=[
+  null,{},[null],
+  [valid,{...valid,message:"Duplicate"}],
+  [valid,{...valid,id:6,user_id:3,message:"Foreign notification"}],
+  [{...valid,user_id:undefined}],[{...valid,user_id:"2"}],
+  ...[undefined,0,-1,1.5,"5",Number.MAX_SAFE_INTEGER+1].map(id=>[{...valid,id}]),
+  ...[undefined,"",null,"not a timestamp","2026-12-17"].map(created=>[{...valid,created}]),
+  ...[undefined,null,"", "   ",42].map(message=>[{...valid,message}]),
+  ...[undefined,null,"0",true,-1,2].map(read=>[{...valid,read}])
+ ];
+ for(const snapshot of badSnapshots){
+  h.fixture.notifications=snapshot;
+  markup=await h.render("Notifications");
+  assert.match(markup,/unavailable|could not be/i);
+  assert.match(markup,/data-act="notice-refresh"/);
+  assert.doesNotMatch(markup,/data-act="read"|ORD-0201 verified|Foreign notification|1 unread · 1 total|No notifications/);
+  assert.ok(!h.run("state.notifications?.length"),"Invalid snapshot must clear prior actionable rows");
+  const posts=h.requests.filter(r=>r.endpoint==="/notifications/read").length;
+  await h.run("markNotificationsRead()");
+  assert.equal(h.requests.filter(r=>r.endpoint==="/notifications/read").length,posts);
+ }
+ h.fixture.noticeFailure=true;
+ markup=await h.render("Notifications");
+ assert.match(markup,/unavailable|could not be/i);
+ assert.doesNotMatch(markup,/data-act="read"|No notifications/);
+ delete h.fixture.noticeFailure;
+ h.fixture.notifications=[{...valid,created:"2026-12-17T01:00:00.123456+00:00"},{...valid,id:6,read:1,created:"2026-12-17T09:00:00+08:00"}];
+ markup=await h.action("notice-refresh");
+ assert.match(markup,/1 unread · 2 total/);
+ assert.match(markup,/data-notice-mode="unread" aria-pressed="true"/);
+ h.fixture.notifications=[];
+ markup=await h.render("Notifications");
+ assert.match(markup,/0 unread · 0 total/);
+ assert.match(markup,/No unread notifications/);
+});
+test("an obsolete malformed notification response cannot erase the latest verified snapshot",async()=>{
+ const h=await harness("farmer");
+ h.fixture.holdNotice=true;
+ h.fixture.notifications=[{id:5,user_id:3,message:"Foreign response",created:date,read:0}];
+ const older=h.run("page='Notifications';render()");
+ await new Promise(setImmediate);
+ h.fixture.notifications=[{id:6,user_id:2,message:"Verified response",created:date,read:1}];
+ const markup=await h.render("Notifications");
+ assert.match(markup,/Verified response/);
+ h.fixture.releaseNotice();await older;
+ assert.equal(h.run("state.notifications[0].id"),6);
+ assert.equal(h.run("state.notificationVersion"),h.run("renderId"));
+});
+test("mark-read requires explicit acknowledgement and guards pending refresh",async()=>{
+ const h=await harness("farmer");
+ await h.render("Notifications");
+ for(const ack of [{ok:false},{ok:1},{ok:"true"},{}]){
+  h.fixture.readAck=ack;
+  await h.run("markNotificationsRead()");
+  assert.equal(h.run("state.notifications[0].read"),0);
+  assert.match(h.run("state.noticeMessage"),/could not be confirmed/);
+  assert.equal(h.run("state.noticeWrite.inFlight"),false);
+ }
+ delete h.fixture.readAck;
+ h.fixture.holdRead=true;
+ const read=h.run("markNotificationsRead()");
+ await new Promise(setImmediate);
+ const gets=h.requests.filter(r=>r.endpoint==="/notifications").length;
+ const posts=h.requests.filter(r=>r.endpoint==="/notifications/read").length;
+ await h.run('commonAction("notice-refresh")');
+ await h.run("markNotificationsRead()");
+ assert.equal(h.requests.filter(r=>r.endpoint==="/notifications").length,gets);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/notifications/read").length,posts);
+ h.fixture.releaseRead();await read;
+ assert.equal(h.run("state.notifications[0].read"),1);
+ assert.equal(h.run("state.noticeWrite.inFlight"),false);
+ assert.match(h.context.lastMarkup,/0 unread · 1 total/);
 });
 test("explicit sign-out clears local session even when server confirmation is lost",async()=>{
  const h=await harness("manager");
