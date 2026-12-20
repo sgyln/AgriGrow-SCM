@@ -118,6 +118,13 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   if(endpoint==="/purchase-orders"&&Object.hasOwn(fixture,"dashboardPurchaseOrders"))return response(fixture.dashboardPurchaseOrders);
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
+  if(endpoint==="/admin/users"||endpoint==="/staff"){
+   if(fixture.accountListFailure)return response({detail:"Accounts unavailable"},503);
+   const key=endpoint==="/admin/users"?"adminAccounts":"staffAccounts";
+   const result=response(Object.hasOwn(fixture,key)?fixture[key]:[account]);
+   if(fixture.holdAccounts){fixture.holdAccounts=false;return await new Promise(resolve=>fixture.releaseAccounts=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/admin/stores"&&fixture.storeListFailure)return response({detail:"Service unavailable"},503);
   if(endpoint==="/health"&&fixture.healthFailure)return response({detail:"Health unavailable"},503);
   if(endpoint==="/health"&&Object.hasOwn(fixture,"dashboardHealth"))return response(fixture.dashboardHealth);
@@ -2603,4 +2610,171 @@ test("monthly summary and existing CSV remain bound to applied scope while draft
  await h.run("biExport()");
  assert.deepEqual(h.requests.filter(r=>r.endpoint==="/reports/export").at(-1).query,query);
  assert.deepEqual(h.downloads,["agrigrow-sales.csv"]);
+});
+
+const accountRows=[
+ {...account,name:"QA Staff <unsafe>"},
+ {...account,id:17,name:"Disabled staff",email:"retired@example.invalid",active:0},
+ {id:1,name:"QA Manager",email:"manager@example.invalid",role:"manager",store_id:1,active:1},
+ {id:18,name:"Other manager",email:"other@example.invalid",role:"manager",store_id:2,active:1},
+ {id:2,name:"QA Farmer",email:"farmer@example.invalid",role:"farmer",store_id:null,active:1},
+ {id:4,name:"QA Admin",email:"admin@example.invalid",role:"admin",store_id:null,active:1}
+];
+const accountIds=html=>[...html.matchAll(/data-act="mg-account:(\d+)"/g)].map(m=>Number(m[1])).sort((a,b)=>a-b);
+const accountRow=(html,id)=>[...html.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(m=>m[0]).find(row=>row.includes('data-act="mg-account:'+id+'"'));
+function accountFilters(h,kind,filters){
+ h.context.accountFilterFixture=filters;
+ h.run('managementState().filters.'+kind+'={...accountFilterFixture}');
+}
+function accountShortcutPressed(html,status){
+ const button=[...html.matchAll(/<button\b[^>]*>/g)].map(m=>m[0]).find(button=>button.includes('data-act="mg-account-filter:'+status+'"'));
+ assert.ok(button,status+" status shortcut missing");
+ assert.match(button,/aria-pressed="true"/);
+}
+
+test("admin account overview reconciles actual counts, store and unassigned filters without inventing data",async()=>{
+ const h=await harness("admin");
+ h.fixture.adminAccounts=accountRows;
+ h.fixture.stores=[store,{id:2,name:"Other store <unsafe>",location:"ILO",active:0}];
+ const initial=await h.render("Users");
+ assert.match(initial,/mg-account-overview/);
+ assert.match(initial,/QA Staff &lt;unsafe&gt;/);
+ assert.match(initial,/Other store &lt;unsafe&gt;/);
+ assert.deepEqual(accountIds(initial),[1,2,3,4,17,18]);
+ for(const [label,value] of [["Total accounts",6],["Active accounts",5],["Roles represented",4],["Disabled accounts",1]])catalogMetric(initial,label,value);
+ assert.match(initial,/<details\b[^>]*class="[^"]*mg-account-permissions[^"]*"/);
+ assert.match(initial,/<summary[^>]*>\s*Role permissions\s*<\/summary>/);
+ assert.doesNotMatch(initial,/<th[^>]*>\s*(?:Last login|Modules)\s*<\/th>/i);
+ assert.match(accountRow(initial,4),/Current account/);
+ assert.doesNotMatch(accountRow(initial,4),/data-act="userstatus:4"/);
+ assert.match(accountRow(initial,17),/data-act="userstatus:17"/);
+ assert.match(accountRow(initial,17),/Activate/);
+ accountShortcutPressed(initial,"all");
+ await h.action("mg-account-filter:0");
+ assert.equal(h.run('mgFilter("users").status'),"0");
+ let filtered=await h.render("Users");
+ assert.deepEqual(accountIds(filtered),[17]);
+ accountShortcutPressed(filtered,"0");
+ for(const [label,value] of [["Total accounts",6],["Active accounts",5],["Roles represented",4],["Disabled accounts",1]])catalogMetric(filtered,label,value);
+ await h.action("mg-account-filter:1");
+ filtered=await h.render("Users");
+ assert.deepEqual(accountIds(filtered),[1,2,3,4,18]);
+ accountShortcutPressed(filtered,"1");
+ await h.action("mg-account-filter:all");
+ assert.equal(h.run('mgFilter("users").status')||"","");
+ for(const [filters,expected] of [
+  [{role:"manager"},[1,18]],[{store:"2"},[18]],[{store:"unassigned"},[2,4]],
+  [{role:"staff",status:"0",store:"1"},[17]],[{q:"RETIRED@EXAMPLE.INVALID"},[17]],
+  [{q:"#17"},[17]],[{q:"17"},[17]]
+ ]){
+  accountFilters(h,"users",filters);
+  assert.deepEqual(accountIds(await h.render("Users")),expected,JSON.stringify(filters));
+ }
+ accountFilters(h,"users",{q:"does not exist"});
+ assert.match(await h.render("Users"),/No matching accounts/i);
+ await h.action("mg-clear:users");
+ assert.deepEqual(accountIds(await h.render("Users")),[1,2,3,4,17,18]);
+ h.fixture.adminAccounts=[];
+ const empty=await h.render("Users");
+ for(const label of ["Total accounts","Active accounts","Roles represented","Disabled accounts"])catalogMetric(empty,label,0);
+ assert.match(empty,/No accounts/i);
+ assert.doesNotMatch(empty,/No matching accounts/i);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+ assert.ok(h.requests.every(r=>r.endpoint!=="/staff"));
+});
+
+test("manager account overview uses only current store staff and manager records, never permissions escalation",async()=>{
+ const h=await harness("manager");
+ // The live /staff endpoint does not expose store_id; it scopes in SQL.
+ h.fixture.staffAccounts=[...accountRows.slice(0,3),{...accountRows[2],id:19,name:"Peer manager",email:"peer@example.invalid"}].map(({store_id,...row})=>row);
+ const overview=await h.render("Staff");
+ for(const [label,value] of [["Total accounts",4],["Active accounts",3],["Roles represented",2],["Disabled accounts",1]])catalogMetric(overview,label,value);
+ assert.deepEqual(accountIds(overview),[1,3,17,19]);
+ assert.doesNotMatch(overview,/name="store"|data-act="userstatus:(?:1|19)"/);
+ assert.match(accountRow(overview,1),/Current account/);
+ assert.match(accountRow(overview,3),/data-act="userstatus:3"/);
+ await h.action("mg-account-filter:0");
+ assert.deepEqual(accountIds(await h.render("Staff")),[17]);
+ await h.action("mg-account-filter:all");
+ assert.deepEqual(accountIds(await h.render("Staff")),[1,3,17,19]);
+ const detail=await h.action("mg-account:3");
+ assert.match(detail,/QA Staff &lt;unsafe&gt;/);
+ assert.match(detail,/staff@example.invalid/);
+ assert.match(detail,/QA Store/);
+ await assert.rejects(h.action("userstatus:1"),/cannot be managed/i);
+ await assert.rejects(h.action("userstatus:19"),/cannot be managed/i);
+ assert.match(await h.action("newuser"),/Create staff account/);
+ assert.doesNotMatch(h.context.lastMarkup,/name="role"|name="store_id"/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+ assert.ok(h.requests.every(r=>!r.endpoint.startsWith("/admin/")));
+ for(const role of ["staff","farmer"]){
+  const other=await harness(role);
+  assert.equal(other.run('applyRoute("#/staff")'),false);
+  assert.equal(other.run('applyRoute("#/account-detail/3")'),false);
+  await assert.rejects(other.action("mg-account:3"),/access is required/i);
+  await assert.rejects(other.action("newuser"),/access is required/i);
+  assert.ok(other.requests.every(r=>!["/staff","/admin/users","/admin/stores"].includes(r.endpoint)));
+ }
+});
+
+test("account snapshots fail closed on malformed roles, IDs, fields or foreign membership in lists and direct actions",async()=>{
+ const h=await harness("manager");
+ const invalid=[
+  null,{},[null],[account,{...account,name:"Duplicate private record"}],
+  [{...account,id:0}],[{...account,id:"3"}],[{...account,active:2}],[{...account,active:"1"}],
+  [{...account,name:" "}],[{...account,email:null}],[{...account,email:""}],
+  [{...account,role:"admin"}],[{...account,role:"farmer"}],[{...account,role:"unknown"}],
+  [{...account,store_id:2,name:"Foreign private record"}]
+ ];
+ const rejected=/Account records could not be verified/i;
+ for(const payload of invalid){
+  h.fixture.staffAccounts=payload;
+  await assert.rejects(h.render("Staff"),rejected);
+  await assert.rejects(h.action("mg-account:3"),rejected);
+  await assert.rejects(h.action("userstatus:3"),rejected);
+  await assert.rejects(h.action("newuser"),rejected);
+ }
+ h.fixture.staffAccounts=[account];
+ assert.match(await h.render("Staff"),/QA Staff/);
+ h.fixture.accountListFailure=true;
+ await assert.rejects(h.render("Staff"),/Accounts unavailable/i);
+ h.fixture.accountListFailure=false;
+ assert.match(await h.render("Staff"),/QA Staff/);
+ const admin=await harness("admin");
+ for(const payload of [
+  [{...account,store_id:null}],[{...account,store_id:999}],[{...account,store_id:"1"}],
+  [{...account,store_id:undefined}],[{...account,role:"farmer"}],[{...account,role:"admin"}],
+  [{...account,role:"custom"}],[account,{...account,id:3,role:"manager"}]
+ ]){
+  admin.fixture.adminAccounts=payload;
+  await assert.rejects(admin.render("Users"),/verified/i);
+  await assert.rejects(admin.action("mg-account:3"),/verified/i);
+ }
+ admin.fixture.adminAccounts=[account];
+ for(const stores of [null,{},[store,{...store,name:"Duplicate store"}],[{...store,id:0}],[{...store,active:3}],[{...store,name:null}]]){
+  admin.fixture.stores=stores;
+  await assert.rejects(admin.render("Users"),/verified/i);
+  await assert.rejects(admin.action("mg-account:3"),/verified/i);
+ }
+ admin.fixture.stores=[store];
+ assert.match(await admin.render("Users"),/QA Staff/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+ assert.ok(admin.requests.every(r=>r.method==="GET"));
+});
+
+test("account workspace discards a stale snapshot when navigation changes during the read",async()=>{
+ const h=await harness("manager");
+ h.fixture.staffAccounts=[{...account,name:"Delayed private fixture"}];
+ h.fixture.holdAccounts=true;
+ h.run('page="Staff"');
+ const late=h.run('mgAccounts()');
+ await new Promise(setImmediate);
+ assert.ok(h.fixture.releaseAccounts);
+ h.fixture.staffAccounts=[account];
+ const fresh=await h.render("Staff");
+ assert.match(fresh,/QA Staff/);
+ h.fixture.releaseAccounts();
+ assert.equal(await late,null);
+ assert.equal(h.run("state.accounts[0].name"),"QA Staff");
+ assert.doesNotMatch(h.context.lastMarkup,/Delayed private fixture/);
 });

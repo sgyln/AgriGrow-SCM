@@ -3226,6 +3226,176 @@ class BrowserAcceptance(unittest.TestCase):
         refresh()
         self.expect(administration).not_to_contain_text("No registered stores")
 
+    def test_account_overview_scoped_counts_filters_permissions_and_recovery(self):
+        # Read-only account fixtures in the disposable loopback SQLite database.
+        # These accounts have intentionally unusable credential hashes; only the
+        # seeded demo roles sign in, and no fixture account status is changed.
+        prefix = f"QA-ACCOUNT-{secrets.token_hex(4)}"
+        ids = {}
+        with sqlite3.connect(self.fixture_db) as db:
+            for label, role, store_id, active in (
+                ("ActiveStaff", "staff", 1, 1),
+                ("DisabledStaff", "staff", 1, 0),
+                ("PeerManager", "manager", 1, 1),
+                ("ForeignStaff", "staff", 2, 1),
+                ("UnassignedFarmer", "farmer", None, 1),
+            ):
+                ids[label] = db.execute(
+                    "INSERT INTO users(name,email,hash,role,store_id,active) VALUES(?,?,?,?,?,?)",
+                    (f"{prefix} {label}", f"{prefix.lower()}-{label.lower()}@example.invalid",
+                     "unusable-test-hash", role, store_id, active),
+                ).lastrowid
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("DELETE FROM users WHERE name LIKE ?", (prefix + " %",))
+        self.addCleanup(remove_fixtures)
+
+        with sqlite3.connect(self.fixture_db) as db:
+            db.row_factory = sqlite3.Row
+            platform_rows = [dict(r) for r in db.execute(
+                "SELECT id,name,email,role,store_id,active FROM users")]
+        store_rows = [r for r in platform_rows if r["store_id"] == 1]
+
+        def table(p, kind):
+            return p.locator(f'[data-mg-table="{kind}"]')
+
+        def detail_ids(p, kind):
+            return set(table(p, kind).locator('[data-act^="mg-account:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"
+            ))
+
+        def shortcut(p, name):
+            return p.locator(f'#main [data-act="mg-account-filter:{name}"]')
+
+        def verify_counts(p, rows):
+            active = sum(r["active"] == 1 for r in rows)
+            for label, count in (("Total accounts", len(rows)), ("Active accounts", active),
+                                 ("Roles represented", len({r["role"] for r in rows})),
+                                 ("Disabled accounts", len(rows) - active)):
+                self.expect(p.locator(".mg-account-overview .mg-stat").filter(
+                    has_text=label).locator("strong")).to_have_text(f"{count:,}")
+
+        def verify_shortcuts(p, kind, rows):
+            filters = p.locator(f'[data-mg-filter="{kind}"]')
+            status = filters.locator('select[name="status"]')
+            shortcut(p, "0").click()
+            self.expect(status).to_have_value("0")
+            self.expect(shortcut(p, "0")).to_have_attribute("aria-pressed", "true")
+            self.expect(shortcut(p, "all")).to_have_attribute("aria-pressed", "false")
+            self.assertEqual(detail_ids(p, kind), {r["id"] for r in rows if not r["active"]})
+            status.select_option("1")
+            self.expect(shortcut(p, "1")).to_have_attribute("aria-pressed", "true")
+            self.expect(shortcut(p, "0")).to_have_attribute("aria-pressed", "false")
+            self.assertEqual(detail_ids(p, kind), {r["id"] for r in rows if r["active"]})
+            filters.get_by_role("button", name="Clear filters", exact=True).click()
+            self.expect(status).to_have_value("")
+            self.expect(shortcut(p, "all")).to_have_attribute("aria-pressed", "true")
+            self.assertEqual(detail_ids(p, kind), {r["id"] for r in rows})
+            verify_counts(p, rows)  # summary must not turn into filtered counts
+            return filters
+
+        manager = self.start_role("manager", 1024)
+        requests = []
+        manager.on("request", lambda request: requests.append(urlsplit(request.url).path))
+        self.go(manager, "Staff", 1024)
+        self.ready(manager, "Store staff")
+        verify_counts(manager, store_rows)
+        self.assertEqual(detail_ids(manager, "staff"), {r["id"] for r in store_rows})
+        self.assertNotIn("/api/v1/admin/users", requests)
+        self.assertNotIn("/api/v1/admin/stores", requests)
+        self.expect(table(manager, "staff")).not_to_contain_text(prefix + " ForeignStaff")
+        filters = verify_shortcuts(manager, "staff", store_rows)
+        self.expect(filters.locator('select[name="store"]')).to_have_count(0)
+        search = filters.get_by_role("searchbox")
+        search.fill(prefix)
+        self.assertEqual(detail_ids(manager, "staff"),
+                         {ids["ActiveStaff"], ids["DisabledStaff"], ids["PeerManager"]})
+        filters.locator('select[name="role"]').select_option("staff")
+        self.assertEqual(detail_ids(manager, "staff"), {ids["ActiveStaff"], ids["DisabledStaff"]})
+        shortcut(manager, "0").click()
+        self.expect(search).to_have_value(prefix)
+        self.assertEqual(detail_ids(manager, "staff"), {ids["DisabledStaff"]})
+        filters.get_by_role("button", name="Clear filters", exact=True).click()
+        search.fill(f"#{ids['PeerManager']}")
+        self.assertEqual(detail_ids(manager, "staff"), {ids["PeerManager"]})
+        self.expect(table(manager, "staff").locator('[data-act^="userstatus:"]')).to_have_count(0)
+        manager.locator(f'#main [data-act="mg-account:{ids["PeerManager"]}"]').click()
+        self.ready(manager, prefix + " PeerManager")
+        self.expect(manager.locator('#main [data-act^="userstatus:"]')).to_have_count(0)
+        self.go(manager, "Staff", 1024)
+        self.expect(search).to_have_value(f"#{ids['PeerManager']}")
+        filters.get_by_role("button", name="Clear filters", exact=True).click()
+        self.expect(search).to_have_value("")
+        self.expect(manager.locator(f'#main [data-act="userstatus:{ids["ActiveStaff"]}"]')).to_have_count(1)
+        self.expect(manager.locator(f'#main [data-act="userstatus:{ids["DisabledStaff"]}"]')).to_have_count(1)
+        summary = manager.locator(".mg-account-permissions > summary")
+        self.expect(summary).to_have_text("Role permissions")
+        summary.click()
+        self.expect(manager.locator(".mg-account-permissions")).to_have_attribute("open", "")
+        self.expect(manager.locator(".mg-account-permissions")).to_contain_text("Store staff")
+        self.expect(manager.locator(".mg-account-permissions")).to_contain_text("Store manager")
+        for width in (390, 768, 1024, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(manager)
+
+        # The current endpoint intentionally omits store IDs for manager
+        # responses. A conflicting explicit scope must never be rendered.
+        pattern = "**/api/v1/staff"
+        def foreign_account(route):
+            rows = route.fetch().json()
+            route.fulfill(json=[*rows, {"id": ids["ForeignStaff"], "name": prefix + " foreign response",
+                                       "email": "foreign@example.invalid", "role": "staff",
+                                       "store_id": 2, "active": 1}])
+        manager.route(pattern, foreign_account)
+        try:
+            manager.reload()
+            self.expect(manager.locator("#main .workspace-error")).to_contain_text(
+                "Account records could not be verified.")
+            self.expect(manager.locator(".mg-account-overview")).to_have_count(0)
+            self.expect(manager.locator("#main")).not_to_contain_text(prefix + " foreign response")
+            self.expect(manager.locator('#main [data-act^="userstatus:"]')).to_have_count(0)
+        finally:
+            manager.unroute(pattern, foreign_account)
+        manager.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(manager, "Store staff")
+        verify_counts(manager, store_rows)
+        self.assertEqual(detail_ids(manager, "staff"), {r["id"] for r in store_rows})
+
+        admin = self.start_role("admin", 390)
+        self.go(admin, "Users", 390)
+        self.ready(admin, "Users and roles")
+        verify_counts(admin, platform_rows)
+        self.assertEqual(detail_ids(admin, "users"), {r["id"] for r in platform_rows})
+        filters = verify_shortcuts(admin, "users", platform_rows)
+        filters.locator('select[name="store"]').select_option("2")
+        self.assertEqual(detail_ids(admin, "users"), {r["id"] for r in platform_rows if r["store_id"] == 2})
+        filters.locator('select[name="store"]').select_option("unassigned")
+        self.assertEqual(detail_ids(admin, "users"),
+                         {r["id"] for r in platform_rows if r["store_id"] is None})
+        self.expect(table(admin, "users")).not_to_contain_text(prefix + " ForeignStaff")
+        filters.get_by_role("button", name="Clear filters", exact=True).click()
+        filters.get_by_role("searchbox").fill(
+            next(r["email"] for r in platform_rows if r["id"] == ids["ForeignStaff"]))
+        self.assertEqual(detail_ids(admin, "users"), {ids["ForeignStaff"]})
+        self.expect(table(admin, "users").get_by_role("columnheader", name="Last login")).to_have_count(0)
+        self.expect(table(admin, "users").get_by_role("columnheader", name="Modules")).to_have_count(0)
+        for width in (390, 768, 1024, 1440):
+            admin.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(admin)
+
+        staff = self.start_role("staff", 390)
+        self.expect(staff.locator('[data-act="nav:Staff"]')).to_have_count(0)
+        self.expect(staff.locator('[data-act="nav:Users"]')).to_have_count(0)
+        denied_requests = []
+        staff.on("request", lambda request: denied_requests.append(urlsplit(request.url).path))
+        staff.goto(self.url + f"/#/account-detail/{ids['ActiveStaff']}")
+        self.ready(staff)
+        self.expect(staff.locator(".mg-account-overview")).to_have_count(0)
+        self.expect(staff.locator("#main")).not_to_contain_text(prefix)
+        self.assertNotIn("/api/v1/staff", denied_requests)
+        self.assertNotIn("/api/v1/admin/users", denied_requests)
+
     def test_admin_store_staff_and_audit_workflow(self):
         admin = self.start_role("admin", 390)
         self.go(admin, "Stores", 390)
