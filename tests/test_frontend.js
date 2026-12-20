@@ -2139,3 +2139,265 @@ test("only local demo pickup rows permit legacy null contact/address without inv
  production.fixture.dashboardOrders=[order];
  assert.match(await production.render("Orders"),/ORD-0201/,"Canonical pickup address is an empty string");
 });
+
+// S18: supported manual delivery is a scoped order presentation. These
+// records exercise the real order schema; no independent dispatch entities
+// or status fields are invented for the missing optional delivery API.
+const deliveryFixture=(id,fields={})=>orderFixture(id,{
+ fulfillment:"Delivery",contact:"QA private contact <unsafe>",address:"QA private address <unsafe>",
+ ...fields
+});
+const deliveryBoundaryOrders=[
+ deliveryFixture(501,{status:"Ready"}),
+ deliveryFixture(502,{status:"Ready",payment_status:"Paid"}),
+ deliveryFixture(503,{status:"Confirmed"}),
+ deliveryFixture(504,{status:"Completed",completed_at:"2030-04-08T15:59:59Z",updated:"2030-04-08T15:59:59Z"}),
+ deliveryFixture(505,{status:"Completed",completed_at:"2030-04-08T16:00:00Z",updated:"2030-04-08T16:00:00Z"}),
+ deliveryFixture(506,{status:"Completed",completed_at:"2030-04-09T15:59:59Z",updated:"2030-04-09T15:59:59Z"}),
+ deliveryFixture(507,{status:"Completed",completed_at:"2030-04-09T16:00:00Z",updated:"2030-04-09T16:00:00Z"}),
+ deliveryFixture(508,{status:"Cancelled"}),
+ orderFixture(509,{status:"Ready"}),
+ orderFixture(510,{status:"Completed",completed_at:"2030-04-08T16:00:00Z",updated:"2030-04-08T16:00:00Z"})
+];
+function deliveryCard(markup,key,value){
+ const start=markup.indexOf('data-ou-delivery-metric="'+key+'"');
+ assert.ok(start>=0,"Missing delivery metric "+key);
+ const next=markup.indexOf('data-ou-delivery-metric=',start+25);
+ const card=markup.slice(start,next<0?undefined:next);
+ assert.match(card,new RegExp(">\\s*"+value+"\\s*<","i"),"Incorrect delivery metric "+key);
+}
+const deliverySummaryVisible=markup=>{
+ const section=markup.match(/<[^>]*\bid="ou-delivery-summary"[^>]*>/i)?.[0];
+ return !!section&&!/\bhidden\b|display\s*:\s*none|aria-hidden="true"/i.test(section)&&markup.includes('data-ou-delivery-metric=');
+};
+const deliveryShortcut=markup=>markup.match(/<button\b[^>]*\bdata-ou-delivery(?:[=\s>])[^>]*>[\s\S]*?<\/button>/i)?.[0]||"";
+
+test("manual delivery cards use actual delivery-only ready and completion counts across Manila midnight",async()=>{
+ const h=await harness("manager");
+ h.fixture.dashboardOrders=deliveryBoundaryOrders;
+ queueFilters(h,{fulfillment:"Delivery"});
+ const html=await h.render("Orders");
+ assert.equal(deliverySummaryVisible(html),true);
+ const shortcut=deliveryShortcut(html);
+ assert.match(shortcut,/Delivery orders/i);
+ assert.match(shortcut,/aria-pressed="true"/);
+ assert.deepEqual(queueActionIds(html),[501,502,503,504,505,506,507,508]);
+ h.context.deliveryRows=deliveryBoundaryOrders;
+ // Explicit calendar boundary: April 9 in Manila is April 8 16:00 UTC
+ // through April 9 15:59:59 UTC. Completion date, not creation, is used.
+ const summary=now=>h.run('orderUIDeliverySummary(deliveryRows,{fulfillment:"Delivery"},new Date('+JSON.stringify(now)+'))');
+ for(const [now,count] of [["2030-04-08T15:59:59Z",1],["2030-04-08T16:00:00Z",2],["2030-04-09T15:59:59Z",2],["2030-04-09T16:00:00Z",1]]){
+  const result=summary(now);
+  deliveryCard(result,"ready",2);
+  deliveryCard(result,"completed-today",count);
+  deliveryCard(result,"transit","Unavailable");
+  deliveryCard(result,"delayed","Unavailable");
+ }
+ // The delivery summary is store-wide, independent of the query filters.
+ h.context.deliveryFilters={fulfillment:"Delivery",q:"not an order",status:"Cancelled",payment:"Unpaid",from:"2040-01-01",to:"2040-01-02"};
+ const filteredSummary=h.run('orderUIDeliverySummary(deliveryRows,deliveryFilters,new Date("2030-04-09T05:00:00Z"))');
+ deliveryCard(filteredSummary,"ready",2);
+ deliveryCard(filteredSummary,"completed-today",2);
+ const empty=h.run('orderUIDeliverySummary([],{fulfillment:"Delivery"},new Date("2030-04-09T05:00:00Z"))');
+ deliveryCard(empty,"ready",0);
+ deliveryCard(empty,"completed-today",0);
+ deliveryCard(empty,"transit","Unavailable");
+ deliveryCard(empty,"delayed","Unavailable");
+ for(const id of [504,505,506,507]){
+  const completedOrder=deliveryBoundaryOrders.find(o=>o.id===id);
+  assert.ok(queueRow(html,id).includes(h.run("orderUITime("+JSON.stringify(completedOrder.completed_at)+")")),"Missing real handover timestamp in row "+id);
+ }
+ assert.doesNotMatch(html,/QA private contact|QA private address|data-act=".*(?:dispatch|driver|assign-vehicle)/i);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("manual delivery presentation preserves store scope and ordinary pickup filters, with no new module route",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role,{demo:false});
+  h.fixture.dashboardOrders=deliveryBoundaryOrders;
+  for(const fulfillment of ["","Pickup","Delivery"]){
+   queueFilters(h,{fulfillment});
+   const html=await h.render("Orders");
+   assert.match(deliveryShortcut(html),new RegExp('aria-pressed="'+String(fulfillment==="Delivery")+'"'));
+   assert.equal(deliverySummaryVisible(html),fulfillment==="Delivery");
+   if(fulfillment==="Pickup")assert.deepEqual(queueActionIds(html),[509,510]);
+   if(fulfillment==="Delivery")assert.deepEqual(queueActionIds(html),[501,502,503,504,505,506,507,508]);
+  }
+  queueFilters(h,{fulfillment:"Delivery",q:"does not match"});
+  const noMatches=await h.render("Orders");
+  deliveryCard(noMatches,"ready",2);
+  assert.match(noMatches,/No orders match your filters/i);
+  assert.deepEqual(queueActionIds(noMatches),[]);
+  h.fixture.dashboardOrders=[deliveryFixture(511,{store_id:2})];
+  await assert.rejects(h.render("Orders"),/Order data unavailable/i);
+  assert.equal(h.run("state.orders"),null);
+  assert.equal(h.run('applyRoute("#/delivery")'),false);
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+ const farmer=await harness("farmer");
+ farmer.fixture.dashboardOrders=deliveryBoundaryOrders;
+ queueFilters(farmer,{fulfillment:"Delivery"});
+ const history=await farmer.render("Orders");
+ assert.equal(deliveryShortcut(history),"");
+ assert.doesNotMatch(history,/data-ou-delivery-metric|data-act="transition:\d+:handover/);
+ const detail=await farmer.action("order:501");
+ assert.doesNotMatch(detail,/data-act="transition:\d+:handover|data-ou-delivery-metric/);
+ const denied=await farmer.action("transition:501:handover");
+ assert.match(denied,/Action no longer available/i);
+ assert.doesNotMatch(denied,/name="confirm_handover"/);
+ assert.equal(farmer.run('applyRoute("#/delivery")'),false);
+ const admin=await harness("admin");
+ assert.equal(admin.run('applyRoute("#/delivery")'),false);
+ await assert.rejects(admin.render("Orders"),/unavailable for your role/i);
+ assert.ok(admin.requests.every(r=>r.endpoint!=="/orders"));
+});
+
+test("manual delivery shortcut toggles the fulfillment filter without losing live query criteria",async()=>{
+ const h=await harness("manager");h.fixture.dashboardOrders=deliveryBoundaryOrders;
+ await h.render("Orders");
+ const events={},deliveryEvents={},resultEvents={};
+ const values={q:"",status:"Ready",fulfillment:"Pickup",payment:"Paid",from:"",to:""};
+ const controls=Object.keys(values).map(name=>({name,get value(){return values[name]},set value(v){values[name]=v}}));
+ for(const control of controls)controls[control.name]=control;
+ const filters=node(),error=node(),result=node(),count=node(),tracking=node(),delivery=node(),summary=node();
+ filters.elements=controls;
+ Object.defineProperty(filters,"_values",{get:()=>values});
+ filters.querySelector=s=>s==="#ou-filter-error"?error:null;
+ filters.addEventListener=(type,fn)=>{events[type]=fn};
+ delivery.dataset.ouDelivery="";
+ delivery.addEventListener=(type,fn)=>{deliveryEvents[type]=fn};
+ delivery.setAttribute=(name,v)=>{if(name==="aria-pressed")delivery.pressed=v};
+ result.addEventListener=(type,fn)=>{resultEvents[type]=fn};
+ const fallback=h.context.document.querySelector, allFallback=h.context.document.querySelectorAll;
+ h.context.document.querySelector=s=>s==="#ou-operation-form"?null:({
+  "#ou-filters":filters,"#ou-results":result,"#ou-results-count":count,"#ou-tracking":tracking,
+  "#ou-delivery-summary":summary,"[data-ou-delivery]":delivery
+ })[s]||fallback(s);
+ h.context.document.querySelectorAll=s=>s==="[data-ou-delivery]"?[delivery]:allFallback(s);
+ h.run("orderBind()");
+ events.input();
+ assert.equal(delivery.pressed,"false");
+ assert.deepEqual(queueActionIds(result.innerHTML),[]);
+ assert.equal(typeof deliveryEvents.click,"function");
+ deliveryEvents.click();
+ assert.equal(values.fulfillment,"Delivery");
+ assert.equal(values.status,"Ready");
+ assert.equal(values.payment,"Paid");
+ assert.equal(delivery.pressed,"true");
+ assert.deepEqual(queueActionIds(result.innerHTML),[502]);
+ assert.match(tracking.innerHTML,/ORD-0502/);
+ deliveryCard(summary.innerHTML,"ready",2);
+ values.fulfillment="Pickup";events.input();
+ assert.equal(delivery.pressed,"false");
+ assert.deepEqual(queueActionIds(result.innerHTML),[]);
+ values.status="";values.payment="";values.q="";deliveryEvents.click();
+ assert.deepEqual(queueActionIds(result.innerHTML),[501,502,503,504,505,506,507,508]);
+ deliveryEvents.click();
+ assert.equal(values.fulfillment,"");
+ assert.equal(delivery.pressed,"false");
+ assert.deepEqual(queueActionIds(result.innerHTML),deliveryBoundaryOrders.map(o=>o.id).sort((a,b)=>a-b));
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("delivery handover review distinguishes actual issue from dispatch and requires a fresh acknowledgement only",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);
+  const ready=deliveryFixture(501,{status:"Ready"});
+  const completedDelivery={...ready,status:"Completed",completed_at:date};
+  h.fixture.dashboardOrders=[ready,orderFixture(509,{status:"Ready"})];
+  const detail=await h.action("order:501");
+  assert.ok(detail.includes("QA private address &lt;unsafe&gt;"));
+  assert.ok(detail.includes("QA private contact &lt;unsafe&gt;"));
+  assert.match(detail,/manual (?:delivery|handover)|dispatch/i);
+  assert.doesNotMatch(detail,/data-act=".*(?:dispatch|assign-driver)/i);
+  const review=await h.action("transition:501:handover");
+  const checkbox=review.match(/<input\b[^>]*\bname="confirm_handover"[^>]*>/i)?.[0]||"";
+  assert.match(checkbox,/type="checkbox"/);
+  assert.match(checkbox,/\brequired\b/);
+  assert.match(checkbox,/value="yes"/);
+  assert.match(review,/manual (?:delivery|handover)|dispatch/i);
+  assert.match(review,/issue|handed over/i);
+  assert.match(review,/stock|reservation/i);
+  assert.doesNotMatch(await h.action("transition:509:handover"),/name="confirm_handover"/);
+  h.fixture.dashboardOrders=[completedDelivery];
+  const finished=await h.action("order:501");
+  assert.ok(finished.includes(h.run("orderUITime("+JSON.stringify(date)+")")));
+  assert.doesNotMatch(finished,/data-act="transition:501:handover/);
+  assert.match(finished,/manual (?:delivery|handover)|dispatch/i);
+  // Only the pending same-key recovery mode can expose a retry on a
+  // completed order; a new completion confirmation must not be shown.
+  h.run('orderUIState().pending["501:handover:"]={orderId:501,operation:"handover",lineId:null,payload:{notes:"Original handover"},key:"fixture-original"}');
+  const recover=await h.action("transition:501:handover");
+  assert.match(recover,/Retry same request/);
+  assert.doesNotMatch(recover,/name="confirm_handover"/);
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+});
+
+function bindDeliveryOperation(h,values){
+ const events={},error=node(),submit=node(),ack=node(),notes=node(),operation=form(values);
+ submit.textContent="Complete handover";
+ ack.checked=values.confirm_handover==="yes";ack.value="yes";ack.name="confirm_handover";
+ notes.value=values.notes;notes.name="notes";
+ operation.elements=[notes,ack,submit];operation.elements.confirm_handover=ack;operation.elements.notes=notes;
+ operation.isConnected=true;
+ operation.addEventListener=(type,fn)=>{events[type]=fn};
+ operation.querySelector=s=>({
+  "#ou-operation-error":error,'[type="submit"]':submit,'button[type="submit"]':submit,
+  '[name="confirm_handover"]':ack,'input[name="confirm_handover"]':ack
+ })[s]||null;
+ const fallback=h.context.document.querySelector;
+ h.context.document.querySelector=s=>s==="#ou-operation-form"?operation:s==="#ou-filters"?null:fallback(s);
+ h.run("orderBind()");
+ assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){}}),error,operation,ack,submit};
+}
+
+test("delivery handover cannot POST without explicit review; same-key retry keeps original payload",async()=>{
+ const h=await harness("manager");
+ const ready=deliveryFixture(501,{status:"Ready"});
+ h.fixture.dashboardOrders=[ready];
+ await h.action("transition:501:handover");
+ const values={notes:"QA manual handover"};
+ const ui=bindDeliveryOperation(h,values);
+ // Deliberately bypass browser native required validation to exercise the
+ // explicit JavaScript guard: a hidden or crafted form cannot skip review.
+ await ui.send();
+ assert.match(ui.error.textContent,/confirm|acknowledge/i);
+ assert.equal(h.requests.filter(r=>r.method==="POST").length,0);
+ assert.equal(h.run('Object.keys(orderUIState().pending).length'),0);
+ values.confirm_handover="no";
+ await ui.send();
+ assert.equal(h.requests.filter(r=>r.method==="POST").length,0);
+ values.confirm_handover="yes";ui.ack.checked=true;
+ await ui.send();
+ const writes=()=>h.requests.filter(r=>r.method==="POST");
+ assert.equal(writes().length,1);
+ assert.equal(writes()[0].endpoint,"/orders/501/handover");
+ assert.deepEqual(JSON.parse(writes()[0].body),{notes:"QA manual handover"});
+ const key=writes()[0].headers["Idempotency-Key"];
+ assert.ok(key);
+ // The fixture intentionally throws unexpected mutations. The first POST
+ // remains uncertain; simulate a refresh that sees a completed order.
+ assert.equal(h.run('Object.keys(orderUIState().pending).length'),1);
+ h.fixture.dashboardOrders=[{...ready,status:"Completed",completed_at:date}];
+ const recovery=await h.action("transition:501:handover");
+ assert.match(recovery,/Retry same request/);
+ assert.doesNotMatch(recovery,/name="confirm_handover"/);
+ const retry=bindDeliveryOperation(h,{notes:"Do not replace original"});
+ await retry.send();
+ assert.equal(writes().length,2);
+ assert.equal(writes()[1].endpoint,writes()[0].endpoint);
+ assert.equal(writes()[1].headers["Idempotency-Key"],key);
+ assert.equal(writes()[1].body,writes()[0].body);
+ // The existing pickup flow still reaches its original API without the new
+ // delivery-specific confirmation field.
+ const pickup=await harness("staff");
+ pickup.fixture.dashboardOrders=[orderFixture(509,{status:"Ready"})];
+ await pickup.action("transition:509:handover");
+ await bindDeliveryOperation(pickup,{notes:"Pickup handover"}).send();
+ const pickupWrites=pickup.requests.filter(r=>r.method==="POST");
+ assert.equal(pickupWrites.length,1);
+ assert.equal(pickupWrites[0].endpoint,"/orders/509/handover");
+ assert.deepEqual(JSON.parse(pickupWrites[0].body),{notes:"Pickup handover"});
+});

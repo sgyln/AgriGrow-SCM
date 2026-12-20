@@ -1051,6 +1051,251 @@ class BrowserAcceptance(unittest.TestCase):
         finally:
             staff.unroute(pattern, empty_orders)
 
+    def test_order_queue_manual_delivery_and_confirmed_handover(self):
+        # Real orders in this class's disposable loopback store only. The
+        # manual-delivery dashboard must not invent dispatch or carrier data.
+        from datetime import datetime, timedelta, timezone
+        import json
+        manager = self.start_role("manager", 1440)
+        farmer = self.start_role("farmer", 390)
+        manager_token = manager.evaluate("sessionStorage.getItem('agri_token')")
+        farmer_token = farmer.evaluate("sessionStorage.getItem('agri_token')")
+        prefix = "Manual delivery QA " + secrets.token_hex(4)
+        address = prefix + " synthetic address"
+
+        def call(path, token, data=None):
+            headers = {"Authorization": "Bearer " + token}
+            if data is None:
+                response = manager.request.get(self.url + "/api/v1" + path, headers=headers)
+            else:
+                response = manager.request.post(
+                    self.url + "/api/v1" + path, data=data,
+                    headers={**headers, "Idempotency-Key": secrets.token_urlsafe(18)})
+            self.assertEqual(response.status, 200, response.text())
+            return response.json()
+
+        products = call("/listings", farmer_token)
+        scoped = next(x for x in products if x["store_id"] == 1 and x["available"] >= 3)
+        neighbor = next(x for x in products if x["store_id"] == 2 and x["available"] >= 1)
+        fixtures = {}
+
+        def current(id, token=farmer_token):
+            return next(o for o in call("/orders", token) if o["id"] == id)
+
+        def place(label, item, method):
+            record = call("/orders", farmer_token, {
+                "store_id": item["store_id"], "fulfillment": method,
+                "payment_method": "Cash", "contact": prefix + " contact " + label,
+                "address": address if method == "Delivery" else "",
+                "lines": [{"listing_id": item["id"], "quantity": 1,
+                           "expected_unit_price": item["price"]}],
+            })
+            fixtures[label] = record
+
+            def restore_stock(id=record["id"]):
+                latest = current(id)
+                if latest["status"] in ("Submitted", "Confirmed", "Ready"):
+                    call(f"/orders/{id}/cancel", farmer_token, {"reason": "Synthetic QA cleanup"})
+                elif latest["status"] == "Completed":
+                    for line in latest["lines"]:
+                        remaining = line["qty"] - line["returned"]
+                        if remaining:
+                            call(f"/orders/{id}/return", manager_token, {
+                                "line_id": line["id"], "qty": remaining, "reason": "Synthetic QA cleanup"})
+            self.addCleanup(restore_stock)
+
+        place("Ready", scoped, "Delivery")
+        place("Completed", scoped, "Delivery")
+        place("Pickup", scoped, "Pickup")
+        place("Foreign", neighbor, "Delivery")
+
+        def transition(label, action, data):
+            record = call(f"/orders/{fixtures[label]['id']}/{action}", manager_token, data)
+            fixtures[label] = record
+
+        for label in ("Ready", "Completed", "Pickup"):
+            transition(label, "confirm", {})
+            transition(label, "prepare", {})
+        transition("Completed", "handover", {"notes": prefix + " prior handover"})
+
+        def ref(label):
+            return f"ORD-{fixtures[label]['id']:04d}"
+
+        def ids(page):
+            return set(page.locator('#ou-results [data-act^="order:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"))
+
+        def queue_controls(page):
+            return page.locator('[data-ou-delivery]'), page.locator("#ou-delivery-summary")
+
+        def verify_metrics(page):
+            summary = page.locator("#ou-delivery-summary")
+            deliveries = [o for o in call("/orders", manager_token) if o["fulfillment"] == "Delivery"]
+            pht = timezone(timedelta(hours=8))
+            today = datetime.now(pht).date()
+            ready_count = sum(o["status"] == "Ready" for o in deliveries)
+            completed_count = sum(o["status"] == "Completed" and
+                                  datetime.fromisoformat(o["completed_at"]).astimezone(pht).date() == today
+                                  for o in deliveries)
+            self.expect(summary).to_be_visible()
+            for metric, value in (("ready", f"{ready_count:,}"), ("completed-today", f"{completed_count:,}"),
+                                  ("transit", "Unavailable"), ("delayed", "Unavailable")):
+                self.expect(summary.locator(f'[data-ou-delivery-metric="{metric}"] strong')).to_have_text(value)
+            self.expect(summary).to_contain_text("proof of delivery")
+            self.expect(summary).to_contain_text("not available")
+
+        self.go(manager, "Orders", 1440)
+        self.ready(manager, "Orders queue")
+        shortcut, summary = queue_controls(manager)
+        self.expect(shortcut).to_have_attribute("aria-pressed", "false")
+        self.expect(summary).to_be_hidden()
+        filters = manager.locator("#ou-filters")
+        filters.get_by_label("Search orders").fill(prefix)
+        filters.locator('[name="status"]').select_option("Ready")
+        self.assertEqual(ids(manager), {fixtures["Ready"]["id"], fixtures["Pickup"]["id"]})
+        shortcut.click()
+        self.expect(shortcut).to_have_attribute("aria-pressed", "true")
+        self.expect(filters.locator('[name="fulfillment"]')).to_have_value("Delivery")
+        self.expect(filters.locator('[name="q"]')).to_have_value(prefix)
+        self.expect(filters.locator('[name="status"]')).to_have_value("Ready")
+        self.assertEqual(ids(manager), {fixtures["Ready"]["id"]})
+        verify_metrics(manager)
+        filters.locator('[name="status"]').select_option("")
+        delivery_ids = {fixtures["Ready"]["id"], fixtures["Completed"]["id"]}
+        self.assertEqual(ids(manager), delivery_ids)
+        table = manager.locator("#ou-results")
+        completed_row = table.locator("tbody tr").filter(has_text=ref("Completed"))
+        self.expect(completed_row).to_contain_text("Handover recorded (PHT)")
+        self.expect(table).not_to_contain_text(address)
+        self.expect(table).not_to_contain_text(prefix + " contact")
+        self.expect(table).not_to_contain_text(ref("Foreign"))
+        for width in (1024, 768, 390, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.expect(summary).to_be_visible()
+            self.no_page_overflow(manager)
+        filters.get_by_label("Search orders").fill(prefix + "-unknown")
+        self.assertEqual(ids(manager), set())
+        verify_metrics(manager)
+        filters.locator('[name="from"]').fill("2099-12-31")
+        filters.locator('[name="to"]').fill("2000-01-01")
+        self.expect(filters.locator("#ou-filter-error")).to_have_text("Start date must not be after end date.")
+        self.assertEqual(ids(manager), set())
+        verify_metrics(manager)
+        shortcut.click()
+        self.expect(shortcut).to_have_attribute("aria-pressed", "false")
+        self.expect(filters.locator('[name="fulfillment"]')).to_have_value("")
+        self.expect(filters.locator('[name="q"]')).to_have_value(prefix + "-unknown")
+        self.expect(filters.locator('[name="from"]')).to_have_value("2099-12-31")
+        self.expect(summary).to_be_hidden()
+        filters.get_by_role("button", name="Clear filters", exact=True).click()
+        self.expect(filters.locator('[name="from"]')).to_have_value("")
+        # The filter itself and the shortcut share one state, not parallel lists.
+        filters.locator('[name="fulfillment"]').select_option("Delivery")
+        self.expect(shortcut).to_have_attribute("aria-pressed", "true")
+        verify_metrics(manager)
+
+        staff = self.start_role("staff", 390)
+        staff_token = staff.evaluate("sessionStorage.getItem('agri_token')")
+        self.go(staff, "Orders", 390)
+        self.ready(staff, "Orders queue")
+        staff.locator("#ou-filters").get_by_label("Search orders").fill(prefix)
+        staff.locator('[data-ou-delivery]').click()
+        self.assertEqual(ids(staff), delivery_ids)
+        verify_metrics(staff)
+        self.expect(staff.locator("#ou-results")).not_to_contain_text(ref("Foreign"))
+        staff.get_by_role("button", name="View " + ref("Ready"), exact=True).click()
+        self.ready(staff, ref("Ready"))
+        self.expect(staff.locator("#main")).to_contain_text(address)
+        self.expect(staff.locator("#main")).to_contain_text(prefix + " contact Ready")
+        self.expect(staff.locator("#main")).to_contain_text("proof of delivery")
+        self.expect(staff.locator("#main")).not_to_contain_text("Assign delivery staff")
+        staff.get_by_role("button", name="Complete handover", exact=True).click()
+        self.ready(staff, "Complete handover")
+        form = staff.locator("#ou-operation-form")
+        confirm = form.locator('[name="confirm_handover"]')
+        self.expect(confirm).to_have_attribute("value", "yes")
+        self.expect(confirm).to_have_attribute("required", "")
+        self.expect(confirm).not_to_be_checked()
+        self.expect(staff.locator("#main")).to_contain_text("proof of delivery")
+        self.expect(staff.locator("#main")).to_contain_text("Payment remains independent.")
+        notes = prefix + " actual handover"
+        form.locator('[name="notes"]').fill(notes)
+        ready_id = fixtures["Ready"]["id"]
+
+        def inventory():
+            return next(x for x in call("/inventory", manager_token) if x["id"] == scoped["id"])
+
+        before = inventory()
+        attempts, first_response = [], []
+        pattern = f"**/api/v1/orders/{ready_id}/handover"
+
+        def lose_once(route):
+            attempts.append((route.request.headers.get("idempotency-key"), route.request.post_data))
+            if len(attempts) == 1:
+                first_response.append(route.fetch().status)
+                route.abort()
+            else:
+                route.continue_()
+
+        staff.route(pattern, lose_once)
+        try:
+            # Bypass native required-input checks via the local test form
+            # event. The UI handler must independently refuse unconfirmed issue.
+            form.evaluate("(form) => form.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true}))")
+            self.expect(form.locator("#ou-operation-error")).to_contain_text("Confirm the manual delivery handover")
+            self.assertEqual(attempts, [])
+            self.assertEqual(current(ready_id, staff_token)["status"], "Ready")
+            self.assertEqual(inventory()["reserved"], before["reserved"])
+            self.assertEqual(inventory()["on_hand"], before["on_hand"])
+
+            confirm.check()
+            form.locator('button[type="submit"]').click()
+            self.ready(staff, ref("Ready"))
+            self.expect(staff.locator(".ou-recovery")).to_contain_text("Unconfirmed order request")
+            self.assertEqual(first_response, [200])
+            self.assertTrue(attempts[0][0])
+            self.assertEqual(json.loads(attempts[0][1]), {"notes": notes})
+            staff.get_by_role("button", name="Recover complete handover", exact=True).click()
+            self.ready(staff, "Recover complete handover")
+            self.expect(staff.locator('[name="confirm_handover"]')).to_have_count(0)
+            staff.get_by_role("button", name="Retry same request", exact=True).click()
+            self.ready(staff, ref("Ready"))
+            self.expect(staff.locator(".ou-recovery")).to_have_count(0)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0], attempts[1])
+        finally:
+            staff.unroute(pattern, lose_once)
+
+        completed = current(ready_id, staff_token)
+        self.assertEqual(completed["status"], "Completed")
+        self.assertEqual(completed["payment_status"], "Unpaid")
+        self.assertEqual(completed["notes"], notes)
+        self.assertTrue(completed["completed_at"])
+        after = inventory()
+        self.assertEqual(after["reserved"], before["reserved"] - 1)
+        self.assertEqual(after["on_hand"], before["on_hand"] - 1)
+        self.expect(staff.locator(".ou-detail-top .pill")).to_have_text("Completed")
+        self.expect(staff.locator(".ou-detail-right").get_by_text("Unpaid", exact=True)).to_be_visible()
+        self.expect(staff.get_by_role("button", name="Record return", exact=True)).to_have_count(0)
+        staff.get_by_role("button", name="Back to orders", exact=True).click()
+        self.ready(staff, "Orders queue")
+        verify_metrics(staff)
+        self.assertEqual(ids(staff), delivery_ids)
+        self.expect(staff.locator("#ou-results tbody tr").filter(has_text=ref("Ready"))).to_contain_text(
+            "Handover recorded (PHT)")
+
+        self.go(farmer, "Orders", 390)
+        self.ready(farmer, "Order history")
+        self.expect(farmer.locator('[data-ou-delivery]')).to_have_count(0)
+        self.expect(farmer.locator("#ou-delivery-summary")).to_have_count(0)
+        farmer.locator("#ou-filters").locator('[name="fulfillment"]').select_option("Delivery")
+        self.expect(farmer.locator("#ou-delivery-summary")).to_have_count(0)
+        farmer.get_by_role("button", name="View " + ref("Ready"), exact=True).click()
+        self.ready(farmer, ref("Ready"))
+        self.expect(farmer.locator(".ou-detail-top .pill")).to_have_text("Completed")
+        self.expect(farmer.get_by_role("button", name="Complete handover", exact=True)).to_have_count(0)
+        self.expect(farmer.get_by_role("button", name="Record return", exact=True)).to_have_count(0)
+
     def test_purchase_order_list_scoped_metrics_filters_and_recovery(self):
         # The entire browser suite uses a temporary SQLite database and a
         # loopback app. These otherwise independent fixtures are cleaned up.
