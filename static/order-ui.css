@@ -116,3 +116,18 @@
 .ou-handover-confirm{display:flex;align-items:flex-start;gap:10px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);line-height:1.5;cursor:pointer}
 .ou-handover-confirm input{flex:0 0 auto;width:18px;height:18px;margin:3px 0 0;accent-color:var(--green)}
 @media(max-width:640px){.ou-queue-actions{justify-content:flex-start}}
+
+/* Farmer history: six actual status shortcuts, bounded snapshot pages and
+   compact item facts instead of a horizontally scrolling order detail table. */
+.ou-history-counts{grid-template-columns:repeat(3,minmax(0,1fr))}
+.ou-history-filter-note{margin:0 0 12px;line-height:1.5}
+.ou-history-pager{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+.ou-history-pager span{font-size:14px;color:var(--muted);text-align:center}
+.ou-farmer-items{list-style:none;margin:12px 0;padding:0;display:grid;gap:10px;min-width:0}
+.ou-farmer-items>li{border:1px solid var(--border);border-radius:10px;padding:12px;display:grid;gap:10px;min-width:0;overflow-wrap:anywhere}
+.ou-item-name{display:grid;gap:4px}
+.ou-item-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0}
+.ou-item-facts>div{min-width:0;background:var(--bg);border-radius:8px;padding:8px}
+.ou-item-facts dt{color:var(--muted);font-size:13px;margin-bottom:4px}
+.ou-item-facts dd{margin:0;font-weight:650}
+@media(max-width:640px){.ou-history-counts{grid-template-columns:repeat(2,minmax(0,1fr))}.ou-history-pager button{flex:1}.ou-history-pager span{order:-1;flex:0 0 100%;text-align:left}}

@@ -5,6 +5,7 @@
    missing events or change the server's authorization and workflow rules. */
 const orderUIStatuses = ["Submitted", "Confirmed", "Ready", "Completed", "Cancelled"];
 const orderUIOpen = ["Submitted", "Confirmed", "Ready"];
+const orderUIHistoryPageSize = 10;
 const orderUIActions = {
   confirm: "Confirm order", prepare: "Prepare order", handover: "Complete handover",
   payment: "Record payment", cancel: "Cancel order", return: "Record accepted return"
@@ -12,7 +13,7 @@ const orderUIActions = {
 
 function orderUIState() {
   if (!state.orderWorkspace) {
-    state.orderWorkspace = {filters: {}, orderId: null, trackingId: null, action: null, lineId: null, pending: {}};
+    state.orderWorkspace = {filters: {}, historyPage: 1, orderId: null, trackingId: null, action: null, lineId: null, pending: {}};
   }
   return state.orderWorkspace;
 }
@@ -154,17 +155,34 @@ function orderUIStoreTable(orders) {
     ];
   }));
 }
+// F06 uses client-side paging of the complete, validated scoped API
+// snapshot. Counts and filters always apply to that snapshot, not a page.
+function orderUIHistoryPage(visible,view){
+  const pages=Math.max(1,Math.ceil(visible.length/orderUIHistoryPageSize));
+  const requested=Number.isSafeInteger(view.historyPage)?view.historyPage:1;
+  const number=Math.max(1,Math.min(pages,requested));
+  view.historyPage=number;
+  const offset=(number-1)*orderUIHistoryPageSize;
+  return {number,pages,start:visible.length?offset+1:0,end:Math.min(offset+orderUIHistoryPageSize,visible.length),rows:visible.slice(offset,offset+orderUIHistoryPageSize)};
+}
+function orderUIHistoryPager(paging){
+  if(paging.pages<=1)return "";
+  return `<nav class="ou-history-pager" aria-label="Order history pages"><button type="button" class="secondary" data-ou-page="previous" ${paging.number===1?"disabled":""}>Previous</button><span>Page ${paging.number} of ${paging.pages}</span><button type="button" class="secondary" data-ou-page="next" ${paging.number===paging.pages?"disabled":""}>Next</button></nav>`;
+}
 function orderUIQueueResults(orders,filters){
   const invalid=!!(filters.from&&filters.to&&filters.from>filters.to);
   const visible=invalid?[]:orderUIFiltered(orders,filters);
-  const view=orderUIState();
-  const selected=orderUIStoreRole()?(visible.find(o=>o.id===view.trackingId)||visible[0]||null):null;
+  const view=orderUIState(),store=orderUIStoreRole();
+  const selected=store?(visible.find(o=>o.id===view.trackingId)||visible[0]||null):null;
   view.trackingId=selected?.id??null;
-  return {visible,selected,invalid,countLabel:invalid?"Invalid date range":fmt(visible.length)+" of "+fmt(orders.length)+" orders",
+  const paging=store?null:orderUIHistoryPage(visible,view);
+  const countLabel=invalid?"Invalid date range":!paging||!visible.length?fmt(visible.length)+" of "+fmt(orders.length)+" orders":
+    "Showing "+fmt(paging.start)+"–"+fmt(paging.end)+" of "+fmt(visible.length)+" matching orders · "+fmt(orders.length)+" total";
+  return {visible,selected,invalid,paging,countLabel,
     html:invalid?'<div class="empty">Enter a valid date range to display orders.</div>':
       !orders.length?'<div class="empty">No orders yet.</div>':
       !visible.length?'<div class="empty">No orders match your filters.</div>':
-      orderUIStoreRole()?orderUIStoreTable(visible):orderUIList(visible)};
+      store?orderUIStoreTable(visible):orderUIList(paging.rows)+orderUIHistoryPager(paging)};
 }
 function orderUITracking(o){
   if(!o)return '<h2>Order tracking</h2><div class="empty">No order selected.</div>';
@@ -202,23 +220,24 @@ function orderUIQueue(orders, filters) {
     ["Ready for handover","Ready","Pickup or delivery handover"],
     ["Completed","Completed","Recorded handovers · all time"]
   ]:[
-    ["All orders","",null],["Awaiting confirmation","Submitted",null],
-    ["Ready for handover","Ready",null],["Completed","Completed",null]
+    ["All orders","",null],["Submitted","Submitted",null],["Confirmed","Confirmed",null],
+    ["Ready for handover","Ready",null],["Completed","Completed",null],["Cancelled","Cancelled",null]
   ];
   const result=orderUIQueueResults(orders,filters);
   const summary=statuses.map(([label,status,note])=>{
     const count=status?orders.filter(o=>o.status===status).length:orders.length;
     const body=`<span>${e(label)}</span><strong>${fmt(count)}</strong>${note?`<small>${e(note)}</small>`:""}`;
-    return store?`<button type="button" class="card ou-count ou-shortcut" data-ou-status="${e(status)}" aria-pressed="${filters.status===status}">${body}</button>`:`<div class="card ou-count">${body}</div>`;
+    return `<button type="button" class="card ou-count ou-shortcut" data-ou-status="${e(status)}" aria-pressed="${(filters.status||"")===status}">${body}</button>`;
   }).join("");
   return title(store ? "Orders queue" : "Order history",
     store ? "Review orders, prepare stock and record handover." : "Track your purchases, payment status and fulfillment.",
-    store?`<div class="actions ou-queue-actions"><button type="button" class="secondary" data-ou-delivery aria-pressed="${filters.fulfillment==="Delivery"}">Delivery orders</button>${btn("Refresh","reload","secondary")}</div>`:btn("Refresh","reload","secondary")) +
+    store?`<div class="actions ou-queue-actions"><button type="button" class="secondary" data-ou-delivery aria-pressed="${filters.fulfillment==="Delivery"}">Delivery orders</button>${btn("Refresh","reload","secondary")}</div>`:btn("Refresh","order-refresh","secondary")) +
     `<div class="ou-workspace">
-      <section class="ou-counts" aria-label="Order status summary">${summary}</section>
+      <section class="ou-counts ${store?"":"ou-history-counts"}" aria-label="Order status summary">${summary}</section>
       ${store?`<section id="ou-delivery-summary" class="ou-delivery-summary" aria-label="Manual delivery overview" ${filters.fulfillment==="Delivery"?"":"hidden"}>${orderUIDeliverySummary(orders,filters)}</section>`:""}
       <section class="card ou-filters">
         <h2>Find orders</h2>
+        ${store?"":'<p class="muted ou-history-filter-note">Status counts include all your orders. Date filters use Philippine time.</p>'}
         <form id="ou-filters">
           <div class="ou-filter-grid">
             ${field("Search orders","q","search",filters.q || "", "placeholder='Order reference or product'")}
@@ -233,7 +252,7 @@ function orderUIQueue(orders, filters) {
       </section>
       <div class="${store?"ou-queue-grid":""}">
         <section class="card ou-results">
-          <div class="sectionhead"><h2>Orders</h2><span class="muted" id="ou-results-count" role="status">${e(result.countLabel)}</span></div>
+          <div class="sectionhead"><h2>Orders</h2><span class="muted" id="ou-results-count" role="status" tabindex="-1">${e(result.countLabel)}</span></div>
           <div id="ou-results">${result.html}</div>
         </section>
         ${store?`<aside class="card ou-tracking" id="ou-tracking" tabindex="-1" aria-label="Order tracking preview">${orderUITracking(result.selected)}</aside>`:""}
@@ -259,6 +278,7 @@ function orderUITimeline(o) {
 }
 function orderUILines(o) {
   const returned = o.status === "Completed";
+  if(user.role==="farmer")return `<ul class="ou-farmer-items">${o.lines.map(l=>`<li><div class="ou-item-name"><strong>${e(l.name)}</strong><small>${e(l.sku)} · ${e(l.unit)}</small></div><dl class="ou-item-facts"><div><dt>Unit price</dt><dd>${orderUIMoney(l.price)}</dd></div><div><dt>Ordered</dt><dd>${fmt(l.qty)} ${e(l.unit)}</dd></div>${returned?`<div><dt>Accepted returns</dt><dd>${fmt(l.returned)} ${e(l.unit)}</dd></div>`:""}<div><dt>Line total</dt><dd>${orderUIMoney(BigInt(l.price)*BigInt(l.qty))}</dd></div></dl></li>`).join("")}</ul>`;
   return table(["Product","Unit price","Ordered",...(returned ? ["Accepted returns"] : []),"Line total"],
     (o.lines || []).map(l => [
       `<strong>${e(l.name)}</strong><div class="muted">${e(l.sku)} · ${e(l.unit)}</div>`,
@@ -288,11 +308,21 @@ function orderUIDetail(o) {
     Completed: "Stock issue has been recorded.",
     Cancelled: "This order was cancelled before stock issue."
   };
-  return title(orderRef(o.id), roleScope + " · Created " + orderUITime(o.created),
-    btn("Back to orders", "orderqueue", "secondary")) +
+  const farmer=user.role==="farmer";
+  const farmerStatus={
+    Submitted:"Your requested stock is reserved; the store still needs to confirm your order.",
+    Confirmed:"The store has confirmed your order and can prepare your reserved items.",
+    Ready:o.fulfillment==="Pickup"?"Your items are ready for pickup.":"Your items are ready for manual delivery handover.",
+    Completed:"The store has recorded your completed handover.",
+    Cancelled:"Your order was cancelled before stock issue."
+  };
+  const returnGuidance=farmer&&o.status==="Completed"?
+    (o.lines.some(l=>l.returned<l.qty)?"Contact the store to ask about a return. Farmer return requests and refund status are not available here.":"All ordered quantities are recorded as accepted returns. Refund status is not available here."):"";
+  return title(orderRef(o.id), roleScope + " · Created " + orderUITime(o.created)+" (PHT)",
+    farmer?`<div class="actions">${btn("Refresh status","order-refresh","secondary")}${btn("Back to orders","orderqueue","secondary")}</div>`:btn("Back to orders", "orderqueue", "secondary")) +
     `<div class="ou-workspace">
       <section class="card ou-detail-top"><div><div class="ou-order-title"><h2>Current status</h2>${pill(o.status)}</div>
-      <p>${e(statusMessage[o.status] || "See the latest status above.")}</p></div>
+      <p>${e((farmer?farmerStatus:statusMessage)[o.status] || "See the latest status above.")}</p></div>
       <div class="ou-latest"><small>Last updated (PHT)</small><strong>${e(orderUITime(o.updated))}</strong></div></section>
       ${orderUIRecovery(o)}
       <div class="ou-detail-grid">
@@ -315,7 +345,7 @@ function orderUIDetail(o) {
           <section class="card"><h2>Order progress</h2>${orderUITimeline(o)}</section>
           <section class="card"><div class="sectionhead"><h2>Offline payment</h2>${pill(o.payment_status)}</div><dl class="ou-dl"><div><dt>Method</dt><dd>${e(o.payment_method)}</dd></div></dl>
             <p class="muted">Payment and fulfillment are recorded independently. Online payment is not supported.</p></section>
-          <section class="card"><h2>Available actions</h2><div class="ou-action-stack">${orderUIActionButtons(o)}</div></section>
+          <section class="card"><h2>Available actions</h2><div class="ou-action-stack">${orderUIActionButtons(o)}</div>${returnGuidance?`<p class="muted ou-note">${e(returnGuidance)}</p>`:""}</section>
           ${open ? '<p class="muted ou-note">The selected order quantities remain reserved until handover or cancellation.</p>' : ""}
         </aside>
       </div>
@@ -404,11 +434,18 @@ async function orderScreen() {
   return page === "Order detail" ? orderUIDetail(o) : orderUIActionScreen(o, view.action, view.lineId);
 }
 async function orderAction(op,val,other) {
-  if (!["order","orderqueue","transition","return"].includes(op)) return false;
+  if (!["order","orderqueue","order-refresh","transition","return"].includes(op)) return false;
   if (!user || !["farmer","manager","staff"].includes(user.role)) throw Error("Orders are unavailable for your role.");
   const view = orderUIState();
   if (dialog.open) dialog.close();
   if (op === "orderqueue") { page = "Orders"; await render(true); return true; }
+  if(op==="order-refresh"){
+    if(user.role!=="farmer"||!["Orders","Order detail"].includes(page))throw Error("Order refresh is unavailable here.");
+    const currentPage=page,expected=renderId+1;
+    await render(true);
+    if(page===currentPage&&renderId===expected&&user?.role==="farmer")document.querySelector('[data-act="order-refresh"]')?.focus?.();
+    return true;
+  }
   if (!Number.isSafeInteger(Number(val)) || Number(val) < 1) throw Error("Invalid order reference.");
   view.orderId = Number(val);
   if (op === "order") {
@@ -431,10 +468,13 @@ function orderBind() {
     const shortcuts=[...document.querySelectorAll("[data-ou-status]")];
     const deliveryButton=document.querySelector("[data-ou-delivery]");
     const deliverySummary=document.querySelector("#ou-delivery-summary");
+    const boundRender=renderId;
+    const active=()=>page==="Orders"&&state.orderWorkspace===view&&renderId===boundRender&&Array.isArray(state.orders);
     function applyFilters() {
+      if(!active())return;
       const filters=Object.fromEntries(new FormData(filterForm));
-      view.filters=filters;
-      const orders=state.orders||[], result=orderUIQueueResults(orders,filters);
+      view.filters=filters;view.historyPage=1;
+      const orders=state.orders, result=orderUIQueueResults(orders,filters);
       filterForm.querySelector("#ou-filter-error").textContent=result.invalid?"Start date must not be after end date.":"";
       results.innerHTML=result.html;
       document.querySelector("#ou-results-count").textContent=result.countLabel;
@@ -445,7 +485,7 @@ function orderBind() {
         deliverySummary.hidden=!active;
         deliverySummary.innerHTML=active?orderUIDeliverySummary(orders,filters):"";
       }
-      for(const shortcut of shortcuts)shortcut.setAttribute("aria-pressed",String(shortcut.dataset.ouStatus===filters.status));
+      for(const shortcut of shortcuts)shortcut.setAttribute("aria-pressed",String(shortcut.dataset.ouStatus===(filters.status||"")));
     }
     for(const shortcut of shortcuts)shortcut.addEventListener("click",()=>{
       const status=filterForm.elements.status;
@@ -458,6 +498,21 @@ function orderBind() {
       applyFilters();
     });
     results.addEventListener("click",event=>{
+      if(!active())return;
+      if(user.role==="farmer"){
+        const pager=event.target.closest("[data-ou-page]");
+        if(!pager||pager.disabled||!["previous","next"].includes(pager.dataset.ouPage))return;
+        const current=orderUIQueueResults(state.orders,view.filters);
+        if(!current.paging||current.invalid)return;
+        const next=current.paging.number+(pager.dataset.ouPage==="next"?1:-1);
+        if(next<1||next>current.paging.pages)return;
+        view.historyPage=next;
+        const result=orderUIQueueResults(state.orders,view.filters);
+        results.innerHTML=result.html;
+        const count=document.querySelector("#ou-results-count");
+        count.textContent=result.countLabel;count.focus?.();count.scrollIntoView?.({block:"nearest"});
+        return;
+      }
       const trigger=event.target.closest("[data-ou-track]");
       if(!trigger||!tracking||!orderUIStoreRole())return;
       const result=orderUIQueueResults(state.orders||[],view.filters);
