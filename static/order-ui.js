@@ -12,7 +12,7 @@ const orderUIActions = {
 
 function orderUIState() {
   if (!state.orderWorkspace) {
-    state.orderWorkspace = {filters: {}, orderId: null, action: null, lineId: null, pending: {}};
+    state.orderWorkspace = {filters: {}, orderId: null, trackingId: null, action: null, lineId: null, pending: {}};
   }
   return state.orderWorkspace;
 }
@@ -70,9 +70,45 @@ function orderUIDay(value) {
   }).formatToParts(d).map(p => [p.type, p.value]));
   return parts.year + "-" + parts.month + "-" + parts.day;
 }
+// The order endpoint is a complete role-scoped snapshot. Reject malformed or
+// foreign records before creating counts, previews or actionable order links.
+function orderUIValid(rows) {
+  const id=x=>Number.isSafeInteger(x)&&x>0, amount=x=>Number.isSafeInteger(x)&&x>=0;
+  const required=x=>typeof x==="string"&&x.trim().length>0;
+  const time=x=>required(x)&&/T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(x)&&Number.isFinite(new Date(x).getTime());
+  if (!user || !["farmer","staff","manager"].includes(user.role) ||
+      (orderUIStoreRole()?!id(user.store_id):!id(user.id)) || !Array.isArray(rows)) return false;
+  const orders=new Set(), lines=new Set();
+  return rows.every(o=>{
+    if(!o||!id(o.id)||orders.has(o.id)||!id(o.store_id)||!id(o.farmer_id)||
+      (orderUIStoreRole()?o.store_id!==user.store_id:o.farmer_id!==user.id)||
+      !orderUIStatuses.includes(o.status)||!["Pickup","Delivery"].includes(o.fulfillment)||
+      !["Paid","Unpaid"].includes(o.payment_status)||!["Cash","Bank transfer"].includes(o.payment_method)||
+      // Local demo seed pickups omit contact/address; transitions retain null.
+      // Production still requires the written order contact and address contract.
+      (!required(o.contact)&&!(config.demo===true&&o.fulfillment==="Pickup"&&o.contact===null))||
+      (typeof o.address!=="string"&&!(config.demo===true&&o.fulfillment==="Pickup"&&o.address===null))||
+      (o.fulfillment==="Delivery"&&!required(o.address))||
+      typeof o.notes!=="string"||!time(o.created)||!time(o.updated)||
+      (o.status==="Completed"?!time(o.completed_at):o.completed_at!=null)||
+      !amount(o.total)||!Array.isArray(o.lines)||!o.lines.length) return false;
+    orders.add(o.id);let total=0n;const listings=new Set();
+    for(const l of o.lines){
+      if(!l||!id(l.id)||lines.has(l.id)||l.order_id!==o.id||!id(l.listing_id)||listings.has(l.listing_id)||
+        !required(l.name)||!required(l.sku)||!required(l.unit)||!id(l.qty)||!amount(l.price)||
+        !amount(l.returned)||l.returned>l.qty) return false;
+      lines.add(l.id);listings.add(l.listing_id);total+=BigInt(l.qty)*BigInt(l.price);
+    }
+    return total===BigInt(o.total);
+  });
+}
+const orderUIMoney=price=>{
+  const cents=BigInt(price);
+  return "₱"+new Intl.NumberFormat("en-PH").format(cents/100n)+"."+String(cents%100n).padStart(2,"0");
+};
 function orderUIFiltered(orders, filters) {
   const q = String(filters.q || "").trim().toLowerCase();
-  return orders.filter(o => {
+  const visible=orders.filter(o => {
     const subject = [
       orderRef(o.id), o.id, o.store_id, orderUIStoreRole() ? o.farmer_id : "",
       orderUIStoreRole() ? o.contact : "",
@@ -86,6 +122,9 @@ function orderUIFiltered(orders, filters) {
       (!filters.from || (day && day >= filters.from)) &&
       (!filters.to || (day && day <= filters.to));
   });
+  // In a store queue active work precedes closed records. Farmers keep their
+  // own order history in the server's latest-first order.
+  return orderUIStoreRole()?visible.sort((a,b)=>orderUIStatuses.indexOf(a.status)-orderUIStatuses.indexOf(b.status)||b.id-a.id):visible;
 }
 function orderUIList(orders) {
   if (!orders.length) return '<div class="empty">No orders match your filters.</div>';
@@ -99,41 +138,87 @@ function orderUIList(orders) {
         <p>${e(summary || "No line details")}</p><small>${e(internal ? "Farmer #" + o.farmer_id : "Store #" + o.store_id)} · ${e(date(o.created))}</small></div>
       <div class="ou-order-meta"><small>Fulfillment</small><strong>${e(o.fulfillment)}</strong></div>
       <div class="ou-order-meta"><small>Payment</small>${pill(o.payment_status)}</div>
-      <div class="ou-order-meta"><small>Order total</small><strong>${money(o.total)}</strong></div>
+      <div class="ou-order-meta"><small>Order total</small><strong>${orderUIMoney(o.total)}</strong></div>
       <div class="ou-row-action">${btn("View order", "order:" + o.id, "secondary", "View " + orderRef(o.id))}</div>
     </article>`;
   }).join("") + "</div>";
 }
+function orderUIStoreTable(orders) {
+  return table(["Order / products","Customer","Created (PHT)","Order total","Status / fulfillment","Action"],orders.map(o=>{
+    const summary=o.lines.slice(0,2).map(l=>l.name).join(", ")+(o.lines.length>2?" +"+(o.lines.length-2)+" more":"");
+    return [
+      `<strong>${e(orderRef(o.id))}</strong><div class="muted ou-product-summary">${e(summary)}</div>`,
+      e("Farmer #"+o.farmer_id),e(date(o.created)),e(orderUIMoney(o.total)),
+      `${pill(o.status)}<div class="ou-queue-secondary">${e(o.fulfillment)} · ${e(o.payment_status)}</div>`,
+      `<div class="ou-table-actions"><button type="button" class="secondary" data-ou-track="${o.id}" aria-label="Track ${e(orderRef(o.id))}" aria-pressed="${orderUIState().trackingId===o.id}">Track</button>${btn("View order","order:"+o.id,"secondary","View "+orderRef(o.id))}</div>`
+    ];
+  }));
+}
+function orderUIQueueResults(orders,filters){
+  const invalid=!!(filters.from&&filters.to&&filters.from>filters.to);
+  const visible=invalid?[]:orderUIFiltered(orders,filters);
+  const view=orderUIState();
+  const selected=orderUIStoreRole()?(visible.find(o=>o.id===view.trackingId)||visible[0]||null):null;
+  view.trackingId=selected?.id??null;
+  return {visible,selected,invalid,countLabel:invalid?"Invalid date range":fmt(visible.length)+" of "+fmt(orders.length)+" orders",
+    html:invalid?'<div class="empty">Enter a valid date range to display orders.</div>':
+      !orders.length?'<div class="empty">No orders yet.</div>':
+      !visible.length?'<div class="empty">No orders match your filters.</div>':
+      orderUIStoreRole()?orderUIStoreTable(visible):orderUIList(visible)};
+}
+function orderUITracking(o){
+  if(!o)return '<h2>Order tracking</h2><div class="empty">No order selected.</div>';
+  return `<div class="sectionhead"><h2>Order tracking</h2>${pill(o.status)}</div>
+    <p class="ou-track-ref"><strong>${e(orderRef(o.id))}</strong> · ${e("Farmer #"+o.farmer_id)}</p>
+    <p class="muted">${e(o.fulfillment)} · ${e(o.payment_status)}</p>
+    ${orderUITimeline(o)}
+    ${o.fulfillment==="Delivery"?'<p class="muted ou-note">Dispatch and in-transit tracking are not available. Progress reflects recorded store events only.</p>':""}
+    <p class="muted ou-note">Last updated (PHT): ${e(orderUITime(o.updated))}</p>
+    ${btn("Open order workspace","order:"+o.id,"secondary","Open workspace "+orderRef(o.id))}`;
+}
 function orderUIQueue(orders, filters) {
-  const statuses = [
-    ["All orders", orders.length],
-    ["Awaiting confirmation", orders.filter(o => o.status === "Submitted").length],
-    ["Ready for handover", orders.filter(o => o.status === "Ready").length],
-    ["Completed", orders.filter(o => o.status === "Completed").length]
+  const store=orderUIStoreRole();
+  const statuses=store?[
+    ["Awaiting confirmation","Submitted","Submitted orders"],
+    ["Processing","Confirmed","Confirmed; prepare items"],
+    ["Ready for handover","Ready","Pickup or delivery handover"],
+    ["Completed","Completed","Recorded handovers · all time"]
+  ]:[
+    ["All orders","",null],["Awaiting confirmation","Submitted",null],
+    ["Ready for handover","Ready",null],["Completed","Completed",null]
   ];
-  const filtered = orderUIFiltered(orders, filters);
-  return title(orderUIStoreRole() ? "Orders queue" : "Order history",
-    orderUIStoreRole() ? "Review orders, prepare stock and record handover." : "Track your purchases, payment status and fulfillment.") +
+  const result=orderUIQueueResults(orders,filters);
+  const summary=statuses.map(([label,status,note])=>{
+    const count=status?orders.filter(o=>o.status===status).length:orders.length;
+    const body=`<span>${e(label)}</span><strong>${fmt(count)}</strong>${note?`<small>${e(note)}</small>`:""}`;
+    return store?`<button type="button" class="card ou-count ou-shortcut" data-ou-status="${e(status)}" aria-pressed="${filters.status===status}">${body}</button>`:`<div class="card ou-count">${body}</div>`;
+  }).join("");
+  return title(store ? "Orders queue" : "Order history",
+    store ? "Review orders, prepare stock and record handover." : "Track your purchases, payment status and fulfillment.",
+    btn("Refresh","reload","secondary")) +
     `<div class="ou-workspace">
-      <section class="ou-counts" aria-label="Order status summary">${statuses.map(([label,count]) => `<div class="card ou-count"><span>${e(label)}</span><strong>${fmt(count)}</strong></div>`).join("")}</section>
+      <section class="ou-counts" aria-label="Order status summary">${summary}</section>
       <section class="card ou-filters">
         <h2>Find orders</h2>
         <form id="ou-filters">
           <div class="ou-filter-grid">
-            ${field("Search orders","q","search",filters.q || "","placeholder='Order reference or product'")}
+            ${field("Search orders","q","search",filters.q || "", "placeholder='Order reference or product'")}
             ${select("Status","status",[["","All statuses"],...orderUIStatuses],filters.status || "")}
             ${select("Fulfillment","fulfillment",[["","All methods"],"Pickup","Delivery"],filters.fulfillment || "")}
             ${select("Payment","payment",[["","All payments"],"Paid","Unpaid"],filters.payment || "")}
             ${field("Created from","from","date",filters.from || "")}
             ${field("Created to","to","date",filters.to || "")}
           </div>
-          <div class="ou-filter-footer"><p class="error" id="ou-filter-error" role="alert"></p><button type="reset" class="secondary">Clear filters</button></div>
+          <div class="ou-filter-footer"><p class="error" id="ou-filter-error" role="alert">${result.invalid?"Start date must not be after end date.":""}</p><button type="reset" class="secondary">Clear filters</button></div>
         </form>
       </section>
-      <section class="card ou-results">
-        <div class="sectionhead"><h2>Orders</h2><span class="muted" id="ou-results-count" role="status">${fmt(filtered.length)} of ${fmt(orders.length)} orders</span></div>
-        <div id="ou-results">${orders.length ? orderUIList(filtered) : '<div class="empty">No orders yet.</div>'}</div>
-      </section>
+      <div class="${store?"ou-queue-grid":""}">
+        <section class="card ou-results">
+          <div class="sectionhead"><h2>Orders</h2><span class="muted" id="ou-results-count" role="status">${e(result.countLabel)}</span></div>
+          <div id="ou-results">${result.html}</div>
+        </section>
+        ${store?`<aside class="card ou-tracking" id="ou-tracking" tabindex="-1" aria-label="Order tracking preview">${orderUITracking(result.selected)}</aside>`:""}
+      </div>
     </div>`;
 }
 function orderUITimeline(o) {
@@ -158,7 +243,7 @@ function orderUILines(o) {
   return table(["Product","Unit price","Ordered",...(returned ? ["Accepted returns"] : []),"Line total"],
     (o.lines || []).map(l => [
       `<strong>${e(l.name)}</strong><div class="muted">${e(l.sku)} · ${e(l.unit)}</div>`,
-      money(l.price), fmt(l.qty), ...(returned ? [fmt(l.returned || 0)] : []), money(l.price * l.qty)
+      orderUIMoney(l.price), fmt(l.qty), ...(returned ? [fmt(l.returned || 0)] : []), orderUIMoney(BigInt(l.price) * BigInt(l.qty))
     ]));
 }
 function orderUIActionButtons(o) {
@@ -195,7 +280,7 @@ function orderUIDetail(o) {
         <div class="ou-detail-left">
           <section class="card"><div class="sectionhead"><h2>Order items</h2><span class="muted">${fmt(o.lines.length)} product lines</span></div>
             ${orderUILines(o)}
-            <div class="ou-total"><div><strong>Original order total</strong><small>Price snapshot from order submission</small></div><strong>${money(o.total)}</strong></div>
+            <div class="ou-total"><div><strong>Original order total</strong><small>Price snapshot from order submission</small></div><strong>${orderUIMoney(o.total)}</strong></div>
             ${returned.length ? '<p class="muted ou-note">Accepted returns are tracked separately; the original order total does not change. Refund information is not captured here.</p>' : ""}
           </section>
           <section class="card"><h2>Fulfillment</h2><dl class="ou-dl">
@@ -258,7 +343,7 @@ function orderUIActionScreen(o, op, lineId) {
     summary = orderUIPreviewLines(o, "Items to issue") + `<section class="card"><h2>Handover details</h2><dl class="ou-dl"><div><dt>Method</dt><dd>${e(o.fulfillment)}</dd></div><div><dt>Contact</dt><dd>${e(o.contact || "Not recorded")}</dd></div>${o.fulfillment === "Delivery" ? '<div><dt>Address</dt><dd>' + e(o.address || "Not recorded") + '</dd></div>' : ""}<div><dt>Payment</dt><dd>${pill(o.payment_status)}</dd></div></dl></section>`;
   } else if (op === "payment") {
     intro = "Record an offline payment after verifying that the payment has been received. No stock is issued by this action.";
-    summary = `<section class="card"><h2>Payment summary</h2><dl class="ou-dl"><div><dt>Method</dt><dd>${e(o.payment_method)}</dd></div><div><dt>Original order total</dt><dd>${money(o.total)}</dd></div><div><dt>Current payment status</dt><dd>${pill(o.payment_status)}</dd></div></dl></section>`;
+    summary = `<section class="card"><h2>Payment summary</h2><dl class="ou-dl"><div><dt>Method</dt><dd>${e(o.payment_method)}</dd></div><div><dt>Original order total</dt><dd>${orderUIMoney(o.total)}</dd></div><div><dt>Current payment status</dt><dd>${pill(o.payment_status)}</dd></div></dl></section>`;
     submitLabel = "Mark as paid";
   } else if (op === "return") {
     const line = o.lines.find(l => Number(l.id) === lineId);
@@ -283,9 +368,11 @@ async function orderScreen() {
   if (!user || !["farmer","manager","staff"].includes(user.role)) throw Error("Orders are unavailable for your role.");
   const view = orderUIState(), requestedPage = page, requestedUser = user;
   const requestedRender = typeof renderId === "number" ? renderId : null;
+  state.orders = null;
   const orders = await api("/orders");
   if (user !== requestedUser || page !== requestedPage || state.orderWorkspace !== view ||
       (requestedRender !== null && requestedRender !== renderId)) return null;
+  if (!orderUIValid(orders)) throw Error("Order data unavailable. Refresh to load a valid scoped order snapshot.");
   state.orders = orders;
   if (requestedPage === "Orders") return orderUIQueue(orders, view.filters);
   const o = orders.find(x => Number(x.id) === view.orderId);
@@ -317,24 +404,38 @@ function orderBind() {
   const filterForm = document.querySelector("#ou-filters");
   if (filterForm) {
     const view = orderUIState();
+    const results=document.querySelector("#ou-results"), tracking=document.querySelector("#ou-tracking");
+    const shortcuts=[...document.querySelectorAll("[data-ou-status]")];
     function applyFilters() {
-      const filters = Object.fromEntries(new FormData(filterForm));
-      if (filters.from && filters.to && filters.from > filters.to) {
-        filterForm.querySelector("#ou-filter-error").textContent = "Start date must not be after end date.";
-        return;
-      }
-      filterForm.querySelector("#ou-filter-error").textContent = "";
-      view.filters = filters;
-      const orders = state.orders || [];
-      const visible = orderUIFiltered(orders,filters);
-      document.querySelector("#ou-results").innerHTML = orders.length ? orderUIList(visible) : '<div class="empty">No orders yet.</div>';
-      document.querySelector("#ou-results-count").textContent = fmt(visible.length) + " of " + fmt(orders.length) + " orders";
+      const filters=Object.fromEntries(new FormData(filterForm));
+      view.filters=filters;
+      const orders=state.orders||[], result=orderUIQueueResults(orders,filters);
+      filterForm.querySelector("#ou-filter-error").textContent=result.invalid?"Start date must not be after end date.":"";
+      results.innerHTML=result.html;
+      document.querySelector("#ou-results-count").textContent=result.countLabel;
+      if(tracking&&orderUIStoreRole())tracking.innerHTML=orderUITracking(result.selected);
+      for(const shortcut of shortcuts)shortcut.setAttribute("aria-pressed",String(shortcut.dataset.ouStatus===filters.status));
     }
-    filterForm.addEventListener("submit", event => {event.preventDefault();applyFilters();});
+    for(const shortcut of shortcuts)shortcut.addEventListener("click",()=>{
+      const status=filterForm.elements.status;
+      status.value=status.value===shortcut.dataset.ouStatus?"":shortcut.dataset.ouStatus;
+      applyFilters();
+    });
+    results.addEventListener("click",event=>{
+      const trigger=event.target.closest("[data-ou-track]");
+      if(!trigger||!tracking||!orderUIStoreRole())return;
+      const result=orderUIQueueResults(state.orders||[],view.filters);
+      const selected=result.visible.find(o=>o.id===Number(trigger.dataset.ouTrack));
+      if(!selected)return;
+      view.trackingId=selected.id;
+      tracking.innerHTML=orderUITracking(selected);
+      for(const button of results.querySelectorAll("[data-ou-track]"))button.setAttribute("aria-pressed",String(Number(button.dataset.ouTrack)===selected.id));
+      tracking.focus({preventScroll:true});tracking.scrollIntoView({block:"nearest"});
+    });
+    filterForm.addEventListener("submit", event=>{event.preventDefault();applyFilters();});
     filterForm.addEventListener("input",applyFilters);
-    filterForm.addEventListener("reset",() => {
-      // Defaults in a re-rendered form reflect prior filters; reset explicitly.
-      queueMicrotask(() => {for (const input of filterForm.elements) if (input.name) input.value = "";applyFilters();});
+    filterForm.addEventListener("reset",()=>{
+      queueMicrotask(()=>{for(const input of filterForm.elements)if(input.name)input.value="";applyFilters();});
     });
   }
   const form = document.querySelector("#ou-operation-form");

@@ -79,3 +79,24 @@
 .ou-recovery p{line-height:1.55;color:var(--muted)}
 .ou-recovery .lineitem{flex-wrap:wrap}
 .ou-detail-left,.ou-detail-right{grid-template-columns:minmax(0,1fr)}
+
+/* Store queue: draft-inspired side-by-side current order table and tracking.
+   Long values stay within the table scroll region; smaller workspaces stack. */
+.ou-shortcut{font:inherit;text-align:left;color:var(--text);background:white;border:1px solid var(--border);min-width:0;white-space:normal;cursor:pointer}
+.ou-shortcut:hover,.ou-shortcut[aria-pressed="true"]{background:#edf6ee;border-color:var(--green)}
+.ou-shortcut small{font-weight:500;line-height:1.35}
+.ou-queue-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,300px);gap:16px;align-items:start;min-width:0}
+.ou-queue-grid .ou-results,.ou-tracking{min-width:0}
+.ou-queue-grid .tablebox{margin-top:12px;max-width:100%}
+.ou-queue-grid th,.ou-queue-grid td{vertical-align:top}
+.ou-queue-grid td:first-child{min-width:130px}
+.ou-product-summary{margin-top:5px;font-size:12px;overflow-wrap:anywhere;max-width:180px}
+.ou-queue-secondary{margin-top:5px;font-size:12px;color:var(--muted)}
+.ou-table-actions{display:flex;flex-direction:column;gap:5px;align-items:stretch}
+.ou-table-actions button{white-space:nowrap;padding:6px 10px;font-size:12px}
+.ou-table-actions button[aria-pressed="true"]{border-color:var(--green);background:#edf6ee;color:var(--green)}
+.ou-tracking .ou-track-ref{margin:8px 0 4px;overflow-wrap:anywhere}
+.ou-tracking .ou-note{font-size:13px}
+.ou-tracking>button{margin-top:12px;width:100%}
+@media(max-width:1200px){.ou-queue-grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:480px){.ou-counts{gap:8px}.ou-count{padding:10px}.ou-shortcut>span{font-size:13px}.ou-shortcut small{font-size:12px}}
