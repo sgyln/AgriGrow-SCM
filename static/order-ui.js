@@ -149,7 +149,7 @@ function orderUIStoreTable(orders) {
     return [
       `<strong>${e(orderRef(o.id))}</strong><div class="muted ou-product-summary">${e(summary)}</div>`,
       e("Farmer #"+o.farmer_id),e(date(o.created)),e(orderUIMoney(o.total)),
-      `${pill(o.status)}<div class="ou-queue-secondary">${e(o.fulfillment)} · ${e(o.payment_status)}</div>`,
+      `${pill(o.status)}<div class="ou-queue-secondary">${e(o.fulfillment)} · ${e(o.payment_status)}</div>${o.fulfillment==="Delivery"&&o.status==="Completed"?`<small class="ou-delivery-time">Handover recorded (PHT): ${e(orderUITime(o.completed_at))}</small>`:""}`,
       `<div class="ou-table-actions"><button type="button" class="secondary" data-ou-track="${o.id}" aria-label="Track ${e(orderRef(o.id))}" aria-pressed="${orderUIState().trackingId===o.id}">Track</button>${btn("View order","order:"+o.id,"secondary","View "+orderRef(o.id))}</div>`
     ];
   }));
@@ -176,6 +176,24 @@ function orderUITracking(o){
     <p class="muted ou-note">Last updated (PHT): ${e(orderUITime(o.updated))}</p>
     ${btn("Open order workspace","order:"+o.id,"secondary","Open workspace "+orderRef(o.id))}`;
 }
+// Delivery management in the current release is the manual order handover
+// workflow, not a separate dispatch, carrier, or proof-of-delivery service.
+function orderUIDeliverySummary(orders,filters,now=new Date()){
+  if(!orderUIStoreRole()||filters.fulfillment!=="Delivery")return "";
+  const deliveries=orders.filter(o=>o.fulfillment==="Delivery");
+  const today=orderUIDay(now);
+  const metrics=[
+    ["ready","Ready for handover",fmt(deliveries.filter(o=>o.status==="Ready").length),"Prepared; dispatch is not recorded"],
+    ["transit","Out for delivery","Unavailable","No dispatch or in-transit events"],
+    ["completed-today","Completed today",fmt(deliveries.filter(o=>o.status==="Completed"&&orderUIDay(o.completed_at)===today).length),"Recorded manual handovers (PHT)"],
+    ["delayed","Delayed","Unavailable","No promised delivery time"]
+  ];
+  return `<div class="ou-delivery-heading"><h2>Manual delivery overview</h2><p class="muted">Store-wide delivery orders. Counts use recorded order status and handover time, not driver or customer confirmation.</p></div>
+    <div class="ou-counts" aria-label="Manual delivery summary">
+      ${metrics.map(([key,label,value,note])=>`<div class="card ou-count ou-delivery-metric" data-ou-delivery-metric="${key}"><span>${e(label)}</span><strong>${e(value)}</strong><small>${e(note)}</small></div>`).join("")}
+    </div>
+    <p class="muted ou-delivery-note">Dispatch records, delivery staff assignment, promised times, GPS tracking and proof of delivery are not available. Open an order to review its contact, address and permitted handover actions.</p>`;
+}
 function orderUIQueue(orders, filters) {
   const store=orderUIStoreRole();
   const statuses=store?[
@@ -195,9 +213,10 @@ function orderUIQueue(orders, filters) {
   }).join("");
   return title(store ? "Orders queue" : "Order history",
     store ? "Review orders, prepare stock and record handover." : "Track your purchases, payment status and fulfillment.",
-    btn("Refresh","reload","secondary")) +
+    store?`<div class="actions ou-queue-actions"><button type="button" class="secondary" data-ou-delivery aria-pressed="${filters.fulfillment==="Delivery"}">Delivery orders</button>${btn("Refresh","reload","secondary")}</div>`:btn("Refresh","reload","secondary")) +
     `<div class="ou-workspace">
       <section class="ou-counts" aria-label="Order status summary">${summary}</section>
+      ${store?`<section id="ou-delivery-summary" class="ou-delivery-summary" aria-label="Manual delivery overview" ${filters.fulfillment==="Delivery"?"":"hidden"}>${orderUIDeliverySummary(orders,filters)}</section>`:""}
       <section class="card ou-filters">
         <h2>Find orders</h2>
         <form id="ou-filters">
@@ -288,7 +307,7 @@ function orderUIDetail(o) {
             <div><dt>Contact</dt><dd>${e(o.contact || "Not recorded")}</dd></div>
             ${o.fulfillment === "Delivery" ? '<div><dt>Delivery address</dt><dd>' + e(o.address || "Not recorded") + '</dd></div>' : ""}
             ${o.status === "Completed" ? '<div><dt>Handover completed (PHT)</dt><dd>' + e(orderUITime(o.completed_at)) + '</dd></div><div><dt>Handover notes</dt><dd>' + e(o.notes || "None recorded") + '</dd></div>' : ""}
-          </dl></section>
+          </dl>${o.fulfillment==="Delivery"?'<p class="muted ou-note">Manual delivery: only recorded order progress and completed handover are available. Dispatch, staff assignment, GPS tracking and proof of delivery are not recorded.</p>':""}</section>
           ${eligible.length ? `<section class="card ou-returns"><h2>Accepted returns</h2><p class="muted">Record inspected, accepted stock on completed order lines.</p>
             ${eligible.map(l => `<div class="lineitem"><div><strong>${e(l.name)}</strong><p>${fmt(l.qty - l.returned)} ${e(l.unit)} eligible to return</p></div>${btn("Record return","return:"+o.id+":"+l.id,"secondary","Record return for "+l.name)}</div>`).join("")}</section>` : ""}
         </div>
@@ -340,6 +359,10 @@ function orderUIActionScreen(o, op, lineId) {
   } else if (op === "handover") {
     intro = "Complete the handover when the items have been issued. This reduces on-hand stock and releases the reservation.";
     fields = orderUITextarea("Handover notes (optional)","notes");
+    if(o.fulfillment==="Delivery"){
+      intro = "Record a manual delivery handover only after the customer has actually received the items. This posts stock issue and releases the reservation; it does not record dispatch, delivery staff or proof of delivery. Payment remains independent.";
+      fields += '<label class="ou-handover-confirm"><input type="checkbox" name="confirm_handover" value="yes" required> <span>I confirm the items have been handed over to the customer and understand that stock will be issued.</span></label>';
+    }
     summary = orderUIPreviewLines(o, "Items to issue") + `<section class="card"><h2>Handover details</h2><dl class="ou-dl"><div><dt>Method</dt><dd>${e(o.fulfillment)}</dd></div><div><dt>Contact</dt><dd>${e(o.contact || "Not recorded")}</dd></div>${o.fulfillment === "Delivery" ? '<div><dt>Address</dt><dd>' + e(o.address || "Not recorded") + '</dd></div>' : ""}<div><dt>Payment</dt><dd>${pill(o.payment_status)}</dd></div></dl></section>`;
   } else if (op === "payment") {
     intro = "Record an offline payment after verifying that the payment has been received. No stock is issued by this action.";
@@ -406,6 +429,8 @@ function orderBind() {
     const view = orderUIState();
     const results=document.querySelector("#ou-results"), tracking=document.querySelector("#ou-tracking");
     const shortcuts=[...document.querySelectorAll("[data-ou-status]")];
+    const deliveryButton=document.querySelector("[data-ou-delivery]");
+    const deliverySummary=document.querySelector("#ou-delivery-summary");
     function applyFilters() {
       const filters=Object.fromEntries(new FormData(filterForm));
       view.filters=filters;
@@ -414,11 +439,22 @@ function orderBind() {
       results.innerHTML=result.html;
       document.querySelector("#ou-results-count").textContent=result.countLabel;
       if(tracking&&orderUIStoreRole())tracking.innerHTML=orderUITracking(result.selected);
+      if(deliveryButton&&deliverySummary&&orderUIStoreRole()){
+        const active=filters.fulfillment==="Delivery";
+        deliveryButton.setAttribute("aria-pressed",String(active));
+        deliverySummary.hidden=!active;
+        deliverySummary.innerHTML=active?orderUIDeliverySummary(orders,filters):"";
+      }
       for(const shortcut of shortcuts)shortcut.setAttribute("aria-pressed",String(shortcut.dataset.ouStatus===filters.status));
     }
     for(const shortcut of shortcuts)shortcut.addEventListener("click",()=>{
       const status=filterForm.elements.status;
       status.value=status.value===shortcut.dataset.ouStatus?"":shortcut.dataset.ouStatus;
+      applyFilters();
+    });
+    if(deliveryButton&&orderUIStoreRole())deliveryButton.addEventListener("click",()=>{
+      const method=filterForm.elements.fulfillment;
+      method.value=method.value==="Delivery"?"":"Delivery";
       applyFilters();
     });
     results.addEventListener("click",event=>{
@@ -471,6 +507,9 @@ function orderBind() {
       error.textContent="This action is no longer available. Review the order.";return;
     }
     const values=Object.fromEntries(new FormData(form));
+    if(!saved&&operation==="handover"&&current.fulfillment==="Delivery"&&values.confirm_handover!=="yes"){
+      error.textContent="Confirm the manual delivery handover before posting stock issue.";return;
+    }
     let payload={};
     if(operation==="cancel")payload={reason:values.reason};
     if(operation==="handover")payload={notes:values.notes||""};

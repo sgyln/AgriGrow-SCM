@@ -100,3 +100,19 @@
 .ou-tracking>button{margin-top:12px;width:100%}
 @media(max-width:1200px){.ou-queue-grid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:480px){.ou-counts{gap:8px}.ou-count{padding:10px}.ou-shortcut>span{font-size:13px}.ou-shortcut small{font-size:12px}}
+
+/* Supported manual deliveries live inside the scoped orders workspace. */
+.ou-queue-actions{flex-wrap:wrap;justify-content:flex-end}
+.ou-queue-actions [data-ou-delivery][aria-pressed="true"]{border-color:var(--green);background:#edf6ee;color:var(--green)}
+.ou-delivery-summary{display:grid;gap:10px;min-width:0}
+.ou-delivery-summary[hidden]{display:none}
+.ou-delivery-heading p,.ou-delivery-note{font-size:14px;line-height:1.5}
+.ou-delivery-heading p{margin-top:4px}
+.ou-delivery-metric{min-width:0}
+.ou-delivery-metric strong{overflow-wrap:anywhere}
+.ou-delivery-metric[data-ou-delivery-metric="transit"] strong,.ou-delivery-metric[data-ou-delivery-metric="delayed"] strong{font-size:clamp(16px,2vw,21px);color:var(--muted)}
+.ou-delivery-metric small{line-height:1.35}
+.ou-delivery-time{display:block;margin-top:6px;white-space:normal;line-height:1.35;color:var(--muted)}
+.ou-handover-confirm{display:flex;align-items:flex-start;gap:10px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);line-height:1.5;cursor:pointer}
+.ou-handover-confirm input{flex:0 0 auto;width:18px;height:18px;margin:3px 0 0;accent-color:var(--green)}
+@media(max-width:640px){.ou-queue-actions{justify-content:flex-start}}
