@@ -730,6 +730,251 @@ class BrowserAcceptance(unittest.TestCase):
         finally:
             staff.unroute(pattern, empty_list)
 
+    def test_supplier_directory_scoped_purchase_context_and_recovery(self):
+        # Real store-scoped suppliers and related POs in the suite's
+        # disposable database, never against a remote service.
+        prefix = "QA supplier list " + secrets.token_hex(4)
+        today, yesterday, tomorrow = "2030-07-02", "2030-07-01", "2030-07-03"
+        created = "2030-06-28T08:00:00+00:00"
+        supplier_ids, po_ids = {}, []
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            for name, store, active, lead in (
+                ("Active", 1, 1, 3), ("Inactive", 1, 0, 6),
+                ("Foreign", 2, 1, 2),
+            ):
+                supplier_ids[name] = db.execute(
+                    "INSERT INTO suppliers(store_id,name,contact,lead_days,active) VALUES(?,?,?,?,?)",
+                    (store, prefix + " " + name, "Desk " + prefix + " " + name, lead, active),
+                ).lastrowid
+            for name, store, listing, status, eta, accepted in (
+                ("Active", 1, 1, "Draft", yesterday, 0),
+                ("Active", 1, 1, "Approved", yesterday, 0),
+                ("Active", 1, 1, "Approved", today, 0),
+                ("Active", 1, 1, "Approved", tomorrow, 0),
+                ("Active", 1, 1, "Partial", yesterday, 0),
+                ("Active", 1, 1, "Received", yesterday, 5),
+                ("Inactive", 1, 1, "Partial", yesterday, 2),
+                ("Foreign", 2, 7, "Approved", yesterday, 0),
+            ):
+                po_id = db.execute(
+                    "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (store, supplier_ids[name], listing, 5, 12345, accepted, status, eta, created),
+                ).lastrowid
+                po_ids.append(po_id)
+                if status in ("Partial", "Received"):
+                    db.execute(
+                        "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (po_id, accepted, int(accepted == 0), "", "", "QA test", created),
+                    )
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                for po_id in po_ids:
+                    db.execute("DELETE FROM receipts WHERE po_id=?", (po_id,))
+                    db.execute("DELETE FROM pos WHERE id=?", (po_id,))
+                for supplier_id in supplier_ids.values():
+                    db.execute("DELETE FROM suppliers WHERE id=?", (supplier_id,))
+        self.addCleanup(remove_fixtures)
+
+        # Derive expected counts from the entire scoped fixture, including
+        # ordinary seed rows, rather than assuming the store has only QA rows.
+        with sqlite3.connect(self.fixture_db) as db:
+            db.row_factory = sqlite3.Row
+            suppliers = [dict(r) for r in db.execute("SELECT * FROM suppliers WHERE store_id=1")]
+            orders = [dict(r) for r in db.execute("SELECT * FROM pos WHERE store_id=1")]
+            foreign_supplier = dict(db.execute("SELECT * FROM suppliers WHERE id=?",
+                                              (supplier_ids["Foreign"],)).fetchone())
+            foreign_po = dict(db.execute(
+                "SELECT p.*,l.name AS product,l.sku,s.name AS supplier FROM pos p "
+                "JOIN listings l ON l.id=p.listing_id JOIN suppliers s ON s.id=p.supplier_id WHERE p.id=?",
+                (po_ids[-1],)).fetchone())
+        scoped_ids = {r["id"] for r in suppliers}
+        active_ids = {r["id"] for r in suppliers if r["active"] == 1}
+        open_orders = [r for r in orders if r["status"] in ("Approved", "Partial")]
+        delayed = [r for r in open_orders if r["received"] < r["qty"] and r["eta"] < today]
+
+        manager = self.start_role("manager", 1024)
+        # UTC is still yesterday, but the business date is already July 2
+        # in Manila. Orders due July 2 are therefore never delayed.
+        manager.clock.set_fixed_time("2030-07-01T17:00:00Z")
+        self.go(manager, "Suppliers", 1024)
+        self.ready(manager, "Suppliers")
+        directory = manager.locator('[data-mg-table="suppliers"]')
+
+        def metric(name):
+            return manager.locator(".mg-supplier-overview .mg-stat").filter(
+                has=manager.get_by_text(re.compile("^" + re.escape(name) + "$", re.I), exact=True)
+            ).locator("strong")
+
+        def row_ids():
+            return set(directory.locator('[data-act^="mg-supplier:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"
+            ))
+
+        def row(name):
+            return directory.locator("tbody tr").filter(
+                has=manager.locator(f'[data-act="mg-supplier:{supplier_ids[name]}"]')
+            )
+
+        def assert_purchase_unavailable():
+            self.ready(manager, "Suppliers")
+            self.expect(metric("Active suppliers")).to_have_text(f"{len(active_ids):,}")
+            self.expect(metric("Open purchase orders")).to_have_text("Unavailable")
+            self.expect(metric("Delayed orders")).to_have_text("Unavailable")
+            self.expect(metric("On-time delivery")).to_have_text("Unavailable")
+            self.expect(row("Active").get_by_role("cell").nth(3)).to_have_text("Unavailable")
+            self.expect(row("Active").get_by_role("cell").nth(4)).to_have_text("Unavailable")
+            self.expect(row("Inactive").get_by_role("cell").nth(3)).to_have_text("Unavailable")
+            self.expect(row("Inactive").get_by_role("cell").nth(4)).to_have_text("Unavailable")
+            self.assertEqual(row_ids(), scoped_ids)
+            self.expect(manager.get_by_role("button", name="Add supplier", exact=True)).to_be_visible()
+            self.expect(manager.get_by_role("button", name="Retry purchase data", exact=True)).to_be_visible()
+            self.expect(manager.locator("#main")).not_to_contain_text(prefix + " Foreign")
+
+        self.assertEqual(row_ids(), scoped_ids)
+        self.expect(manager.locator(".mg-supplier-overview .mg-stat")).to_have_count(4)
+        self.expect(metric("Active suppliers")).to_have_text(f"{len(active_ids):,}")
+        self.expect(metric("Open purchase orders")).to_have_text(f"{len(open_orders):,}")
+        self.expect(metric("Delayed orders")).to_have_text(f"{len(delayed):,}")
+        self.expect(metric("On-time delivery")).to_have_text("Unavailable")
+        self.expect(directory.get_by_role("columnheader")).to_have_text(
+            ["Supplier", "Contact", "Lead time", "Open POs", "Overdue POs", "Status", "Action"]
+        )
+        self.expect(row("Active").get_by_role("cell").nth(1)).to_have_text("Desk " + prefix + " Active")
+        self.expect(row("Active").get_by_role("cell").nth(2)).to_have_text("3 days")
+        self.expect(row("Active").get_by_role("cell").nth(3)).to_have_text("4")
+        self.expect(row("Active").get_by_role("cell").nth(4)).to_have_text("2")
+        self.expect(row("Inactive").get_by_role("cell").nth(3)).to_have_text("1")
+        self.expect(row("Inactive").get_by_role("cell").nth(4)).to_have_text("1")
+        self.expect(row("Inactive").get_by_role("cell").nth(5)).to_have_text("Inactive")
+        self.expect(manager.locator("#main")).not_to_contain_text(prefix + " Foreign")
+
+        filters = manager.locator('[data-mg-filter="suppliers"]')
+        search = filters.get_by_role("searchbox")
+        status = filters.locator('select[name="status"]')
+        search.fill(prefix)
+        self.assertEqual(row_ids(), {supplier_ids["Active"], supplier_ids["Inactive"]})
+        status.select_option(value="0")
+        self.assertEqual(row_ids(), {supplier_ids["Inactive"]})
+        status.select_option(value="1")
+        self.assertEqual(row_ids(), {supplier_ids["Active"]})
+        search.fill("Desk " + prefix + " Active")
+        self.assertEqual(row_ids(), {supplier_ids["Active"]})
+        search.fill(prefix + " unknown")
+        self.expect(directory).to_contain_text("No matching suppliers.")
+        self.expect(directory).not_to_contain_text("No suppliers yet.")
+        self.assertEqual(row_ids(), set())
+        self.expect(metric("Open purchase orders")).to_have_text(f"{len(open_orders):,}")
+        filters.get_by_role("button", name="Clear filters", exact=True).click()
+        self.expect(status).to_have_value("")
+        self.expect(search).to_have_value("")
+        self.assertEqual(row_ids(), scoped_ids)
+        for width in (390, 768, 1024, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(manager)
+
+        manager.get_by_role("button", name="Details for " + prefix + " Active", exact=True).click()
+        self.ready(manager, prefix + " Active")
+        self.expect(manager.locator(".mg-details")).to_contain_text("Desk " + prefix + " Active")
+        self.expect(manager.get_by_role("button", name="Edit supplier", exact=True)).to_be_visible()
+        self.go(manager, "Suppliers", 1440)
+        manager.get_by_role("button", name="Add supplier", exact=True).click()
+        self.ready(manager, "New supplier")
+        self.expect(manager.get_by_label("Supplier name")).to_be_visible()
+        self.go(manager, "Suppliers", 1440)
+
+        # Independent purchase-data outage preserves the directory and its
+        # maintenance actions, with no misleading zeros or stale counts.
+        purchase_pattern = "**/api/v1/purchase-orders"
+        def unavailable_purchase(route):
+            route.fulfill(status=503, json={"detail": "Synthetic purchase outage"})
+        manager.route(purchase_pattern, unavailable_purchase)
+        try:
+            manager.reload()
+            assert_purchase_unavailable()
+            manager.get_by_role("button", name="Details for " + prefix + " Active", exact=True).click()
+            self.ready(manager, prefix + " Active")
+            self.expect(manager.locator(".mg-details")).to_contain_text("Desk " + prefix + " Active")
+            self.expect(manager.get_by_role("button", name="Edit supplier", exact=True)).to_be_visible()
+            self.expect(manager.get_by_role("button", name="Retry purchase data", exact=True)).to_be_visible()
+            self.expect(manager.locator('#main [data-act^="po:"]')).to_have_count(0)
+            self.go(manager, "Suppliers", 1440)
+            assert_purchase_unavailable()
+        finally:
+            manager.unroute(purchase_pattern, unavailable_purchase)
+        manager.get_by_role("button", name="Retry purchase data", exact=True).click()
+        self.ready(manager, "Suppliers")
+        self.expect(metric("Open purchase orders")).to_have_text(f"{len(open_orders):,}")
+        self.expect(row("Active").get_by_role("cell").nth(4)).to_have_text("2")
+
+        # Inject a foreign order from the same disposable test database.
+        # The valid API supplier rows remain, but the purchase snapshot is
+        # rejected as a whole (rather than counted or exposed).
+        def foreign_purchase(route):
+            route.fulfill(json=[*route.fetch().json(), foreign_po])
+        manager.route(purchase_pattern, foreign_purchase)
+        manager.set_viewport_size({"width": 390, "height": 900})
+        try:
+            manager.reload()
+            assert_purchase_unavailable()
+        finally:
+            manager.unroute(purchase_pattern, foreign_purchase)
+        manager.get_by_role("button", name="Retry purchase data", exact=True).click()
+        self.ready(manager, "Suppliers")
+        self.expect(metric("Delayed orders")).to_have_text(f"{len(delayed):,}")
+
+        supplier_pattern = "**/api/v1/suppliers"
+        def foreign_directory(route):
+            route.fulfill(json=[*route.fetch().json(), foreign_supplier])
+        manager.route(supplier_pattern, foreign_directory)
+        try:
+            manager.reload()
+            self.expect(manager.locator("#main .workspace-error")).to_contain_text("Supplier data unavailable")
+            self.expect(manager.locator("#main")).not_to_contain_text(prefix + " Foreign")
+            self.expect(manager.locator("#main")).not_to_contain_text(prefix + " Active")
+            self.expect(manager.locator("#main")).not_to_contain_text("No suppliers yet.")
+            self.expect(manager.locator('#main [data-act^="mg-supplier:"]')).to_have_count(0)
+            self.expect(manager.locator(".mg-supplier-overview")).to_have_count(0)
+            self.no_page_overflow(manager)
+        finally:
+            manager.unroute(supplier_pattern, foreign_directory)
+        manager.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(manager, "Suppliers")
+        self.assertEqual(row_ids(), scoped_ids)
+
+        # Legitimately empty snapshots are distinguishable from a failed
+        # request, and are intentionally injected only into the browser test.
+        def empty(route):
+            route.fulfill(json=[])
+        manager.route(supplier_pattern, empty)
+        manager.route(purchase_pattern, empty)
+        try:
+            manager.reload()
+            self.ready(manager, "Suppliers")
+            self.expect(directory).to_contain_text("No suppliers yet.")
+            self.expect(directory).not_to_contain_text("No matching suppliers.")
+            self.assertEqual(row_ids(), set())
+            self.expect(metric("Active suppliers")).to_have_text("0")
+            self.expect(metric("Open purchase orders")).to_have_text("0")
+            self.expect(metric("Delayed orders")).to_have_text("0")
+            self.expect(metric("On-time delivery")).to_have_text("Unavailable")
+        finally:
+            manager.unroute(supplier_pattern, empty)
+            manager.unroute(purchase_pattern, empty)
+
+        staff = self.start_role("staff", 390)
+        self.expect(staff.locator('#sidebar [data-act="nav:Suppliers"]')).to_have_count(0)
+        staff.goto(self.url + f"#/supplier-detail/{supplier_ids['Active']}")
+        staff.reload()
+        self.ready(staff)
+        self.expect(staff.locator("#main")).not_to_contain_text("Desk " + prefix + " Active")
+        self.expect(staff.get_by_role("button", name="Add supplier", exact=True)).to_have_count(0)
+        self.expect(staff.get_by_role("button", name="Edit supplier", exact=True)).to_have_count(0)
+
     def test_manager_procurement_and_staff_receipt_recovery(self):
         manager = self.start_role("manager", 1024)
         self.go(manager, "Suppliers", 1024)

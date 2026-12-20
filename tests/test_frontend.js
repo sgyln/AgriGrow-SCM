@@ -13,7 +13,7 @@ const scripts=[...html.matchAll(/<script\b[^>]*\bsrc=["']\/static\/([^"']+)["']/
 const required=["common-ui.js","farmer-ui.js","order-ui.js","management-ui.js","procurement-ui.js","bi-ui.js","navigation-ui.js","app.js"];
 const date="2026-12-17T01:00:00Z";
 const product={id:101,store_id:1,name:"Rice <unsafe>",sku:"SEED-1",category:"Seeds",unit:"bag",price:12500,available:3,on_hand:5,reserved:2,threshold:4,active:1,store_name:"QA Store"};
-const supplier={id:301,name:"Supply <unsafe>",contact:"QA contact",lead_days:3,active:1};
+const supplier={id:301,store_id:1,name:"Supply <unsafe>",contact:"QA contact",lead_days:3,active:1};
 const po={id:401,store_id:1,supplier_id:301,listing_id:101,supplier:supplier.name,product:product.name,sku:product.sku,qty:5,cost:1500,received:2,eta:"2026-12-18",status:"Partial",created:date,outstanding:3,rejected_total:1,history_reconciled:true,receipt_history:[{id:601,created:date,accepted:2,rejected:1,lot:"Lot 1",expiry:"2027-01-01",reason:"QA reason"}]};
 const draft={...po,id:402,status:"Draft",received:0,outstanding:5,rejected_total:0,receipt_history:[]};
 const order={id:201,store_id:1,farmer_id:2,contact:"Synthetic contact",address:"Synthetic address",status:"Ready",fulfillment:"Pickup",payment_method:"Cash",payment_status:"Unpaid",total:25000,created:date,updated:date,notes:"QA notes",lines:[{id:501,listing_id:101,name:product.name,sku:product.sku,unit:product.unit,qty:2,price:product.price,returned:0}]};
@@ -108,6 +108,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   }
   if(endpoint==="/inventory"&&fixture.inventoryFailure)return response({detail:"Inventory unavailable"},503);
   if(endpoint==="/inventory"&&Object.hasOwn(fixture,"dashboardInventory"))return response(fixture.dashboardInventory);
+  if(endpoint==="/suppliers"&&fixture.supplierFailure)return response({detail:"Supplier directory unavailable"},503);
   if(endpoint==="/purchase-orders"&&fixture.purchaseOrdersFailure)return response({detail:"Purchase orders unavailable"},503);
   if(endpoint==="/purchase-orders"&&Object.hasOwn(fixture,"dashboardPurchaseOrders"))return response(fixture.dashboardPurchaseOrders);
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},503);
@@ -1450,5 +1451,163 @@ test("admin overview keeps independent data surfaces truthful after failures, in
   const html=await scoped.render("Overview");
   assert.doesNotMatch(html,/Platform health|Store administration/);
   assert.ok(!scoped.requests.some(x=>["/health","/admin/stores","/admin/users"].includes(x.endpoint)));
+ }
+});
+
+// The supplier directory combines two independently scoped snapshots. Test the
+// exact handoff-derived measures without treating an unavailable PO read as zero.
+const supplierDirectory=[
+ {...supplier},
+ {...supplier,id:302,name:"Another supplier",contact:"Another contact",lead_days:0},
+ {...supplier,id:303,name:"First supplier <unsafe>",contact:"Retired <unsafe>",active:0}
+];
+const supplierActionIds=html=>[...html.matchAll(/data-act="mg-supplier:(\d+)"/g)].map(m=>Number(m[1])).sort((a,b)=>a-b);
+const supplierRow=(html,id)=>[...html.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(m=>m[0]).find(row=>row.includes('data-act="mg-supplier:'+id+'"'));
+const supplierCells=(html,id)=>[...supplierRow(html,id).matchAll(/<td(?:\s[^>]*)?>([\s\S]*?)<\/td>/g)].map(m=>m[1].replace(/<[^>]+>/g,"").trim());
+function supplierMetric(html,label,value){
+ const labelMarkup="<span[^>]*>\\s*"+label+"\\s*<\\/span>";
+ assert.match(html,new RegExp(labelMarkup+"\\s*<strong[^>]*>\\s*"+value+"\\s*<\\/strong>","i"));
+}
+test("supplier directory metrics reconcile canonical purchase statuses and Manila delivery date",async()=>{
+ const h=await harness("manager");fixProcurementClock(h);
+ h.fixture.suppliers=supplierDirectory;
+ h.fixture.dashboardPurchaseOrders=purchaseList;
+ const markup=await h.render("Suppliers");
+ assert.match(markup,/mg-supplier-overview/);
+ supplierMetric(markup,"Active suppliers",2);
+ supplierMetric(markup,"Open purchase orders",5);
+ supplierMetric(markup,"On-time delivery","Unavailable");
+ supplierMetric(markup,"Delayed orders",3);
+ assert.deepEqual(supplierActionIds(markup),[301,302,303]);
+ // Inactive suppliers keep historical and currently outstanding POs. Drafts,
+ // received, due-today and future POs must not count as delayed.
+ assert.deepEqual(supplierCells(markup,301).slice(3,5),["3","2"]);
+ assert.deepEqual(supplierCells(markup,302).slice(3,5),["1","0"]);
+ assert.deepEqual(supplierCells(markup,303).slice(3,5),["1","1"]);
+ assert.match(supplierRow(markup,303),/Inactive/);
+ assert.match(supplierRow(markup,303),/Retired &lt;unsafe&gt;/);
+ assert.match(markup,/data-act="nav:Purchase orders"/);
+ assert.match(markup,/data-act="newsupplier"/);
+ assert.doesNotMatch(markup,/₱|92%|Reliable|Under review|NaN/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+ assert.ok(h.requests.filter(r=>["/suppliers","/purchase-orders"].includes(r.endpoint)).every(r=>!Object.hasOwn(r.query,"store_id")));
+ fixProcurementClock(h,"2026-12-19T15:59:59Z");
+ const beforeMidnight=await h.render("Suppliers");
+ supplierMetric(beforeMidnight,"Delayed orders",2);
+ assert.deepEqual(supplierCells(beforeMidnight,303).slice(3,5),["1","0"]);
+});
+
+test("supplier directory filters preserve store-wide metrics and distinguish matching and empty states",async()=>{
+ const h=await harness("manager");fixProcurementClock(h);
+ h.fixture.suppliers=supplierDirectory;h.fixture.dashboardPurchaseOrders=purchaseList;
+ const all=await h.render("Suppliers");
+ assert.deepEqual(supplierActionIds(all),[301,302,303]);
+ h.run('Object.assign(mgFilter("suppliers"),{q:"another contact",status:"1"})');
+ const filtered=await h.render("Suppliers");
+ assert.deepEqual(supplierActionIds(filtered),[302]);
+ supplierMetric(filtered,"Active suppliers",2);
+ supplierMetric(filtered,"Open purchase orders",5);
+ supplierMetric(filtered,"Delayed orders",3);
+ h.run('mgFilter("suppliers").status="0"');
+ const noMatch=await h.render("Suppliers");
+ assert.match(noMatch,/No matching suppliers/i);
+ assert.doesNotMatch(noMatch,/No suppliers yet|data-act="mg-supplier:/i);
+ h.run('managementState().filters.suppliers={}');
+ h.fixture.suppliers=[];h.fixture.dashboardPurchaseOrders=[];
+ const empty=await h.render("Suppliers");
+ assert.match(empty,/No suppliers yet/i);
+ assert.doesNotMatch(empty,/No matching suppliers|data-act="mg-supplier:/i);
+ supplierMetric(empty,"Active suppliers",0);
+ supplierMetric(empty,"Open purchase orders",0);
+ supplierMetric(empty,"Delayed orders",0);
+ supplierMetric(empty,"On-time delivery","Unavailable");
+});
+
+test("invalid or unavailable PO snapshots leave verified supplier maintenance and honest metrics intact",async()=>{
+ const h=await harness("manager");fixProcurementClock(h);
+ h.fixture.suppliers=supplierDirectory;
+ h.fixture.dashboardPurchaseOrders=purchaseList;
+ supplierMetric(await h.render("Suppliers"),"Open purchase orders",5);
+ const invalid=[{bad:true},[null],
+  [purchaseList[0],{...purchaseList[1],store_id:2,supplier:"Foreign private supplier"}],
+  [{...purchaseList[0],supplier_id:999,supplier:"Unmatched private supplier"}],
+  [purchaseList[0],{...purchaseList[0]}],
+  [{...purchaseList[0],eta:"2026-02-30"}],
+  [{...purchaseList[0],received:6}],
+  [{...purchaseList[0],status:"In transit"}],
+  [{...purchaseList[0],cost:-1}]];
+ const assertUnavailable=markup=>{
+  supplierMetric(markup,"Active suppliers",2);
+  supplierMetric(markup,"Open purchase orders","Unavailable");
+  supplierMetric(markup,"Delayed orders","Unavailable");
+  supplierMetric(markup,"On-time delivery","Unavailable");
+  assert.deepEqual(supplierActionIds(markup),[301,302,303]);
+  for(const id of [301,302,303])assert.deepEqual(supplierCells(markup,id).slice(3,5),["Unavailable","Unavailable"]);
+  assert.match(markup,/data-act="reload"/);
+  assert.match(markup,/data-act="newsupplier"/);
+  assert.doesNotMatch(markup,/Foreign private supplier|Unmatched private supplier|data-act="po:/);
+ };
+ for(const payload of invalid){h.fixture.dashboardPurchaseOrders=payload;assertUnavailable(await h.render("Suppliers"));}
+ h.fixture.purchaseOrdersFailure=true;assertUnavailable(await h.render("Suppliers"));
+ h.fixture.purchaseOrdersFailure=false;h.fixture.dashboardPurchaseOrders=[];
+ const verifiedEmpty=await h.render("Suppliers");
+ supplierMetric(verifiedEmpty,"Open purchase orders",0);
+ supplierMetric(verifiedEmpty,"Delayed orders",0);
+ for(const id of [301,302,303])assert.deepEqual(supplierCells(verifiedEmpty,id).slice(3,5),["0","0"]);
+});
+
+test("malformed or foreign supplier directory fails closed and reload recovers real records",async()=>{
+ const h=await harness("manager",{hash:"#/suppliers",bootstrapOnly:true,session:"fixture-existing"});
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ const main=()=>h.run('document.querySelector("#main").innerHTML');
+ await h.run('action("reload")');
+ assert.match(main(),/Supply &lt;unsafe&gt;/);
+ const invalid=[{bad:true},[null],
+  [supplier,{...supplier,id:999,store_id:2,name:"Foreign private supplier"}],
+  [supplier,{...supplier,name:"Duplicate supplier"}],
+  [{...supplier,id:0}],[{...supplier,id:Number.MAX_SAFE_INTEGER+1}],
+  [{...supplier,store_id:"1"}],[{...supplier,name:" "}],
+  [{...supplier,contact:{email:"private"}}],[{...supplier,lead_days:-1}],
+  [{...supplier,lead_days:1.5}],[{...supplier,active:"1"}]];
+ for(const payload of invalid){
+  h.fixture.suppliers=payload;await h.run('action("reload")');
+  assert.match(main(),/supplier.*unavailable/i);
+  assert.match(main(),/role="alert"/);
+  assert.match(main(),/data-act="reload"/);
+  assert.doesNotMatch(main(),/Foreign private supplier|Duplicate supplier|Supply &lt;unsafe&gt;|No suppliers yet|data-act="mg-supplier:/);
+ }
+ h.fixture.supplierFailure=true;await h.run('action("reload")');
+ assert.match(main(),/supplier.*unavailable/i);
+ assert.match(main(),/data-act="reload"/);
+ h.fixture.supplierFailure=false;h.fixture.suppliers=[supplier];h.fixture.dashboardPurchaseOrders=[po];
+ await h.run('action("reload")');
+ assert.match(main(),/Supply &lt;unsafe&gt;/);
+ assert.doesNotMatch(main(),/role="alert"/);
+ assert.match(main(),/data-act="mg-supplier:301"/);
+});
+
+test("supplier detail keeps contact and edit available during PO outage; invalid directory cannot enter detail or form",async()=>{
+ const h=await harness("manager");
+ h.fixture.purchaseOrdersFailure=true;
+ const detail=await h.action("mg-supplier:301");
+ assert.match(detail,/Supply &lt;unsafe&gt;/);
+ assert.match(detail,/QA contact/);
+ assert.match(detail,/data-act="editsupplier:301"/);
+ assert.match(detail,/purchase order.*unavailable|unavailable.*purchase order/i);
+ assert.match(detail,/data-act="reload"/);
+ assert.doesNotMatch(detail,/PO-0401|No records yet/);
+ const form=await h.action("editsupplier:301");
+ assert.match(form,/value="QA contact"/);
+ h.fixture.suppliers=[{...supplier,store_id:2,name:"Foreign private supplier"}];
+ for(const act of ["mg-supplier:301","editsupplier:301"]){
+  await assert.rejects(h.action(act),/supplier.*unavailable/i);
+ }
+ for(const role of ["staff","farmer","admin"]){
+  const other=await harness(role);
+  assert.equal(other.run('applyRoute("#/suppliers")'),false);
+  assert.equal(other.run('applyRoute("#/supplier-detail/301")'),false);
+  assert.equal(other.run('applyRoute("#/supplier-form/301")'),false);
+  await assert.rejects(other.action("mg-supplier:301"),/Store manager access is required/);
+  assert.ok(other.requests.every(r=>r.endpoint!=="/suppliers"));
  }
 });
