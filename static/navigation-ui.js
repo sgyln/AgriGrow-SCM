@@ -66,9 +66,10 @@ function clearRoute(){
 function bindRouteNavigation(){
  if(typeof window==="undefined")return;
  window.addEventListener("popstate",()=>{
-  if(!user)return;
+  if(!user){if(publicView)renderPublicRoute(window.location.hash,true);return;}
   if(dialog.open)dialog.close();
   if(!applyRoute(window.location.hash))page=navDefault();
   syncRoute(true);render(true,true);
  });
+ window.addEventListener("hashchange",()=>{if(!user&&publicView)renderPublicRoute(window.location.hash,true);});
 }

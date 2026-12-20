@@ -33,13 +33,15 @@ function formModal(name,fields,submit,label="Save",successMessage="Saved success
 dialog.addEventListener("cancel",ev=>{if(mb.querySelector('button[type="submit"]:disabled'))ev.preventDefault();});
 function infoModal(name,html){dialog.setAttribute("aria-labelledby","dialog-title");mb.innerHTML=`<h2 id="dialog-title">${e(name)}</h2>${html}<div class="dialogfooter">${btn("Close","modalclose","secondary")}</div>`;dialog.showModal()}
 function login(notice=""){
- app.innerHTML=authLayout("loginMain","Sign in","Use your AgriGrow account to continue.",`${notice?`<div id="loginNotice" class="banner" role="status">${e(notice)}</div>`:""}${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required maxlength=254 autocomplete=username")}<div class="login-password">${field("Password","password","password","","required maxlength=256 autocomplete=current-password")}<button type="button" class="secondary" data-act="toggle-login-password" aria-label="Toggle password visibility" aria-pressed="false">Show</button></div><div class="login-extras">${btn("Forgot password?","forgot-password","text-button")}</div><div class="error" id="loginerror" role="alert" tabindex="-1"></div><p id="loginStatus" class="muted login-status" role="status"></p><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}`);
+ publicView="sign-in";setPublicHash("#/sign-in");
+ app.innerHTML=authLayout("loginMain","Sign in","Use your AgriGrow account to continue.",`${notice?`<div id="loginNotice" class="banner" role="status">${e(notice)}</div>`:""}${configUnavailable?'<div class="banner" role="status">Workspace configuration could not be loaded. Demo access is unavailable.</div>':""}<form id="loginform" class="fields">${field("Email address","email","email","","required maxlength=254 autocomplete=username")}<div class="login-password">${field("Password","password","password","","required maxlength=256 autocomplete=current-password")}<button type="button" class="secondary" data-act="toggle-login-password" aria-label="Toggle password visibility" aria-pressed="false">Show</button></div><div class="login-extras">${btn("Forgot password?","forgot-password","text-button")}</div><div class="error" id="loginerror" role="alert" tabindex="-1"></div><p id="loginStatus" class="muted login-status" role="status"></p><button type="submit">Sign in</button></form>${config.demo===true?`<div class="demo"><strong>Local demo accounts</strong><small>Choose a role to sign in with test data.</small><div class="demo-grid">${["manager","farmer","staff","admin"].map(x=>btn(x[0].toUpperCase()+x.slice(1),"demo:"+x,"secondary")).join("")}</div></div>`:""}<a class="auth-home-link" href="#/landing">Back to home</a>`);
  document.querySelector("#loginform").onsubmit=ev=>{ev.preventDefault();if(authFlight)return;const data=Object.fromEntries(new FormData(ev.target));return runSignIn("/auth/sign-in",data);};
  if(notice)document.querySelector("#loginMain")?.focus();
 }
 function setSignInBusy(busy){
  document.querySelectorAll("#loginMain input, #loginMain button").forEach(el=>el.disabled=busy);
- const status=document.querySelector("#loginStatus"),form=document.querySelector("#loginform");
+ const status=document.querySelector("#loginStatus"),form=document.querySelector("#loginform"),home=document.querySelector(".auth-home-link");
+ if(home){home.setAttribute("aria-disabled",String(busy));home.tabIndex=busy?-1:0;}
  if(status)status.textContent=busy?"Signing in…":"";
  if(form)form.setAttribute("aria-busy",String(busy));
 }
@@ -83,7 +85,7 @@ async function establishSession(r,flight){
   const identity=await api("/me");
   if(authFlight!==flight||token!==issued)return;
   user=identity;page=navDefault();cart=[];state={};await render(true,true);
- }catch(err){if(token===issued&&authFlight===flight){clearSession();}throw err;}
+ }catch(err){if(token===issued&&authFlight===flight){clearSession();setPublicHash("#/sign-in");}throw err;}
 }
 const icons={"Overview":"⌂","Inventory":"▤","Catalog":"▦","Suppliers":"♧","Purchase orders":"▧","Orders":"▣","Reports":"▥","Audit":"◷","Staff":"♙","Stores":"⌂","Users":"♙","Browse":"▦","Cart":"🛒","Notifications":"◉","Account":"○"};
 function navs(){switch(user.role){case "farmer":return [["Shop",["Browse","Cart","Orders"]],["Account",["Notifications","Account"]]];case "manager":return [["Workspace",["Overview","Inventory","Catalog","Stock alerts","Orders"]],["Procurement",["Suppliers","Purchase orders"]],["Business intelligence",["Reports","Audit"]],["Administration",["Adjustment review","Store settings","Staff","Notifications","Account"]]];case "staff":return [["Workspace",["Overview","Inventory","Stock alerts","Orders","Purchase orders"]],["Account",["Notifications","Account"]]];default:return [["Platform",["Overview","Stores","Users","Reports","Audit"]],["Account",["Notifications","Account"]]]}}
@@ -138,7 +140,7 @@ mobileLayout.addEventListener("change",ev=>{
  }
 });
 async function render(focusPage=false,replaceRoute=false){
- const ver=++renderId;if(!user){login();return}if(user.role==="farmer")farmerState();syncRoute(replaceRoute);app.innerHTML=shell();const main=document.querySelector("#main");
+ const ver=++renderId;if(!user){login();return}publicView="";if(user.role==="farmer")farmerState();syncRoute(replaceRoute);app.innerHTML=shell();const main=document.querySelector("#main");
  try{let html=await screen(ver);if(ver===renderId){main.innerHTML=html??workspaceError(Error("This screen is unavailable."));main.removeAttribute("aria-busy");for(const bind of [farmerBind,orderBind,managementBind,biBind,procurementBind,commonBind])bind();if(focusPage)main.focus({preventScroll:true});}}
  catch(err){if(ver===renderId&&user){main.innerHTML=workspaceError(err);main.removeAttribute("aria-busy");if(focusPage)main.focus({preventScroll:true});}}
 }
@@ -187,6 +189,6 @@ bindRouteNavigation();
  app.innerHTML='<main class="startup"><p role="status">Loading workspace…</p></main>';
  try{const c=await api("/config");config={demo:c?.demo===true,database:typeof c?.database==="string"?c.database:"Database"};}
  catch{configUnavailable=true;}
- if(token){try{user=await api("/me");page=navDefault();if(typeof window!=="undefined")applyRoute(window.location.hash);await render(true,true);return}catch{sessionStorage.removeItem("agri_token");token=null;user=null}}
- login();
+ if(token){try{user=await api("/me");page=navDefault();if(typeof window!=="undefined")applyRoute(window.location.hash);await render(true,true);return}catch{sessionStorage.removeItem("agri_token");token=null;user=null;login("Your session could not be restored. Sign in again.");return}}
+ renderPublicRoute(typeof window!=="undefined"?window.location.hash:"#/sign-in");
 })();

@@ -6,7 +6,101 @@ const commonPages=["Notifications","Account"];
 function authLayout(mainId,heading,description,body){
  return `<div class="login auth-layout"><main class="loginform" id="${e(mainId)}" tabindex="-1" aria-labelledby="authHeading"><div class="loginbox"><div class="login-form-logo"><img src="/static/agrigrow-logo.svg" alt=""></div><div class="login-heading"><h1 id="authHeading">${e(heading)}</h1><p class="muted">${e(description)}</p></div>${body}</div></main><section class="login-art" aria-label="About AgriGrow"><img class="login-photo" src="/static/agrigrow-login.jpg" alt=""><div class="login-art-content"><div class="login-brand-logo"><img src="/static/agrigrow-logo.svg" alt=""></div><p class="login-brand-name">AgriGrow Solutions</p><p class="login-art-title">Supply Chain Management System</p><p class="login-art-description">Inventory monitoring, procurement, order tracking and delivery in one centralized platform for farmers and agricultural stores.</p></div></section></div>`;
 }
+// The public landing is informational only. The ten modules reflect the
+// original Figma draft; copy distinguishes currently supported tasks from
+// conditional forecasting and other still-unimplemented workflow features.
+let publicView="";
+const landingModules=[
+ ["shield","User and Access","Manage authorized accounts and use role-based workspaces."],
+ ["tag","Product","Browse or manage product listings, categories and prices."],
+ ["package","Inventory","Monitor available stock, reservations and stock movements."],
+ ["users","Supplier","Maintain supplier information and review purchasing records."],
+ ["clip","Procurement","Create purchase orders and review approval and receipt status."],
+ ["cart","Order","Submit customer orders and track their status."],
+ ["trend","Demand Forecasting","Planned — depends on validated demand history and forecast readiness."],
+ ["truck","Delivery","Coordinate pickup or manual delivery and record handover."],
+ ["bell","Supply Chain Monitoring","Review low-stock listings, pending orders and open purchases."],
+ ["chart","Reports and Analytics","Analyze recorded sales, inventory, orders and procurement."]
+];
+const landingSteps=[
+ ["Input","Farmers submit orders; authorized managers maintain listings and purchase orders."],
+ ["Processing","The system updates reserved and available stock based on transactions."],
+ ["Decision","Staff and managers review current stock against reorder thresholds."],
+ ["Output","Review recorded stock, procurement, sales and order information."],
+ ["Action","Authorized users receive stock, fulfill orders and coordinate handover."]
+];
+const landingBenefits=[
+ ["package","Inventory visibility","Stock records and movements are available in one workspace."],
+ ["bell","Stock shortage awareness","Threshold-based stock views help identify items for replenishment."],
+ ["clip","Procurement planning","Supplier and purchase order records help coordinate purchases."],
+ ["trend","Informed purchasing","Recorded sales and stock information support purchasing decisions."],
+ ["users","Clearer order tracking","Order statuses give farmers and store teams visibility of purchases."],
+ ["chart","Management insight","Reports and dashboards summarize actual supply chain records."]
+];
+const landingIcon=icon=>`<span class="landing-icon"><img src="/static/landing-${icon}.svg" alt="" width="22" height="22"></span>`;
+const landingSignIn=(label,style="")=>`<a class="landing-button ${style}" href="#/sign-in">${e(label)}</a>`;
+function landingScreen(){
+ publicView="landing";
+ app.innerHTML=`<div class="landing-page">
+ <a class="landing-skip" href="#landingMain">Skip to content</a>
+ <header class="landing-header"><div class="landing-wrap landing-header-inner">
+  <a class="landing-brand" href="#/landing"><span><img src="/static/agrigrow-logo.svg" alt="" width="54" height="54"></span>AgriGrow SCM</a>
+  <nav aria-label="Landing navigation"><a href="#landing-modules">Modules</a><a href="#landing-how">How it works</a><a href="#landing-benefits">Benefits</a></nav>
+  <div class="landing-header-actions">${landingSignIn("Sign in","landing-outline")}${landingSignIn("Get started")}</div>
+ </div></header>
+ <main id="landingMain" tabindex="-1">
+  <section class="landing-hero"><img class="landing-hero-image" src="/static/agrigrow-landing.jpg" alt="" width="1440" height="591" fetchpriority="high">
+   <div class="landing-wrap landing-hero-inner"><div class="landing-hero-copy"><p class="landing-eyebrow">Inventory · Procurement · Orders · Delivery</p>
+    <h1>Supply Chain Management System</h1><p>One centralized platform for inventory monitoring, supplier management, procurement and order tracking, built for farmers and agricultural stores.</p>
+    <div class="landing-actions">${landingSignIn("Sign in to System","landing-light")}<a class="landing-button landing-hero-outline" href="#landing-modules">Explore Modules</a></div>
+   </div></div>
+  </section>
+  <section id="landing-modules" class="landing-section" tabindex="-1" aria-labelledby="landingModulesHeading"><div class="landing-wrap">
+   <div class="landing-section-heading"><h2 id="landingModulesHeading">Ten modules, one connected supply chain</h2><p>Explore available workflows and planned capabilities for farmers and agricultural stores.</p></div>
+   <div class="landing-modules">${landingModules.map(([icon,name,description])=>`<article class="landing-module">${landingIcon(icon)}<h3>${e(name)}</h3><p>${e(description)}</p></article>`).join("")}</div>
+  </div></section>
+  <section id="landing-how" class="landing-section landing-white" tabindex="-1" aria-labelledby="landingHowHeading"><div class="landing-wrap">
+   <div class="landing-section-heading"><h2 id="landingHowHeading">From stock update to delivery, in five steps</h2></div>
+   <ol class="landing-steps">${landingSteps.map(([name,description],i)=>`<li class="landing-step"><span class="landing-number" aria-hidden="true">${i+1}</span><h3>${e(name)}</h3><p>${e(description)}</p></li>`).join("")}</ol>
+  </div></section>
+  <section id="landing-benefits" class="landing-section" tabindex="-1" aria-labelledby="landingBenefitsHeading"><div class="landing-wrap">
+   <div class="landing-section-heading"><h2 id="landingBenefitsHeading">Built to keep farmers supplied and managers informed</h2></div>
+   <div class="landing-benefits">${landingBenefits.map(([icon,name,description])=>`<article class="landing-benefit">${landingIcon(icon)}<div><h3>${e(name)}</h3><p>${e(description)}</p></div></article>`).join("")}</div>
+  </div></section>
+  <section class="landing-cta"><div class="landing-wrap"><h2>Ready to see your whole supply chain?</h2><p>Sign in with your existing account to open your assigned workspace.</p>${landingSignIn("Sign in to System","landing-light")}</div></section>
+ </main>
+ <footer class="landing-footer"><div class="landing-wrap"><div><strong>AgriGrow SCM</strong><p>Supply Chain Management System for AgriGrow Solutions</p></div><p>Carlos Hilado Memorial State University · College of Computer Studies</p></div></footer>
+ </div>`;
+}
+function isLandingHash(hash){
+ return ["","#/landing","#landingMain","#landing-modules","#landing-how","#landing-benefits"].includes(hash||"");
+}
+function setPublicHash(hash){
+ if(typeof window!=="undefined"&&typeof history!=="undefined"&&window.location.hash!==hash)history.replaceState(null,"",hash);
+}
+function renderPublicRoute(hash="",focus=false){
+ if(user)return;
+ if(authFlight){setPublicHash("#/sign-in");return}
+ if(isLandingHash(hash)){
+  // Keep the document intact when navigating sections and preserve native
+  // history/anchor behavior after initial or direct-link rendering.
+  if(publicView!=="landing")landingScreen();
+  if(hash.startsWith("#landing")){
+   const target=document.querySelector(hash);target?.scrollIntoView?.({block:"start"});if(focus)target?.focus?.({preventScroll:true});
+  }else if(focus){
+   if(typeof window!=="undefined")window.scrollTo?.(0,0);
+   document.querySelector("#landingMain")?.focus?.({preventScroll:true});
+  }
+  return;
+ }
+ if(hash==="#/password-reset"){
+  if(publicView!=="password-reset")recoveryScreen();
+ }else if(publicView!=="sign-in"){
+  login();if(focus){if(typeof window!=="undefined")window.scrollTo?.(0,0);document.querySelector("#loginMain")?.focus?.({preventScroll:true});}
+ }else setPublicHash("#/sign-in");
+}
 function recoveryScreen(){
+ publicView="password-reset";setPublicHash("#/password-reset");
  app.innerHTML=authLayout("recoveryMain","Reset your password","Account recovery",`<div class="banner" role="status">Self-service password reset is not connected yet. No recovery email can be sent from this version.</div><p>Contact your authorized store administrator or platform administrator for help with your account. If you know your current password, sign in and change it from Account.</p>${btn("Back to sign in","back-sign-in")}`);
  document.querySelector("#recoveryMain")?.focus();
 }
