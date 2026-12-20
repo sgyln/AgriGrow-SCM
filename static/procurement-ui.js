@@ -29,15 +29,61 @@ function procurementSummary(p,items=true){
  const percent=p.qty?Math.min(100,Math.round(p.received/p.qty*100)):0;
  return `<section class="card procurement-summary"><div class="sectionhead"><div><h2>${e(poRef(p.id))}</h2><p>${e(p.supplier)} · ${e(p.product)}</p></div>${pill(p.status)}</div>${items?`<dl class="procurement-facts"><div><dt>Product / SKU</dt><dd>${e(p.product)} · ${e(p.sku||"—")}</dd></div><div><dt>Expected date</dt><dd>${e(p.eta)}</dd></div><div><dt>Ordered</dt><dd>${fmt(p.qty)}</dd></div><div><dt>Accepted</dt><dd>${fmt(p.received)}</dd></div><div><dt>Outstanding</dt><dd>${fmt(p.outstanding??p.qty-p.received)}</dd></div><div><dt>Rejected attempts</dt><dd>${fmt(p.rejected_total??0)}</dd></div>${manager()&&p.cost!==undefined?`<div><dt>Unit cost</dt><dd>${money(p.cost)}</dd></div><div><dt>Ordered cost</dt><dd>${money(p.cost*p.qty)}</dd></div>`:""}</dl>`:""}<div class="procurement-progress"><div aria-hidden="true" style="width:${percent}%"></div></div><small>${percent}% of ordered quantity accepted</small></section>`;
 }
-function procurementTable(rows){
- return table(["Reference","Supplier / item","Expected","Ordered","Accepted","Outstanding","Status","Action"],rows.map(p=>[`<strong>${e(poRef(p.id))}</strong>`,`<strong>${e(p.supplier)}</strong><div class="muted">${e(p.product)} · ${e(p.sku)}</div>`,e(p.eta),fmt(p.qty),fmt(p.received),fmt(p.qty-p.received),pill(p.status),`<div class="actions">${btn("Details","po:"+p.id,"secondary","View "+poRef(p.id))}${poActions(p)}</div>`]));
+// The scoped list endpoint has no supplier confirmation, dispatch, creator
+// name or received-date contract. Use only actual lifecycle states and ETA.
+const procurementDateValid=value=>typeof value==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&value.slice(0,4)!=="0000"&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString().slice(0,10)===value;
+function procurementToday(at=new Date()){
+ const parts=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Manila",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(at);
+ return ["year","month","day"].map(k=>parts.find(p=>p.type===k).value).join("-");
 }
+const procurementOpen=p=>["Approved","Partial"].includes(p.status);
+const procurementOverdue=(p,today)=>procurementOpen(p)&&p.received<p.qty&&p.eta<today;
+function procurementValidList(rows){
+ const ids=new Set(),positive=v=>Number.isSafeInteger(v)&&v>0,nonnegative=v=>Number.isSafeInteger(v)&&v>=0;
+ return procurementAllowed()&&positive(user.store_id)&&Array.isArray(rows)&&rows.every(p=>{
+  if(!p||!positive(p.id)||ids.has(p.id)||p.store_id!==user.store_id||!positive(p.supplier_id)||!positive(p.listing_id)||
+   !["supplier","product","sku"].every(k=>typeof p[k]==="string"&&p[k].trim().length>0)||
+   !positive(p.qty)||!nonnegative(p.received)||p.received>p.qty||
+   !["Draft","Approved","Partial","Received"].includes(p.status)||
+   (p.status==="Received")!==(p.received===p.qty)||
+   (["Draft","Approved"].includes(p.status)&&p.received!==0)||
+   !procurementDateValid(p.eta)||typeof p.created!=="string"||!procurementDateValid(p.created.slice(0,10))||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(p.created)||!Number.isFinite(Date.parse(p.created))||
+   (manager()&&!nonnegative(p.cost)))return false;
+  // A rejected-only receipt may legitimately leave a Partial PO at zero accepted.
+  ids.add(p.id);return true;
+ });
+}
+function procurementListRows(rows,filters,today){
+ const q=(filters.query||"").trim().toLowerCase();
+ return rows.filter(p=>(!q||[poRef(p.id),p.product,p.sku,p.supplier].some(v=>String(v||"").toLowerCase().includes(q)))&&
+  (!filters.status||(filters.status==="open"?procurementOpen(p):p.status===filters.status))&&
+  (!filters.supplier||String(p.supplier_id)===String(filters.supplier))&&(!filters.eta||p.eta<=filters.eta)&&
+  (!filters.timing||(filters.timing==="overdue"&&procurementOverdue(p,today))));
+}
+const procurementOrderedCost=p=>{
+ const cents=BigInt(p.qty)*BigInt(p.cost);
+ return "₱"+new Intl.NumberFormat("en-PH").format(cents/100n)+"."+String(cents%100n).padStart(2,"0");
+};
+const procurementMetric=(label,count,note,filter,tone="")=>`<button type="button" class="card mg-stat procurement-shortcut ${tone}" data-act="po-list-filter:${e(filter)}" data-po-filter="${e(filter)}" aria-pressed="false"><span>${e(label)}</span><strong>${fmt(count)}</strong><small>${e(note)}</small></button>`;
+function procurementOverview(rows,today){
+ const open=rows.filter(procurementOpen),overdue=rows.filter(p=>procurementOverdue(p,today));
+ return `<div class="procurement-list-overview"><div class="mg-stats" role="group" aria-label="Filter purchase orders">${procurementMetric("Open orders",open.length,"Approved or partially received","open")}${procurementMetric("Drafts",rows.filter(p=>p.status==="Draft").length,"Awaiting approval","Draft","procurement-draft-tone")}${procurementMetric("Overdue",overdue.length,"Open, past expected delivery","overdue","procurement-late-tone")}${procurementMetric("Received",rows.filter(p=>p.status==="Received").length,"Fully accepted · all time","Received")}</div><p class="muted procurement-list-note">Store-wide counts · overdue as of ${e(today)} (Philippine date). Select a card to filter.</p></div>`;
+}
+function procurementTable(rows,today){
+ return table(["Reference","Supplier / item","Order date","Expected delivery","Ordered","Accepted","Outstanding",...(manager()?["Ordered cost"]:[]),"Status","Action"],rows.map(p=>[`<strong>${e(poRef(p.id))}</strong>`,`<strong>${e(p.supplier)}</strong><div class="muted">${e(p.product)} · ${e(p.sku)}</div>`,e(date(p.created)),e(p.eta),fmt(p.qty),fmt(p.received),fmt(p.qty-p.received),...(manager()?[e(procurementOrderedCost(p))]:[]),`<div class="procurement-status">${pill(p.status)}${procurementOverdue(p,today)?'<span class="pill bad">Overdue</span>':""}</div>`,`<div class="actions">${btn("Details","po:"+p.id,"secondary","View "+poRef(p.id))}${poActions(p)}</div>`]));
+}
+function procurementListContent(rows,all,today){
+ if(rows.length)return procurementTable(rows,today);
+ return `<div class="empty procurement-list-empty"><strong>${all.length?"No matching purchase orders.":"No purchase orders yet."}</strong><p>${all.length?"Change or clear the filters to see other orders.":manager()?"Create a draft when stock replenishment is needed.":"Purchase orders will appear here when your store creates them."}</p></div>`;
+}
+const procurementListCount=n=>fmt(n)+" purchase order"+(n===1?"":"s");
 function procurementFiltered(){
- const f=document.querySelector("#procurementFilters");if(!f)return;
- const values=Object.fromEntries(new FormData(f)), q=values.query.trim().toLowerCase();
- const rows=(state.pos||[]).filter(p=>(!q||[poRef(p.id),p.product,p.sku,p.supplier].some(v=>String(v||"").toLowerCase().includes(q)))&&(!values.status||p.status===values.status)&&(!values.supplier||String(p.supplier_id)===values.supplier)&&(!values.eta||p.eta<=values.eta));
- document.querySelector("#procurementTable").innerHTML=procurementTable(rows);
- document.querySelector("#procurementCount").textContent=rows.length+" purchase order"+(rows.length===1?"":"s");
+ const f=document.querySelector("#procurementFilters");if(!f||page!=="Purchase orders"||!Array.isArray(state.pos))return;
+ const values=Object.fromEntries(new FormData(f)),today=state.procurementListToday;
+ const rows=procurementListRows(state.pos,values,today);
+ document.querySelector("#procurementTable").innerHTML=procurementListContent(rows,state.pos,today);
+ document.querySelector("#procurementCount").textContent=procurementListCount(rows.length);
+ document.querySelectorAll("[data-po-filter]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.poFilter==="overdue"?(values.timing==="overdue"&&!values.status):(!values.timing&&values.status===b.dataset.poFilter))));
 }
 async function procurementScreen(){
  if(!procurementPages.includes(page))return null;
@@ -45,12 +91,12 @@ async function procurementScreen(){
  const captured=state, requestedUser=user, requestedPage=page, requestedRender=renderId;
  const current=()=>procurementSameSession(captured,requestedUser)&&page===requestedPage&&renderId===requestedRender;
  if(page==="Purchase orders"){
-  const rows=await api("/purchase-orders");if(!current())return null;state.pos=rows;
-  const suppliers=[...new Map(rows.map(p=>[p.supplier_id,p.supplier])).entries()];
-  const count=label=>rows.filter(p=>label.includes(p.status)).length;
-  return title("Purchase orders","Plan replenishment, approve purchases and record goods received.",manager()&&!state.procurementDraftNotice?btn("Create purchase order","newpo"):"")+procurementDraftWarning(rows)+ 
-    `<div class="kpis">${card("Drafts",fmt(count(["Draft"])),"Awaiting approval","▧")}${card("Open orders",fmt(count(["Approved"])),"Awaiting first receipt","⌛")}${card("Partial receipts",fmt(count(["Partial"])),"Remaining stock due","◐")}${card("Received",fmt(count(["Received"])),"Fully accepted","✓")}</div>
-    <section class="card"><form class="tools procurement-filter" id="procurementFilters">${field("Search","query","search","","placeholder='PO, supplier, product or SKU'")}${select("Status","status",[["","All statuses"],"Draft","Approved","Partial","Received"])}${select("Supplier","supplier",[["","All suppliers"],...suppliers])}${field("Expected by","eta","date")}${btn("Clear filters","po-clear-filters","secondary")}</form><p class="muted procurement-count" id="procurementCount" aria-live="polite">${rows.length} purchase orders</p><div id="procurementTable">${procurementTable(rows)}</div></section>`;
+  state.pos=null;const rows=await api("/purchase-orders");if(!current())return null;
+  if(!procurementValidList(rows))throw Error("Purchase order data unavailable. Refresh to load a valid store purchase order snapshot.");
+  state.pos=rows;const today=state.procurementListToday=procurementToday();
+  const suppliers=[...new Map(rows.map(p=>[p.supplier_id,p.supplier])).entries()].sort((a,b)=>a[1].localeCompare(b[1]));
+  return title("Purchase orders","Plan replenishment, approve purchases and record goods received.",`<div class="actions procurement-list-actions">${btn("Refresh","reload","secondary")}${manager()&&!state.procurementDraftNotice?btn("Create purchase order","newpo"):""}</div>`)+procurementDraftWarning(rows)+procurementOverview(rows,today)+
+    `<section class="card procurement-list-panel"><div class="sectionhead"><h2>Purchase order list</h2></div><form class="tools procurement-filter" id="procurementFilters">${field("Search","query","search","","placeholder='PO, supplier, product or SKU'")}${select("Status","status",[["","All statuses"],["open","Open (approved or partial)"],"Draft","Approved","Partial","Received"])}${select("Supplier","supplier",[["","All suppliers"],...suppliers])}${field("Expected by","eta","date")}${select("Delivery timing","timing",[["","All expected dates"],["overdue","Overdue only"]])}${btn("Clear filters","po-clear-filters","secondary")}</form><p class="muted procurement-count" id="procurementCount" aria-live="polite">${procurementListCount(rows.length)}</p><div id="procurementTable">${procurementListContent(rows,rows,today)}</div></section>`;
  }
  if(page==="Purchase order draft"){
   if(!manager())throw Error("Only managers can draft purchase orders.");
@@ -99,6 +145,13 @@ async function procurementAction(op,val){
  if(op==="po"){await procurementNav("Purchase order detail",id);return true}
  if(op==="approve"){await procurementNav("Purchase order approval",id);return true}
  if(op==="receive"){await procurementNav("Goods receipt",id);return true}
+ if(op==="po-list-filter"){
+  if(page!=="Purchase orders"||!Array.isArray(state.pos)||!["open","Draft","overdue","Received"].includes(val))return false;
+  const f=document.querySelector("#procurementFilters");if(!f)return false;
+  f.querySelector('select[name="status"]').value=val==="overdue"?"":val;
+  f.querySelector('select[name="timing"]').value=val==="overdue"?"overdue":"";
+  procurementFiltered();return true;
+ }
  if(op==="po-clear-filters"){document.querySelector("#procurementFilters")?.reset();procurementFiltered();return true}
  return false;
 }
