@@ -2085,6 +2085,42 @@ test("order read validates manager and staff store scope and farmers' own orders
  assert.ok(admin.requests.every(r=>r.endpoint!=="/orders"));
 });
 
+test("farmer history pages its own verified snapshot, clamps refresh and intersects every status filter",async()=>{
+ const h=await harness("farmer");
+ const records=Array.from({length:13},(_,i)=>orderFixture(900+i,{
+  status:i===0?"Completed":i===1?"Cancelled":i===2?"Confirmed":"Ready",
+  store_id:i%2+1,completed_at:i===0?date:null,
+  line:{name:"QA history "+i,sku:"HIST-"+i,returned:i===0?1:0}
+ })).reverse();
+ h.fixture.dashboardOrders=records;
+ let html=await h.render("Orders");
+ assert.deepEqual(queueActionIds(html),Array.from({length:10},(_,i)=>903+i));
+ assert.match(html,/Showing 1–10 of 13 matching orders · 13 total/);
+ assert.match(html,/Page 1 of 2/);
+ for(const [status,label,count] of [["","All orders",13],["Confirmed","Confirmed",1],["Ready","Ready for handover",10],["Cancelled","Cancelled",1]])queueCard(html,status,label,count);
+ h.run("orderUIState().historyPage=2");
+ html=await h.render("Orders");
+ assert.deepEqual(queueActionIds(html),[900,901,902]);
+ assert.match(html,/Showing 11–13 of 13 matching orders/);
+ const detail=await h.action("order:900");
+ assert.match(detail,/ou-farmer-items/);assert.doesNotMatch(detail,/<table/);
+ assert.match(detail,/Accepted returns/);assert.match(detail,/Contact the store to ask about a return/);
+ assert.match(detail,/Refund information is not captured/);
+ assert.match(detail,/data-act="order-refresh"/);
+ assert.doesNotMatch(detail,/data-act="return:|data-act="transition:/);
+ assert.deepEqual(queueActionIds(await h.action("orderqueue")),[900,901,902]);
+ queueFilters(h,{status:"Confirmed",q:"HIST-2"});
+ html=await h.render("Orders");assert.deepEqual(queueActionIds(html),[902]);
+ assert.doesNotMatch(html,/data-ou-page=/);assert.equal(h.run("orderUIState().historyPage"),1);
+ queueFilters(h,{status:"Cancelled",q:"not found"});
+ assert.match(await h.render("Orders"),/No orders match your filters/);
+ queueFilters(h,{from:"2026-12-20",to:"2026-12-19"});
+ assert.match(await h.render("Orders"),/Invalid date range/);
+ h.fixture.dashboardOrders=[];queueFilters(h,{});
+ assert.match(await h.render("Orders"),/No orders yet/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
 test("order tracking uses actual submitted/completed timestamps and never invents dispatch events",async()=>{
  const h=await harness("manager");
  const created="2026-12-19T15:55:00Z",completed_at="2026-12-19T18:00:00Z";

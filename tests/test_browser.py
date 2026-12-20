@@ -122,6 +122,142 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(nav.locator(f'[data-act="nav:{name}"]')).to_have_attribute("aria-current", "page")
         self.ready(page)
 
+    def test_farmer_history_pagination_and_mobile_order_detail(self):
+        # Read-only frontend acceptance using isolated records in the disposable
+        # loopback SQLite database. No order, payment, return, or stock mutation
+        # is submitted by the browser; fixtures are removed even after failure.
+        page = self.start_role("farmer", 390)
+        token = page.evaluate("sessionStorage.getItem('agri_token')")
+        headers = {"Authorization": "Bearer " + token}
+        user = page.request.get(self.url + "/api/v1/me", headers=headers).json()
+        prefix = "QA-HISTORY-" + secrets.token_hex(5)
+        ids = []
+        with sqlite3.connect(self.fixture_db) as db:
+            foreign_user = db.execute(
+                "INSERT INTO users(name,email,hash,role,active) VALUES(?,?,?,?,?)",
+                (prefix + " other", prefix.lower() + "@example.invalid",
+                 "fixture-not-a-valid-password-hash", "farmer", 1),
+            ).lastrowid
+            statuses = ["Completed", "Cancelled", "Confirmed", "Submitted", "Ready"] * 3
+            for index in range(14):
+                store_id, listing_id = (1, 1) if index % 2 == 0 else (2, 7)
+                status = statuses[index]
+                stamp = ("2026-12-19T16:00:00+00:00" if index % 2 == 0
+                         else "2026-12-19T15:59:59+00:00")
+                oid = db.execute(
+                    "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,"
+                    "payment_status,contact,address,total,created,updated,completed_at,notes) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (store_id, user["id"] if index < 13 else foreign_user,
+                     status, "Pickup", "Cash", "Unpaid", "Synthetic test contact", "",
+                     20002, stamp, stamp, stamp if status == "Completed" else None, ""),
+                ).lastrowid
+                ids.append(oid)
+                db.execute(
+                    "INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price,returned) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (oid, listing_id, f"{prefix} {index}", f"{prefix}-{index}", "pack",
+                     2, 10001, 1 if index == 0 else 0),
+                )
+
+        def cleanup():
+            with sqlite3.connect(self.fixture_db) as db:
+                for oid in ids:
+                    db.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+                    db.execute("DELETE FROM orders WHERE id=?", (oid,))
+                db.execute("DELETE FROM users WHERE id=?", (foreign_user,))
+        self.addCleanup(cleanup)
+
+        response = page.request.get(self.url + "/api/v1/orders", headers=headers)
+        self.assertEqual(response.status, 200)
+        actual = response.json()
+        self.assertTrue(all(row["farmer_id"] == user["id"] for row in actual))
+        self.assertNotIn(ids[-1], [row["id"] for row in actual])
+        writes = []
+        page.on("request", lambda req: writes.append(req.url)
+                if req.method in ("POST", "PATCH", "DELETE") and
+                "/api/v1/orders" in req.url else None)
+        self.go(page, "Orders", 390)
+        self.ready(page, "Order history")
+        shortcuts = page.locator(".ou-history-counts")
+        for status in ("", "Submitted", "Confirmed", "Ready", "Completed", "Cancelled"):
+            card = shortcuts.locator(f'[data-ou-status="{status}"]')
+            qty = sum(1 for row in actual if not status or row["status"] == status)
+            self.expect(card.locator("strong")).to_have_text(f"{qty:,}")
+        filters = page.locator("#ou-filters")
+        filters.locator('[name="q"]').fill(prefix)
+        rows = page.locator("#ou-results .ou-order-row")
+        count = page.locator("#ou-results-count")
+        self.expect(rows).to_have_count(10)
+        self.expect(count).to_contain_text("Showing 1–10 of 13 matching orders")
+        self.expect(page.get_by_role("button", name=f"View ORD-{ids[-1]:04d}", exact=True)).to_have_count(0)
+        pager = page.get_by_role("navigation", name="Order history pages")
+        self.expect(pager.get_by_role("button", name="Previous")).to_be_disabled()
+        pager.get_by_role("button", name="Next").press("Enter")
+        self.expect(rows).to_have_count(3)
+        self.expect(count).to_contain_text("Showing 11–13 of 13 matching orders")
+        self.expect(count).to_be_focused()
+        self.expect(pager.get_by_role("button", name="Next")).to_be_disabled()
+        oid = ids[0]
+        ref = f"ORD-{oid:04d}"
+        page.get_by_role("button", name=f"View {ref}", exact=True).click()
+        self.ready(page, ref)
+        self.expect(page.locator(".ou-farmer-items")).to_contain_text("₱100.01")
+        self.expect(page.locator(".ou-farmer-items")).to_contain_text("₱200.02")
+        self.expect(page.locator(".ou-farmer-items")).to_contain_text("Accepted returns")
+        self.expect(page.locator(".ou-detail-left .tablebox")).to_have_count(0)
+        self.expect(page.locator(".ou-detail-right")).to_contain_text("Contact the store to ask about a return")
+        self.expect(page.locator(".ou-timeline [aria-current='step']")).to_contain_text("Completed")
+        self.expect(page.get_by_role("button", name="Cancel order", exact=True)).to_have_count(0)
+        self.expect(page.get_by_role("button", name="Record return", exact=True)).to_have_count(0)
+        for width in (360, 390, 768, 1440):
+            page.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(page)
+        page.get_by_role("button", name="Refresh status", exact=True).press("Enter")
+        self.ready(page, ref)
+        self.expect(page.get_by_role("button", name="Refresh status", exact=True)).to_be_focused()
+        page.get_by_role("button", name="Back to orders", exact=True).click()
+        self.ready(page, "Order history")
+        self.expect(count).to_contain_text("Showing 11–13 of 13 matching orders")
+        page.set_viewport_size({"width": 390, "height": 900})
+        shortcuts.locator('[data-ou-status="Confirmed"]').click()
+        self.expect(filters.locator('[name="status"]')).to_have_value("Confirmed")
+        self.expect(shortcuts.locator('[data-ou-status="Confirmed"]')).to_have_attribute("aria-pressed", "true")
+        self.expect(rows).to_have_count(3)
+        self.expect(pager).to_have_count(0)
+        shortcuts.locator('[data-ou-status=""]').click()
+        self.expect(filters.locator('[name="status"]')).to_have_value("")
+        self.expect(count).to_contain_text("Showing 1–10 of 13 matching orders")
+        filters.locator('[name="from"]').fill("2026-12-20")
+        filters.locator('[name="to"]').fill("2026-12-20")
+        self.expect(rows).to_have_count(7)
+        filters.locator('[name="to"]').fill("2026-12-19")
+        self.expect(count).to_have_text("Invalid date range")
+        self.expect(rows).to_have_count(0)
+        self.expect(pager).to_have_count(0)
+        filters.get_by_role("button", name="Clear filters").click()
+        filters.locator('[name="q"]').fill(prefix)
+
+        # A bad scoped response cannot leave previous orders or pagination
+        # actionable. Recovery retrieves genuine API data, retaining search.
+        pattern = "**/api/v1/orders"
+        def bad_orders(route):
+            route.fulfill(status=200, json=[{**actual[0], "farmer_id": foreign_user}])
+        page.route(pattern, bad_orders)
+        try:
+            page.get_by_role("button", name="Refresh", exact=True).click()
+            self.expect(page.locator(".workspace-error")).to_contain_text("Order data unavailable")
+            self.expect(rows).to_have_count(0)
+            self.expect(pager).to_have_count(0)
+        finally:
+            page.unroute(pattern, bad_orders)
+        page.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(page, "Order history")
+        self.expect(count).to_contain_text("Showing 1–10 of 13 matching orders")
+        self.expect(filters.locator('[name="q"]')).to_have_value(prefix)
+        self.assertEqual(writes, [])
+        self.no_page_overflow(page)
+
     def test_farmer_mobile_browse_to_order_details(self):
         page = self.start_role("farmer", 360)
         self.expect(page.locator(".farmer-bottom-nav")).to_be_visible()
