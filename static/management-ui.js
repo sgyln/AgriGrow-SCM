@@ -47,6 +47,32 @@ const mgSearch=(label,name,value="")=>field(label,name,"search",value,"placehold
 const mgFilterBox=(kind,filters)=>`<div class="mg-filter tools" data-mg-filter="${kind}">${filters}${btn("Clear filters","mg-clear:"+kind,"secondary")}</div>`;
 const mgTableBox=(kind,html,count)=>`<p class="muted mg-results" role="status" data-mg-count="${kind}">${fmt(count)} ${count===1?"record":"records"}</p><div data-mg-table="${kind}">${html}</div>`;
 const mgNotice=message=>`<p class="mg-notice muted">${e(message)}</p>`;
+// The inventory endpoint returns a complete listing snapshot scoped to the
+// signed-in store. Do not turn inconsistent or foreign rows into stock counts.
+function mgInventoryValid(rows){
+ const ids=new Set(),count=v=>Number.isSafeInteger(v)&&v>=0;
+ return mgIsStore()&&Number.isSafeInteger(user.store_id)&&user.store_id>0&&Array.isArray(rows)&&rows.every(x=>{
+  if(!x||!Number.isSafeInteger(x.id)||x.id<=0||ids.has(x.id)||x.store_id!==user.store_id||
+   !["name","sku","category","unit"].every(k=>typeof x[k]==="string"&&x[k].trim().length>0)||
+   !["price","on_hand","reserved","available","threshold"].every(k=>count(x[k]))||
+   x.available!==x.on_hand-x.reserved||![0,1].includes(x.active))return false;
+  ids.add(x.id);return true;
+ });
+}
+const mgStockStatuses=kind=>kind==="alerts"?["Low stock","Out of stock"]:["In stock","Low stock","Out of stock","Inactive"];
+const mgStockShortcut=(label,value,note,status,f,tone="")=>`<button type="button" class="card mg-stat mg-stock-shortcut ${tone}" data-act="mg-stock-filter:${e(status||"all")}" data-stock-status="${e(status)}" aria-pressed="${(f.status||"")===status}"><span>${e(label)}</span><strong>${fmt(value)}</strong><small>${e(note)}</small></button>`;
+function mgStockOverview(rows,kind,f){
+ const active=rows.filter(x=>x.active===1),low=active.filter(x=>mgStatus(x)==="Low stock"),zero=active.filter(x=>mgStatus(x)==="Out of stock"),alerts=kind==="alerts";
+ return `<div class="mg-stock-overview"><div class="mg-stats ${alerts?"mg-stock-alert-stats":""}" role="group" aria-label="Filter by stock status">${alerts?mgStockShortcut("Total alerts",low.length+zero.length,"Active listings at or below threshold","",f):mgStockShortcut("Total listings",rows.length,fmt(active.length)+" active listings","",f)}${mgStockShortcut("Low stock",low.length,"Above zero, at or below threshold","Low stock",f,"mg-stock-low")}${mgStockShortcut("Out of stock",zero.length,"Zero available units","Out of stock",f,"mg-stock-zero")}${alerts?"":mgStockShortcut("Inactive listings",rows.length-active.length,"Not available for new orders","Inactive",f,"mg-stock-inactive")}</div><p class="muted mg-stock-scope">Store-wide counts · select a card to filter stock status.</p></div>`;
+}
+function mgStockResults(rows,f,kind){
+ const alerts=kind==="alerts",visible=mgStockFilter(rows,f,alerts);
+ if(visible.length||kind==="catalog")return {visible,html:mgStockTable(visible,kind==="catalog")};
+ const available=alerts?mgStockFilter(rows,{},true).length:rows.length;
+ const heading=available?(alerts?"No matching alerts.":"No matching listings."):(alerts?"No stock alerts.":"No inventory listings yet.");
+ const description=available?"Change or clear the filters to see other records.":alerts?(rows.some(x=>x.active)?"All active listings have available stock above their threshold.":"There are no active listings to monitor."):"Listings will appear here when they are added to the store catalog.";
+ return {visible,html:`<div class="empty mg-stock-empty"><strong>${e(heading)}</strong><p>${e(description)}</p></div>`};
+}
 function mgStockFilter(rows,f,alerts=false){
  return rows.filter(x=>(!alerts||x.active&&x.available<=x.threshold)&&mgFind(x,f.q,["name","sku","unit","category"])&&(!f.category||x.category===f.category)&&(!f.status||mgStatus(x)===f.status)&&(!f.unit||x.unit===f.unit)).sort((a,b)=>f.sort==="price-up"?a.price-b.price:f.sort==="price-down"?b.price-a.price:f.sort==="available"?a.available-b.available:String(a.name).localeCompare(String(b.name)));
 }
@@ -54,15 +80,17 @@ function mgStockTable(rows,catalog=false){
  return table(["Product","Category",...(catalog?["Selling price"]:[]),"Unit","On hand","Reserved","Available","Threshold","Status","Action"],rows.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">${e(x.sku)}</div>`,e(x.category),...(catalog?[money(x.price)]:[]),e(x.unit),fmt(x.on_hand),fmt(x.reserved),fmt(x.available),fmt(x.threshold),pill(mgStatus(x)),`<div class="actions">${btn("Details",(catalog?"mg-listing:":"mg-stock:")+x.id,"secondary","Details for "+x.name)}${catalog?mgListingAction(x):mgAdjustmentAction(x)}</div>`]));
 }
 async function mgInventory(){
- const current=mgReadCurrent(),rows=await api("/inventory");if(!current())return null;state.inventory=rows;
- const catalog=page==="Catalog",alerts=page==="Stock alerts",kind=catalog?"catalog":alerts?"alerts":"inventory",f=mgFilter(kind),visible=mgStockFilter(rows,f,alerts);
+ const current=mgReadCurrent();state.inventory=null;const rows=await api("/inventory");if(!current())return null;
+ if(!mgInventoryValid(rows))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
+ state.inventory=rows;
+ const catalog=page==="Catalog",alerts=page==="Stock alerts",kind=catalog?"catalog":alerts?"alerts":"inventory",f=mgFilter(kind),{visible,html}=mgStockResults(rows,f,kind);
  const active=rows.filter(x=>x.active),zero=active.filter(x=>x.available===0),low=active.filter(x=>x.available>0&&x.available<=x.threshold);
  const heading=catalog?"Product catalog":alerts?"Stock alerts":"Inventory";
  const description=catalog?"Manage your store’s catalog, selling prices and listing status.":alerts?"Review active listings at or below their low-stock threshold.":"Track stock by SKU, base unit and availability.";
- return title(heading,description,catalog?(mgListingPending()?"":btn("Add listing","newlisting")):alerts?mgBack("Inventory","Inventory"):btn("Stock alerts","mg-back:Stock alerts","secondary"))+(catalog?mgListingWarning(rows):"")+
- `<div class="mg-stats">${mgStat("Active listings",fmt(active.length))}${mgStat("Low stock",fmt(low.length),"Above zero, at or below threshold")}${mgStat("Out of stock",fmt(zero.length),"Zero available units")}${mgStat("Inactive listings",fmt(rows.length-active.length))}</div>
- <section class="card mg-page">${mgFilterBox(kind,mgSearch("Search product or SKU","q",f.q)+select("Category","category",mgOptions(rows,x=>x.category,"All categories"),f.category)+select("Unit / pack","unit",mgOptions(rows,x=>x.unit,"All units"),f.unit)+select("Status","status",alerts?[["","All alerts"],"Low stock","Out of stock"]:[["","All statuses"],"In stock","Low stock","Out of stock","Inactive"],f.status)+select("Sort by","sort",[["","Product name"],["available","Available: lowest first"],...(catalog?[["price-up","Price: low to high"],["price-down","Price: high to low"]]:[])],f.sort))}
- ${mgTableBox(kind,mgStockTable(visible,catalog),visible.length)}</section>`+
+ return title(heading,description,catalog?(mgListingPending()?"":btn("Add listing","newlisting")):`<div class="actions mg-stock-actions">${btn("Refresh","reload","secondary")}${alerts?mgBack("Inventory","Inventory"):btn("Stock alerts","mg-back:Stock alerts","secondary")}</div>`)+(catalog?mgListingWarning(rows):"")+
+ (catalog?`<div class="mg-stats">${mgStat("Active listings",fmt(active.length))}${mgStat("Low stock",fmt(low.length),"Above zero, at or below threshold")}${mgStat("Out of stock",fmt(zero.length),"Zero available units")}${mgStat("Inactive listings",fmt(rows.length-active.length))}</div>`:mgStockOverview(rows,kind,f))+
+ `<section class="card mg-page ${catalog?"":"mg-stock-panel"}">${catalog?"":`<div class="sectionhead"><h2>${alerts?"Listings requiring replenishment":"Current stock"}</h2></div>`}${mgFilterBox(kind,mgSearch("Search product or SKU","q",f.q)+select("Category","category",mgOptions(rows,x=>x.category,"All categories"),f.category)+select("Unit / pack","unit",mgOptions(rows,x=>x.unit,"All units"),f.unit)+select("Status","status",alerts?[["","All alerts"],"Low stock","Out of stock"]:[["","All statuses"],"In stock","Low stock","Out of stock","Inactive"],f.status)+select("Sort by","sort",[["","Product name"],["available","Available: lowest first"],...(catalog?[["price-up","Price: low to high"],["price-down","Price: high to low"]]:[])],f.sort))}
+ ${mgTableBox(kind,html,visible.length)}</section>`+
  (alerts?mgPending("Expiry alerts and acknowledgement","Batch expiry dates and individual acknowledgement are not exposed by the current API. Alerts shown here are calculated from current stock and thresholds."):mgNotice("Available stock is on hand minus reserved. Quantities use each listing’s current base unit."));
 }
 const mgMovementRows=(list,f)=>list.filter(x=>(!f.kind||x.kind===f.kind)&&mgFind(x,f.q,["source","actor","reason","kind"])&&(!f.start||mgDay(x.created)>=f.start)&&(!f.end||mgDay(x.created)<=f.end));
@@ -424,7 +452,7 @@ async function managementScreen(){
 function mgRefresh(kind){
  const f=mgFilter(kind),m=managementState();let visible,html;
  switch(kind){
-  case "catalog": case "inventory": case "alerts":visible=mgStockFilter(state.inventory,f,kind==="alerts");html=mgStockTable(visible,kind==="catalog");break;
+  case "catalog": case "inventory": case "alerts":if(!Array.isArray(state.inventory))return;({visible,html}=mgStockResults(state.inventory,f,kind));break;
   case "movements":visible=mgMovementRows(m.movements,f);html=mgMovementTable(visible);break;
   case "suppliers":visible=mgSupplierRows(state.suppliers,f);html=mgSupplierTable(visible);break;
   case "stores":visible=mgStoreRows(state.stores,f);html=mgStoreTable(visible);break;
@@ -432,6 +460,7 @@ function mgRefresh(kind){
   default:return;
  }
  const root=document.querySelector('[data-mg-table="'+kind+'"]'),count=document.querySelector('[data-mg-count="'+kind+'"]');if(root&&count){root.innerHTML=html;count.textContent=fmt(visible.length)+" "+(visible.length===1?"record":"records");}
+ if(["inventory","alerts"].includes(kind))document.querySelectorAll("[data-stock-status]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.stockStatus===(f.status||""))));
 }
 async function managementAction(op,val,other){
  if(await mgAdminAction(op,val)||await mgAuditAction(op,val))return true;
@@ -443,6 +472,13 @@ async function managementAction(op,val,other){
  if(op==="mg-listing-reviewed"){
   if(!manager()||!["Catalog","Listing detail"].includes(page)||!mgListingPending()||mgListingPending().inFlight)throw Error("Review the catalog first.");
   delete managementState().listingWrite;await render(true);return true;
+ }
+ if(op==="mg-stock-filter"){
+  const kind=page==="Inventory"?"inventory":page==="Stock alerts"?"alerts":null;
+  if(!mgIsStore()||!kind||!Array.isArray(state.inventory)||!(val==="all"||mgStockStatuses(kind).includes(val)))return false;
+  const f=mgFilter(kind);f.status=val==="all"?"":val;
+  const control=document.querySelector('[data-mg-filter="'+kind+'"] select[name="status"]');if(control)control.value=f.status;
+  mgRefresh(kind);return true;
  }
  if(op==="mg-clear"){
   if(!managementPages.has(page))return false;
