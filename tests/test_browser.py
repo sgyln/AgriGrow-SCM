@@ -1040,8 +1040,8 @@ class BrowserAcceptance(unittest.TestCase):
 
         farmer.reload()
         self.ready(farmer, ref)
-        self.expect(farmer.locator("#main tbody tr").filter(has_text=name)).to_contain_text("100.00")
-        self.expect(farmer.locator("#main tbody tr").filter(has_text=name)).not_to_contain_text("150.00")
+        self.expect(farmer.locator(".ou-farmer-items > li").filter(has_text=name)).to_contain_text("100.00")
+        self.expect(farmer.locator(".ou-farmer-items > li").filter(has_text=name)).not_to_contain_text("150.00")
         self.go(farmer, "Browse", 360)
         farmer.locator("#farmerSearch").fill(sku)
         self.expect(farmer.locator(".farmer-product")).to_contain_text("150.00")
