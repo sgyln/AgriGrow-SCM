@@ -27,15 +27,21 @@ const report={sales:25000,trend:[{date:"2026-12-17",sales:25000,units:2}],invent
 function node(){
  const classes=new Set();
  return {innerHTML:"",textContent:"",dataset:{},style:{},open:false,hidden:false,
-  addEventListener(){},removeEventListener(){},setAttribute(){},removeAttribute(){},focus(){},close(){this.open=false;},
+  addEventListener(){},removeEventListener(){},setAttribute(){},removeAttribute(){},focus(){},scrollIntoView(){},close(){this.open=false;},
   showModal(){this.open=true;},querySelector(){return node();},querySelectorAll(){return [];},
   classList:{contains:k=>classes.has(k),toggle:(k,v)=>v?classes.add(k):classes.delete(k),add:k=>classes.add(k),remove:k=>classes.delete(k)}};
 }
 function form(values){const n=node();n._values=values;n.reportValidity=()=>true;return n;}
 class FixtureFormData{constructor(f){this.values=Object.entries(f._values||{});}[Symbol.iterator](){return this.values[Symbol.iterator]();}}
 function response(value,status=200){return {ok:status>=200&&status<300,status,json:async()=>JSON.parse(JSON.stringify(value))};}
-async function harness(role){
- const elements=new Map(),storage=new Map(),requests=[];
+async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,demo=true,failConfig=false}={}){
+ const elements=new Map(),storage=new Map(),requests=[],listeners=new Map();
+ if(session)storage.set("agri_token",session);
+ const location={pathname:"/",hash,search:""};
+ function historyUpdate(_state,_title,url){
+  const value=String(url??""), index=value.indexOf("#");
+  location.hash=index===-1?"":value.slice(index);
+ }
  const who={id:role==="farmer"?2:role==="staff"?3:role==="admin"?4:1,name:"QA "+role,email:role+"@example.invalid",role,store_id:["manager","staff"].includes(role)?1:null,store_name:"QA Store",active:1};
  const fixture={timeoutCheckout:false,movements:movementRows,suppliers:[{...supplier}],stores:[store],audits:[audit],notifications:[{id:1,message:"ORD-0201 <unsafe> ready",created:date,read:0}]},downloads=[];
  async function fetch(url,opts={}){
@@ -65,6 +71,8 @@ async function harness(role){
    return response({...order,id:203,status:"Submitted"});
   }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
+  if(endpoint==="/config"&&failConfig)return response({detail:"Configuration unavailable"},503);
+  if(endpoint==="/me"&&fixture.failMe)return response({detail:"Identity unavailable"},503);
   if(["/reports/export","/reports/export/movements"].includes(endpoint)){
    const result={ok:true,status:200,headers:{get:()=>fixture.invalidCsv?"application/json":"text/csv; charset=utf-8"},blob:async()=>({fixture:true})};
    if(fixture.holdExport){fixture.holdExport=false;return await new Promise(resolve=>fixture.releaseExport=()=>resolve(result));}
@@ -108,7 +116,7 @@ async function harness(role){
   if(endpoint==="/health"&&fixture.healthFailure)return response({detail:"Health unavailable"},503);
   if(endpoint==="/health"&&Object.hasOwn(fixture,"dashboardHealth"))return response(fixture.dashboardHealth);
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
-  const endpoints={"/config":{demo:true,database:"Local SQLite"},"/me":who,"/listings":[product],
+  const endpoints={"/config":{demo,database:demo?"Local SQLite":"Supabase PostgreSQL"},"/me":who,"/listings":[product],
    "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
    "/suppliers":fixture.suppliers,"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
    "/orders":[order,completed],"/notifications":fixture.notifications,"/health":{status:"ok",database:"sqlite"},
@@ -120,12 +128,20 @@ async function harness(role){
   URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL(){}},
   document:{createElement(){return {click(){downloads.push(this.download)}};},querySelector(s){if(!elements.has(s))elements.set(s,node());return elements.get(s);},querySelectorAll(){return [];},addEventListener(){},getElementById(s){return this.querySelector("#"+s);}},
   sessionStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},
-  matchMedia:()=>({matches:false,addEventListener(){}}),location:{pathname:"/",hash:"",search:""},history:{replaceState(){},pushState(){}},
-  addEventListener(){},setTimeout(){return 1;},clearTimeout(){},confirm:()=>true});
+  matchMedia:()=>({matches:false,addEventListener(){}}),location,history:{replaceState:historyUpdate,pushState:historyUpdate},
+  addEventListener(type,fn){if(!listeners.has(type))listeners.set(type,[]);listeners.get(type).push(fn);},
+  removeEventListener(type,fn){listeners.set(type,(listeners.get(type)||[]).filter(x=>x!==fn));},setTimeout(){return 1;},clearTimeout(){},confirm:()=>true});
  context.window=context;context.globalThis=context;
  const run=js=>vm.runInContext(js,context);
  for(const script of scripts)vm.runInContext(fs.readFileSync(path.join(root,script),"utf8"),context,{filename:script});
- await new Promise(setImmediate); // wait for bootstrap's mocked config response
+ await new Promise(setImmediate); // wait for bootstrap's mocked config/session response
+ const navigate=async (hash,event="popstate")=>{
+  location.hash=hash;
+  for(const fn of listeners.get(event)||[])await fn({type:event});
+  await new Promise(setImmediate);
+  return run("app.innerHTML");
+ };
+ if(bootstrapOnly)return {context,run,navigate,requests,storage,fixture,downloads};
  context.fixtureUser=who;
  run('user=fixtureUser;token="test-only";page=user.role==="farmer"?"Browse":"Overview";cart=[];state={};');
  // Capture the actual route function and navigation action handlers without
@@ -133,7 +149,7 @@ async function harness(role){
  run('render=async()=>{++renderId;globalThis.lastMarkup=await screen();return lastMarkup};');
  const render=async page=>{context.fixturePage=page;const markup=await run('page=fixturePage;render()');return validate(markup,page);};
  const action=async value=>{context.fixtureAction=value;await run('action(fixtureAction)');return validate(context.lastMarkup,run("page"));};
- return {context,run,render,action,requests,storage,fixture,downloads};
+ return {context,run,render,action,navigate,requests,storage,fixture,downloads};
 }
 function validate(markup,page){
  assert.equal(typeof markup,"string",page+" returned no HTML");
@@ -142,6 +158,66 @@ function validate(markup,page){
  assert.doesNotMatch(markup,/\b(?:NaN|undefined)\b/,page+" has invalid display data");
  return markup;
 }
+test("public landing presents all planned workflows honestly and makes no private requests",async()=>{
+ const h=await harness("farmer",{hash:"",bootstrapOnly:true});
+ const landing=h.run("app.innerHTML");
+ assert.match(landing,/<h1[^>]*>Supply Chain Management System<\/h1>/);
+ assert.match(landing,/Ten modules, one connected supply chain/);
+ assert.equal((landing.match(/class="landing-module(?:\s|")/g)||[]).length,10);
+ assert.equal((landing.match(/class="landing-step(?:\s|")/g)||[]).length,5);
+ assert.equal((landing.match(/class="landing-benefit(?:\s|")/g)||[]).length,6);
+ for(const heading of ["Modules","How it works","Benefits","Demand Forecasting","Planned"]){assert.ok(landing.includes(heading),heading+" not present");}
+ assert.match(landing,/href="#\/sign-in"/);
+ const images=[...landing.matchAll(/<img\b[^>]*src="([^"]+)"/g)].map(m=>m[1]);
+ assert.ok(images.length>=12,"Original hero, brand and module icons must be present");
+ for(const src of new Set(images)){
+  assert.match(src,/^\/static\/[a-zA-Z0-9_./-]+$/);
+  assert.ok(fs.statSync(path.join(root,src.replace(/^\/static\//,""))).size>0,"Missing or empty landing asset: "+src);
+ }
+ assert.doesNotMatch(landing,/id="loginform"|data-act="demo:|type="password"|QA farmer|Rice &lt;unsafe&gt;|Synthetic contact/);
+ assert.deepEqual(h.requests.map(r=>[r.method,r.endpoint]),[["GET","/config"]]);
+ assert.equal(h.storage.has("agri_token"),false);
+ assert.equal(h.run("user"),null);
+ const signIn=await h.navigate("#/sign-in");
+ assert.match(signIn,/Sign in/);
+ assert.match(signIn,/id="loginform"/);
+ assert.match(signIn,/href="#\/landing"/);
+ assert.equal(h.run("user"),null);
+ assert.deepEqual(h.requests.map(r=>r.endpoint),["/config"]);
+ const recovery=await h.navigate("#/password-reset");
+ assert.match(recovery,/Self-service password reset is not connected/);
+ assert.doesNotMatch(recovery,/id="loginform"/);
+ const home=await h.navigate("#/landing");
+ assert.match(home,/Supply Chain Management System/);
+ assert.doesNotMatch(home,/id="loginform"|data-act="demo:/);
+ assert.deepEqual(h.requests.map(r=>r.endpoint),["/config"]);
+ // Public marketing content is not dependent on live database configuration.
+ const unavailable=await harness("farmer",{hash:"",bootstrapOnly:true,failConfig:true});
+ assert.match(unavailable.run("app.innerHTML"),/Supply Chain Management System/);
+ const unavailableSignIn=await unavailable.navigate("#/sign-in");
+ assert.match(unavailableSignIn,/configuration could not be loaded/);
+ assert.doesNotMatch(unavailableSignIn,/data-act="demo:/);
+});
+
+test("public routes neither bypass sign-in nor replace an authenticated role workspace",async()=>{
+ const denied=await harness("farmer",{hash:"#/inventory",bootstrapOnly:true,demo:false});
+ assert.match(denied.run("app.innerHTML"),/id="loginform"/);
+ assert.doesNotMatch(denied.run("app.innerHTML"),/data-act="demo:/);
+ assert.deepEqual(denied.requests.map(r=>r.endpoint),["/config"]);
+ const existing=await harness("farmer",{hash:"#/product-detail/101",bootstrapOnly:true,session:"fixture-existing"});
+ assert.equal(existing.run("user.role"),"farmer");
+ assert.equal(existing.run("page"),"Product detail");
+ assert.equal(existing.run("state.farmer.productId"),101);
+ assert.ok(existing.requests.some(r=>r.endpoint==="/listings"));
+ assert.ok(existing.requests.some(r=>r.endpoint==="/me"&&r.headers.Authorization==="Bearer fixture-existing"));
+ const active=await harness("manager",{hash:"",bootstrapOnly:true,session:"fixture-existing"});
+ assert.equal(active.run("user.role"),"manager");
+ assert.equal(active.run("page"),"Overview");
+ assert.doesNotMatch(active.run("app.innerHTML"),/landing-module|id="loginform"/);
+ const returned=await active.navigate("#/landing");
+ assert.doesNotMatch(returned,/landing-module|id="loginform"/);
+ assert.equal(active.run("user.role"),"manager");
+});
 test("index registers the shared shell and all frontend modules",()=>{
  for(const name of required)assert.ok(scripts.includes(name),"Missing script: "+name);
  assert.equal(new Set(scripts).size,scripts.length,"Duplicate script asset");
@@ -552,6 +628,10 @@ test("shared sign-in serializes credentials and demo requests and keeps recovery
  assert.equal(h.run("!!authFlight"),true);
  await h.run('action("demo:manager")');
  await h.run('commonAction("forgot-password")');
+ const pendingNavigation=await h.navigate("#/landing");
+ assert.match(pendingNavigation,/id="loginform"/);
+ assert.doesNotMatch(pendingNavigation,/landing-module/);
+ assert.equal(h.run("location.hash"),"#/sign-in");
  assert.equal(h.requests.filter(r=>r.endpoint==="/auth/demo-sign-in").length,0);
  assert.doesNotMatch(h.run("app.innerHTML"),/Self-service password reset/);
  h.fixture.releaseSignIn();await pending;
@@ -567,6 +647,14 @@ test("shared sign-in serializes credentials and demo requests and keeps recovery
  assert.equal(h.storage.has("agri_token"),false);
  await h.run('commonAction("forgot-password")');
  assert.match(h.run("app.innerHTML"),/Self-service password reset is not connected/);
+ await h.run('commonAction("back-sign-in")');
+ h.fixture.invalidCredentials=false;h.fixture.failMe=true;
+ await h.run('runSignIn("/auth/sign-in",{email:"qa@example.invalid",password:"synthetic-only"})');
+ assert.equal(h.run("user"),null);
+ assert.equal(h.storage.has("agri_token"),false);
+ assert.equal(h.run("location.hash"),"#/sign-in");
+ assert.match(h.run("app.innerHTML"),/id="loginform"/);
+ assert.equal(h.run('document.querySelector("#loginerror").textContent'),"Identity unavailable");
 });
 test("inbox ignores obsolete loads and only confirms mark-read after server response",async()=>{
  const h=await harness("farmer");

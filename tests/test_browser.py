@@ -86,7 +86,7 @@ class BrowserAcceptance(unittest.TestCase):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
-        page.goto(self.url)
+        page.goto(self.url + "/#/sign-in")
         self.expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
         self.no_page_overflow(page)
         page.locator(f'[data-act="demo:{role}"]').click()
@@ -998,7 +998,7 @@ class BrowserAcceptance(unittest.TestCase):
             errors = []
             p.on("pageerror", lambda error: errors.append(str(error)))
             self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
-            p.goto(self.url)
+            p.goto(self.url + "/#/sign-in")
             self.expect(p.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
             self.no_page_overflow(p)
             return p
@@ -1753,7 +1753,7 @@ class BrowserAcceptance(unittest.TestCase):
             errors = []
             p.on("pageerror", lambda error: errors.append(str(error)))
             self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
-            p.goto(self.url)
+            p.goto(self.url + "/#/sign-in")
             self.expect(p.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
             p.get_by_label("Email address").fill(email)
             p.locator('#loginform input[name="password"]').fill(credential)
@@ -2109,6 +2109,158 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(mobile.locator('[data-act="nav:Orders"]')).to_have_attribute("aria-current", "page")
         self.assertNotEqual(page.evaluate("location.hash"), route)
 
+    def test_public_landing_navigation_assets_and_role_entry(self):
+        """Public information only, real local assets and authenticated entry."""
+        page = self.browser.new_page(viewport={"width": 1440, "height": 900})
+        self.addCleanup(page.close)
+        errors, api_requests = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
+
+        def track(request):
+            path = urlsplit(request.url).path
+            if path.startswith("/api/v1/"):
+                api_requests.append((request.method, path, request.headers.get("authorization")))
+
+        page.on("request", track)
+        page.goto(self.url)
+        heading = page.get_by_role("heading", name="Supply Chain Management System", exact=True)
+        modules_heading = page.get_by_role("heading", name="Ten modules, one connected supply chain", exact=True)
+        main = page.get_by_role("main")
+        self.expect(main).to_have_count(1)
+        self.expect(heading).to_be_visible()
+        self.expect(main.get_by_role("heading", level=1)).to_have_count(1)
+        self.expect(modules_heading).to_be_visible()
+        self.expect(page.locator(".landing-module")).to_have_count(10)
+        self.expect(page.locator(".landing-step")).to_have_count(5)
+        self.expect(page.locator(".landing-benefit")).to_have_count(6)
+        forecast = page.locator(".landing-module").filter(has_text="Demand Forecasting")
+        self.expect(forecast).to_have_count(1)
+        self.expect(forecast).to_contain_text("Planned")
+        self.expect(page.locator('input[name="password"], [data-act^="demo:"], #loginform')).to_have_count(0)
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('agri_token')"))
+
+        # The original hero, logo and icon assets must all originate from the
+        # loopback app, not expired temporary URLs or broken placeholders.
+        images = page.locator(".landing-hero-image, .landing-icon img, .landing-brand img")
+        self.assertGreaterEqual(images.count(), 18)
+        page.wait_for_function("""() => {
+          const images = [...document.querySelectorAll(
+            '.landing-hero-image, .landing-icon img, .landing-brand img')];
+          return images.length >= 18 && images.every(image =>
+            image instanceof HTMLImageElement && image.complete &&
+            image.naturalWidth > 0 && image.naturalHeight > 0 &&
+            new URL(image.src).origin === location.origin);
+        }""")
+        hero = page.locator(".landing-hero-image")
+        self.assertEqual(hero.evaluate("(el) => getComputedStyle(el).objectFit"), "cover")
+        self.assertEqual(hero.evaluate("(el) => [el.naturalWidth, el.naturalHeight]"), [1440, 591])
+        # Match the draft's 22px glyphs in 44px tiles without distorting the
+        # original SVG sources. Every rendered icon occupies its designated slot.
+        logo = page.locator(".landing-brand img")
+        bounds, tile = logo.bounding_box(), logo.locator("..").bounding_box()
+        self.assertAlmostEqual(bounds["width"], 27, delta=1)
+        self.assertAlmostEqual(bounds["height"], 27, delta=1)
+        self.assertAlmostEqual(tile["width"], 40, delta=1)
+        self.assertAlmostEqual(tile["height"], 40, delta=1)
+        hero_box = page.locator(".landing-hero").bounding_box()
+        image_box = hero.bounding_box()
+        self.assertAlmostEqual(hero_box["height"], image_box["height"], delta=1)
+        self.assertAlmostEqual(hero_box["width"], image_box["width"], delta=1)
+        self.assertAlmostEqual(float(hero.evaluate("(el) => getComputedStyle(el).opacity")), .2)
+        icons = page.locator(".landing-icon img")
+        self.assertEqual(icons.count(), 16)
+        expected_icons = ["shield", "tag", "package", "users", "clip", "cart",
+                          "trend", "truck", "bell", "chart", "package", "bell",
+                          "clip", "trend", "users", "chart"]
+        self.assertEqual([urlsplit(icon.get_attribute("src")).path for icon in icons.all()],
+                         [f"/static/landing-{name}.svg" for name in expected_icons])
+        for icon in icons.all():
+            bounds, tile = icon.bounding_box(), icon.locator("..").bounding_box()
+            self.assertAlmostEqual(bounds["width"], 22, delta=1)
+            self.assertAlmostEqual(bounds["height"], 22, delta=1)
+            self.assertAlmostEqual(tile["width"], 44, delta=1)
+            self.assertAlmostEqual(tile["height"], 44, delta=1)
+            self.assertAlmostEqual(bounds["x"] + bounds["width"] / 2,
+                                   tile["x"] + tile["width"] / 2, delta=1)
+            self.assertAlmostEqual(bounds["y"] + bounds["height"] / 2,
+                                   tile["y"] + tile["height"] / 2, delta=1)
+        for width, height in ((1440, 900), (1024, 768), (768, 900), (390, 844), (360, 640)):
+            with self.subTest(width=width, height=height):
+                page.set_viewport_size({"width": width, "height": height})
+                self.expect(heading).to_be_visible()
+                for label in ("Modules", "How it works", "Benefits"):
+                    self.expect(page.get_by_role("navigation").get_by_role("link", name=label, exact=True)).to_be_visible()
+                self.no_page_overflow(page)
+
+        # The actual links are usable on both desktop and narrow screens;
+        # they stay within this public page rather than simulating a login.
+        page.set_viewport_size({"width": 1440, "height": 900})
+        nav = page.get_by_role("navigation")
+        section_links = (
+            ("Modules", modules_heading),
+            ("How it works", page.get_by_role("heading", name="From stock update to delivery, in five steps", exact=True)),
+            ("Benefits", page.get_by_role("heading", name="Built to keep farmers supplied and managers informed", exact=True)),
+        )
+        for label, target in section_links:
+            link = nav.get_by_role("link", name=label, exact=True)
+            self.expect(link).to_be_visible()
+            href = link.get_attribute("href")
+            self.assertTrue(href and href.startswith("#") and href != "#/sign-in")
+            link.click()
+            self.expect(target).to_be_in_viewport()
+            self.assertEqual(page.evaluate("location.hash"), href)
+        page.reload()
+        self.expect(heading).to_be_visible()
+        self.expect(section_links[-1][1]).to_be_in_viewport()
+
+        # Every draft entry action opens the genuine shared sign-in, and
+        # browser Back returns to public content with no authenticated data.
+        signins = page.locator('a[href="#/sign-in"]')
+        self.assertGreaterEqual(signins.count(), 4)
+        for index in range(4):
+            signins.nth(index).click()
+            self.expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+            self.assertEqual(page.evaluate("location.hash"), "#/sign-in")
+            self.expect(page.locator("#loginform")).to_be_visible()
+            page.go_back()
+            self.expect(heading).to_be_visible()
+        signins.first.click()
+        page.reload()
+        self.expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        page.get_by_role("link", name="Back to home", exact=True).click()
+        self.expect(heading).to_be_visible()
+        self.assertEqual(page.evaluate("location.hash"), "#/landing")
+
+        # Guessing a private route cannot create a session or issue protected
+        # API reads. The existing sign-in remains the gate for workspace data.
+        page.goto(self.url + "/#/inventory")
+        self.expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        self.expect(page.locator("#main")).to_have_count(0)
+        page.get_by_role("link", name="Back to home", exact=True).click()
+        self.expect(heading).to_be_visible()
+        self.assertTrue(api_requests, "Expected the initial application configuration request")
+        self.assertTrue(all(method == "GET" and path == "/api/v1/config" and bearer is None
+                            for method, path, bearer in api_requests),
+                        f"Unexpected unauthenticated requests: {api_requests}")
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('agri_token')"))
+
+        # Local fixture sign-in still goes through the real auth flow and
+        # role-specific route instead of the prototype's hardwired dashboard.
+        page.set_viewport_size({"width": 390, "height": 844})
+        signins.first.click()
+        self.expect(page.locator("#loginform")).to_be_visible()
+        page.locator('[data-act="demo:farmer"]').click()
+        self.ready(page, "Browse farm supplies")
+        self.expect(page.locator(".farmer-bottom-nav")).to_be_visible()
+        self.assertEqual(page.evaluate("location.hash"), "#/browse")
+        page.reload()
+        self.ready(page, "Browse farm supplies")
+        self.go(page, "Account", 390)
+        page.get_by_role("button", name="Sign out", exact=True).click()
+        self.expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
+        self.assertIsNone(page.evaluate("sessionStorage.getItem('agri_token')"))
+
     def test_login_and_recovery_responsive_layout(self):
         """Real assets, desktop split, mobile-first form and honest recovery."""
         page = self.browser.new_page(viewport={"width": 1440, "height": 900})
@@ -2116,7 +2268,7 @@ class BrowserAcceptance(unittest.TestCase):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
-        page.goto(self.url)
+        page.goto(self.url + "/#/sign-in")
         main = page.locator("#loginMain")
         art = page.locator(".login-art")
         photo = art.locator(".login-photo")
@@ -2210,7 +2362,7 @@ class BrowserAcceptance(unittest.TestCase):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
-        page.goto(self.url)
+        page.goto(self.url + "/#/sign-in")
         self.expect(page.get_by_role("heading", name="Sign in", exact=True)).to_be_visible()
         email = page.get_by_label("Email address", exact=True)
         password = page.locator('#loginform input[name="password"]')
