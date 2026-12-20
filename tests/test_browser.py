@@ -304,6 +304,302 @@ class BrowserAcceptance(unittest.TestCase):
         finally:
             staff.unroute(pattern, empty_stock)
 
+    def test_product_catalog_filters_scope_and_deactivation_confirmation(self):
+        # Read and update only isolated SQLite fixtures in the disposable
+        # browser server. Distinct prices one centavo apart catch rounding,
+        # while reserved quantities distinguish available from on-hand stock.
+        prefix = "QA-CAT-" + secrets.token_hex(4)
+        seed_category = prefix + " Seeds"
+        tool_category = prefix + " Tools"
+        fixtures = (
+            # label, store, category, unit, cents, on_hand, reserved, threshold, active
+            ("Healthy", 1, seed_category, "QA pack", 12344, 9, 1, 3, 1),
+            ("Low", 1, seed_category, "QA pack", 12345, 7, 4, 3, 1),
+            ("Zero", 1, tool_category, "QA unit", 12346, 5, 5, 3, 1),
+            ("Inactive", 1, tool_category, "QA unit", 12345, 8, 0, 3, 0),
+            ("Free", 1, tool_category, "QA unit", 0, 5, 0, 3, 1),
+            ("Foreign", 2, prefix + " Foreign", "QA pack", 12345, 9, 0, 3, 1),
+        )
+        ids = {}
+        with sqlite3.connect(self.fixture_db) as db:
+            for label, store, category, unit, price, on_hand, reserved, threshold, active in fixtures:
+                ids[label] = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,"
+                    "reserved,threshold,active) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (store, f"{prefix}-{label}", f"{prefix} {label}", category, unit,
+                     price, on_hand, reserved, threshold, active),
+                ).lastrowid
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("DELETE FROM audit WHERE entity='Listing' AND ref=?", (ids["Low"],))
+                db.execute("DELETE FROM listings WHERE sku LIKE ?", (prefix + "-%",))
+        self.addCleanup(remove_fixtures)
+
+        with sqlite3.connect(self.fixture_db) as db:
+            db.row_factory = sqlite3.Row
+            scoped = [dict(r) for r in db.execute(
+                "SELECT *,on_hand-reserved AS available FROM listings WHERE store_id=1")]
+            foreign = dict(db.execute(
+                "SELECT *,on_hand-reserved AS available FROM listings WHERE id=?",
+                (ids["Foreign"],)).fetchone())
+        scoped_ids = {r["id"] for r in scoped}
+        active_ids = {r["id"] for r in scoped if r["active"] == 1}
+        categories = {r["category"] for r in scoped}
+
+        manager = self.start_role("manager", 1024)
+        self.go(manager, "Catalog", 1024)
+        self.ready(manager, "Product catalog")
+        directory = manager.locator('[data-mg-table="catalog"]')
+        filters = manager.locator('[data-mg-filter="catalog"]')
+        results = manager.locator('[data-mg-count="catalog"]')
+
+        def metric(label):
+            return manager.locator(".mg-catalog-overview .mg-stat").filter(
+                has=manager.get_by_text(re.compile("^" + re.escape(label) + "$", re.I), exact=True)
+            ).locator("strong")
+
+        def row_ids():
+            return directory.locator('[data-act^="mg-listing:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))")
+
+        def row(label):
+            return directory.locator("tbody tr").filter(
+                has=manager.locator(f'[data-act="mg-listing:{ids[label]}"]'))
+    
+        def clear():
+            filters.get_by_role("button", name="Clear filters", exact=True).click()
+            for name in ("q", "category", "unit", "status", "sort", "min_price", "max_price", "active"):
+                self.expect(filters.locator(f'[name="{name}"]')).to_have_value("")
+            self.assertEqual(set(row_ids()), scoped_ids)
+
+        self.expect(manager.locator(".mg-catalog-overview .mg-stat")).to_have_count(4)
+        self.expect(metric("Total products")).to_have_text(f"{len(scoped_ids):,}")
+        self.expect(metric("Categories")).to_have_text(f"{len(categories):,}")
+        self.expect(metric("Suppliers linked")).to_have_text("Unavailable")
+        self.expect(metric("Added this month")).to_have_text("Unavailable")
+        self.expect(directory.get_by_role("columnheader")).to_have_text([
+            "SKU", "Product", "Category", "Unit / pack", "Selling price", "On hand",
+            "Reserved", "Available", "Reorder level", "Listing status", "Stock status", "Action",
+        ])
+        self.assertEqual(set(row_ids()), scoped_ids)
+        self.expect(manager.locator("#main")).not_to_contain_text(f"{prefix} Foreign")
+        self.expect(row("Low").get_by_role("cell").nth(0)).to_have_text(prefix + "-Low")
+        self.expect(row("Low").get_by_role("cell").nth(1)).to_have_text(prefix + " Low")
+        self.expect(row("Low").get_by_role("cell").nth(2)).to_have_text(seed_category)
+        self.expect(row("Low").get_by_role("cell").nth(3)).to_have_text("QA pack")
+        self.expect(row("Low").get_by_role("cell").nth(4)).to_contain_text("123.45")
+        for column, value in ((5, "7"), (6, "4"), (7, "3"), (8, "3")):
+            self.expect(row("Low").get_by_role("cell").nth(column)).to_have_text(value)
+        self.expect(row("Low").get_by_role("cell").nth(9)).to_have_text("Active")
+        self.expect(row("Low").get_by_role("cell").nth(10)).to_have_text("Low stock")
+        self.expect(row("Zero").get_by_role("cell").nth(10)).to_have_text("Out of stock")
+        self.expect(row("Healthy").get_by_role("cell").nth(10)).to_have_text("In stock")
+        self.expect(row("Inactive").get_by_role("cell").nth(9)).to_have_text("Inactive")
+        self.expect(row("Inactive").get_by_role("cell").nth(10)).to_have_text("Not monitored")
+
+        # All filters are conjunctive, exact-centavo inclusive, and remain
+        # server-snapshot read-only. The summary cards remain store-wide.
+        query = filters.locator('[name="q"]')
+        min_price = filters.locator('[name="min_price"]')
+        max_price = filters.locator('[name="max_price"]')
+        active = filters.locator('[name="active"]')
+        status = filters.locator('[name="status"]')
+        category = filters.locator('[name="category"]')
+        unit = filters.locator('[name="unit"]')
+        sort = filters.locator('[name="sort"]')
+        query.fill(prefix)
+        self.assertEqual(set(row_ids()), {ids[x] for x in ("Healthy", "Low", "Zero", "Inactive", "Free")})
+        min_price.fill("123.45")
+        max_price.fill("123.45")
+        self.assertEqual(set(row_ids()), {ids["Low"], ids["Inactive"]})
+        active.select_option(value="1")
+        self.assertEqual(row_ids(), [ids["Low"]])
+        category.select_option(value=seed_category)
+        unit.select_option(value="QA pack")
+        status.select_option(value="Low stock")
+        self.assertEqual(row_ids(), [ids["Low"]])
+        category.select_option(value=tool_category)
+        self.expect(directory).to_contain_text("No matching listings.")
+        self.expect(directory).not_to_contain_text("No product listings yet.")
+        self.assertEqual(row_ids(), [])
+        self.expect(metric("Total products")).to_have_text(f"{len(scoped_ids):,}")
+        clear()
+
+        query.fill(prefix)
+        max_price.fill("0.00")
+        self.assertEqual(row_ids(), [ids["Free"]])
+        max_price.fill("")
+        min_price.fill("123.44")
+        max_price.fill("123.46")
+        sort.select_option(value="price-up")
+        prices = directory.locator("tbody tr").evaluate_all(
+            "(rows) => rows.map(r => r.cells[4].textContent.replace(/[^0-9.]/g, ''))")
+        self.assertEqual(prices, ["123.44", "123.45", "123.45", "123.46"])
+        sort.select_option(value="price-down")
+        prices = directory.locator("tbody tr").evaluate_all(
+            "(rows) => rows.map(r => r.cells[4].textContent.replace(/[^0-9.]/g, ''))")
+        self.assertEqual(prices, ["123.46", "123.45", "123.45", "123.44"])
+        active.select_option(value="0")
+        self.assertEqual(row_ids(), [ids["Inactive"]])
+
+        # A malformed range is not a successful empty search. The table
+        # withholds actions until a valid range or Clear filters is applied.
+        for invalid_min, invalid_max in (("-1", ""), ("1e2", ""), ("123.456", ""),
+                                         ("9999999999999999999999", ""), ("123.46", "123.45")):
+            min_price.fill(invalid_min)
+            max_price.fill(invalid_max)
+            self.expect(manager.locator("#main")).to_contain_text(
+                "Enter valid PHP prices with at most two decimal places, and a minimum no greater than the maximum.")
+            self.expect(results).to_have_text("Invalid price range")
+            self.assertEqual(row_ids(), [])
+            self.expect(directory.locator('[data-act^="edit:"]')).to_have_count(0)
+            self.expect(directory).not_to_contain_text("No matching listings.")
+        clear()
+        for width in (390, 768, 1024, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(manager)
+
+        # Only synthetic loopback interception; the foreign record is an
+        # actual adjacent-store SQLite row. Reject the entire snapshot and
+        # retry against the real scoped endpoint, for catalog and detail.
+        pattern = "**/api/v1/inventory"
+        def invalid_scope(route):
+            route.fulfill(json=[*route.fetch().json(), foreign])
+        manager.set_viewport_size({"width": 390, "height": 900})
+        manager.route(pattern, invalid_scope)
+        try:
+            manager.reload()
+            self.expect(manager.locator("#main .workspace-error")).to_contain_text("Inventory data unavailable")
+            self.expect(manager.locator("#main")).not_to_contain_text(prefix + " Foreign")
+            self.expect(manager.locator("#main")).not_to_contain_text("No product listings yet.")
+            self.expect(manager.locator(".mg-catalog-overview")).to_have_count(0)
+            self.assertEqual(row_ids(), [])
+            self.no_page_overflow(manager)
+        finally:
+            manager.unroute(pattern, invalid_scope)
+        manager.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(manager, "Product catalog")
+        self.assertEqual(set(row_ids()), scoped_ids)
+
+        def empty_catalog(route):
+            route.fulfill(json=[])
+        manager.route(pattern, empty_catalog)
+        try:
+            manager.reload()
+            self.ready(manager, "Product catalog")
+            self.expect(directory).to_contain_text("No product listings yet.")
+            self.expect(directory).not_to_contain_text("No matching listings.")
+            self.expect(metric("Total products")).to_have_text("0")
+            self.expect(metric("Categories")).to_have_text("0")
+            self.expect(metric("Suppliers linked")).to_have_text("Unavailable")
+        finally:
+            manager.unroute(pattern, empty_catalog)
+        manager.reload()
+        self.ready(manager, "Product catalog")
+        self.assertEqual(set(row_ids()), scoped_ids)
+
+        manager.route(pattern, invalid_scope)
+        try:
+            manager.locator(f'[data-act="mg-listing:{ids["Low"]}"]').click()
+            self.expect(manager.locator("#main .workspace-error")).to_contain_text("Inventory data unavailable")
+            self.expect(manager.locator("#main .mg-details")).to_have_count(0)
+            self.expect(manager.get_by_role("button", name="Edit listing", exact=True)).to_have_count(0)
+        finally:
+            manager.unroute(pattern, invalid_scope)
+        manager.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(manager, prefix + " Low")
+
+        # Ensure a farmer can find the eligible listing before deactivation.
+        farmer = self.start_role("farmer", 390)
+        farmer.locator("#farmerSearch").fill(prefix + "-Low")
+        self.expect(farmer.locator("#farmerCount")).to_have_text("1 products found")
+
+        # The edit form also rejects an invalid snapshot before exposing
+        # editable fields, and retries the same selected record safely.
+        manager.route(pattern, invalid_scope)
+        try:
+            manager.get_by_role("button", name="Edit listing", exact=True).click()
+            self.expect(manager.locator("#main .workspace-error")).to_contain_text("Inventory data unavailable")
+            self.expect(manager.locator("#mg-listing-form")).to_have_count(0)
+        finally:
+            manager.unroute(pattern, invalid_scope)
+        manager.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(manager, "Edit listing")
+        form = manager.locator("#mg-listing-form")
+        registration = form.locator('select[name="active"]')
+        confirm = form.locator('input[name="confirm_inactive"]')
+        save = form.get_by_role("button", name="Save changes", exact=True)
+        self.expect(registration).to_have_value("1")
+        self.expect(confirm).to_be_hidden()
+        registration.select_option(value="0")
+        self.expect(confirm).to_be_visible()
+        self.expect(confirm).to_have_attribute("required", "")
+        self.expect(form).to_contain_text("deactivating this listing prevents new orders and keeps existing order and stock history.")
+        self.expect(confirm).not_to_be_checked()
+        confirm.check()
+        registration.select_option(value="1")
+        self.expect(confirm).to_be_hidden()
+        registration.select_option(value="0")
+        self.expect(confirm).not_to_be_checked()
+        self.no_page_overflow(manager)
+
+        patch_pattern = f"**/api/v1/listings/{ids['Low']}"
+        patches = []
+        def observe_patch(route):
+            if route.request.method == "PATCH":
+                patches.append(route.request.post_data_json)
+            route.continue_()
+        manager.route(patch_pattern, observe_patch)
+        try:
+            if save.is_enabled():
+                save.click()
+            self.ready(manager, "Edit listing")
+            self.assertEqual(patches, [])
+            with sqlite3.connect(self.fixture_db) as db:
+                self.assertEqual(db.execute("SELECT active FROM listings WHERE id=?", (ids["Low"],)).fetchone()[0], 1)
+            confirm.check()
+            save.click()
+            self.ready(manager, prefix + " Low")
+            self.assertEqual(patches, [{"price": 12345, "threshold": 3, "active": 0}])
+        finally:
+            manager.unroute(patch_pattern, observe_patch)
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute(
+                "SELECT active,price,on_hand,reserved,threshold FROM listings WHERE id=?",
+                (ids["Low"],)).fetchone(), (0, 12345, 7, 4, 3))
+        self.expect(manager.locator(".mg-details")).to_contain_text("Inactive")
+        farmer.reload()
+        self.ready(farmer)
+        farmer.locator("#farmerSearch").fill(prefix + "-Low")
+        self.expect(farmer.locator("#farmerCount")).to_have_text("0 products found")
+
+        self.go(manager, "Catalog", 390)
+        self.expect(row("Low").get_by_role("cell").nth(9)).to_have_text("Inactive")
+        self.expect(metric("Total products")).to_have_text(f"{len(scoped_ids):,}")
+        self.expect(manager.locator(".mg-catalog-overview")).to_contain_text(f"{len(active_ids)-1:,} active")
+
+        # Catalog navigation and write forms are manager-only; staff retain
+        # authorized inventory/detail visibility without mutation controls.
+        staff = self.start_role("staff", 390)
+        self.expect(staff.locator('#sidebar [data-act="nav:Catalog"]')).to_have_count(0)
+        staff.goto(self.url + "/#/catalog")
+        staff.reload()
+        self.ready(staff)
+        self.expect(staff.locator('[data-mg-table="catalog"]')).to_have_count(0)
+        self.expect(staff.get_by_role("button", name="Add listing", exact=True)).to_have_count(0)
+        staff.goto(self.url + f"/#/listing-form/{ids['Low']}")
+        staff.reload()
+        self.ready(staff)
+        self.expect(staff.locator("#mg-listing-form")).to_have_count(0)
+        staff.goto(self.url + f"/#/inventory-detail/{ids['Low']}")
+        staff.reload()
+        self.ready(staff, prefix + " Low")
+        self.expect(staff.locator(".mg-details")).to_contain_text(prefix + "-Low")
+        self.expect(staff.get_by_role("button", name="Edit listing", exact=True)).to_have_count(0)
+        self.expect(staff.get_by_role("button", name="Adjust stock", exact=True)).to_have_count(0)
+
     def test_manager_catalog_stock_and_farmer_price_snapshot(self):
         manager = self.start_role("manager", 1024)
         self.go(manager, "Catalog", 1024)

@@ -1611,3 +1611,237 @@ test("supplier detail keeps contact and edit available during PO outage; invalid
   assert.ok(other.requests.every(r=>r.endpoint!=="/suppliers"));
  }
 });
+
+// Product S02/S03: list counters describe the store snapshot, never sample
+// products, inferred supplier relationships or fabricated creation dates.
+const catalogRows=[
+ {...product},
+ {...stockList[1],price:12501},
+ {...stockList[2],price:50},
+ {...stockList[3],price:0,category:"Retired <unsafe>",unit:"kg"},
+ {...product,id:105,sku:"HIST-5",name:"Historical price boundary",category:"Tools",unit:"pc",price:250000,on_hand:7,reserved:1,available:6}
+];
+const catalogActionIds=html=>[...html.matchAll(/data-act="mg-listing:(\d+)"/g)].map(m=>Number(m[1]));
+const catalogRow=(html,id)=>[...html.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(m=>m[0]).find(row=>row.includes('data-act="mg-listing:'+id+'"'));
+const catalogCells=(html,id)=>[...catalogRow(html,id).matchAll(/<td(?:\s[^>]*)?>([\s\S]*?)<\/td>/g)].map(m=>m[1].replace(/<[^>]+>/g,"").trim());
+function catalogMetric(html,label,value){
+ assert.match(html,new RegExp("<span[^>]*>\\s*"+label+"\\s*<\\/span>\\s*<strong[^>]*>\\s*"+value+"\\s*<\\/strong>","i"));
+}
+function catalogFilters(h,values){
+ h.context.catalogFilterFixture=values;
+ h.run('managementState().filters.catalog={...catalogFilterFixture}');
+}
+test("catalog metrics and explicit listing/stock columns use only verified store rows",async()=>{
+ const h=await harness("manager");h.fixture.dashboardInventory=catalogRows;
+ const markup=await h.render("Catalog");
+ assert.match(markup,/<h1[^>]*>Product catalog<\/h1>/);
+ assert.match(markup,/mg-catalog-overview/);
+ for(const [label,value] of [["Total products",5],["Categories",3],["Suppliers linked","Unavailable"],["Added this month","Unavailable"]])catalogMetric(markup,label,value);
+ const headers=[...markup.matchAll(/<th scope="col">([^<]+)<\/th>/g)].map(m=>m[1]);
+ assert.deepEqual(headers,["SKU","Product","Category","Unit / pack","Selling price","On hand","Reserved","Available","Reorder level","Listing status","Stock status","Action"]);
+ assert.deepEqual(catalogActionIds(markup).sort((a,b)=>a-b),[101,102,103,104,105]);
+ assert.deepEqual(catalogCells(markup,101).slice(0,4),["SEED-1","Rice &lt;unsafe&gt;","Seeds","bag"]);
+ assert.deepEqual(catalogCells(markup,101).slice(5,11),["5","2","3","4","Active","Low stock"]);
+ assert.match(catalogRow(markup,102),/In stock/);
+ assert.match(catalogRow(markup,103),/Out of stock/);
+ assert.deepEqual(catalogCells(markup,104).slice(9,11),["Inactive","Not monitored"]);
+ assert.match(catalogRow(markup,104),/Retired &lt;unsafe&gt;/);
+ assert.match(markup,/data-act="newlisting"/);
+ for(const id of [101,102,103,104,105])assert.match(catalogRow(markup,id),new RegExp('data-act="edit:'+id+'"'));
+ for(const field of ["q","category","unit","min_price","max_price","active","status","sort"])assert.match(markup,new RegExp('name="'+field+'"'));
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+ assert.ok(h.requests.filter(r=>r.endpoint==="/inventory").every(r=>!Object.hasOwn(r.query,"store_id")));
+ assert.ok(!h.requests.some(r=>r.endpoint==="/suppliers"),"Missing supplier-to-listing relationships must not be inferred from a directory fetch");
+});
+
+test("catalog exact inclusive PHP price ranges compose with search, category, unit, status and sorting",async()=>{
+ const h=await harness("manager");h.fixture.dashboardInventory=catalogRows;
+ const apply=async(values,ids)=>{
+  catalogFilters(h,values);
+  const markup=await h.render("Catalog");
+  assert.deepEqual(catalogActionIds(markup),ids);
+  catalogMetric(markup,"Total products",5);catalogMetric(markup,"Categories",3);
+  return markup;
+ };
+ await apply({min_price:"125.00",max_price:"125.01",sort:"price-up"},[101,102]);
+ await apply({min_price:"125.00",max_price:"125.01",sort:"price-down"},[102,101]);
+ await apply({min_price:"125.01",max_price:"125.01"},[102]);
+ await apply({min_price:"0.50",max_price:"0.50"},[103]);
+ await apply({max_price:"0"},[104]);
+ await apply({min_price:"125.01",sort:"price-up"},[102,105]);
+ await apply({q:"Healthy",category:"Tools",unit:"pc",min_price:"125",max_price:"2500",active:"1",status:"In stock",sort:"price-up"},[102]);
+ await apply({q:"SEED",category:"Seeds",unit:"bag",min_price:"0",max_price:"125",active:"1",status:"Low stock"},[101]);
+ await apply({active:"0",max_price:"0"},[104]);
+ await apply({status:"Inactive"},[104]);
+ await apply({active:"1",max_price:"0"},[]);
+ assert.match(h.context.lastMarkup,/No matching listings\./);
+ await h.action("mg-clear:catalog");
+ assert.deepEqual(catalogActionIds(await h.render("Catalog")).sort((a,b)=>a-b),[101,102,103,104,105]);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("catalog invalid price inputs hide actionable rows and remain distinct from verified empty or filtered lists",async()=>{
+ const h=await harness("manager");h.fixture.dashboardInventory=catalogRows;
+ for(const filters of [
+  {min_price:"125.01",max_price:"125.00"},
+  {min_price:"0.001"},
+  {min_price:"1e2"},
+  {min_price:"-1"},
+  {max_price:"abc"},
+  {max_price:"90071992547409.92"},
+  {min_price:"1,250.00"},
+  {min_price:"<unsafe>"}
+ ]){
+  catalogFilters(h,filters);
+  const invalid=await h.render("Catalog");
+  assert.match(invalid,/Enter valid PHP prices with at most two decimal places, and a minimum no greater than the maximum\./);
+  assert.match(invalid,/Invalid price range/);
+  assert.doesNotMatch(invalid,/data-act="(?:mg-listing|edit):|No matching listings|No product listings yet/);
+  catalogMetric(invalid,"Total products",5);
+ }
+ catalogFilters(h,{q:"missing SKU",min_price:"0"});
+ const noMatch=await h.render("Catalog");
+ assert.match(noMatch,/No matching listings\./);
+ assert.doesNotMatch(noMatch,/Invalid price range|No product listings yet|data-act="mg-listing:/);
+ catalogFilters(h,{});
+ h.fixture.dashboardInventory=[];
+ const empty=await h.render("Catalog");
+ assert.match(empty,/No product listings yet\./);
+ assert.doesNotMatch(empty,/Invalid price range|No matching listings|data-act="mg-listing:/);
+ for(const label of ["Total products","Categories"])catalogMetric(empty,label,0);
+ for(const label of ["Suppliers linked","Added this month"])catalogMetric(empty,label,"Unavailable");
+});
+
+test("catalog direct detail and edit form reject invalid or foreign inventory snapshots; staff stay read-only",async()=>{
+ const h=await harness("manager");
+ assert.match(await h.action("mg-listing:101"),/Rice &lt;unsafe&gt;/);
+ assert.match(await h.action("edit:101"),/id="mg-listing-form"/);
+ for(const payload of [
+  [{...product,store_id:2,name:"Foreign private product"}],
+  [product,{...product,name:"Duplicate private product"}],
+  [{...product,price:-1}],
+  [{...product,available:6}]
+ ]){
+  h.fixture.dashboardInventory=payload;
+  for(const act of ["mg-listing:101","edit:101","newlisting"]){
+   await assert.rejects(h.action(act),/inventory data unavailable/i);
+  }
+ }
+ h.fixture.dashboardInventory=[product];
+ assert.match(await h.action("mg-listing:101"),/Rice &lt;unsafe&gt;/);
+ assert.match(await h.action("edit:101"),/id="mg-listing-form"/);
+ for(const role of ["staff","farmer","admin"]){
+  const other=await harness(role);
+  assert.equal(other.run('applyRoute("#/catalog")'),false);
+  assert.equal(other.run('applyRoute("#/listing-form/101")'),false);
+  await assert.rejects(other.action("nav:Catalog"),/unavailable|access|required|denied/i);
+  await assert.rejects(other.action("newlisting"),/Store manager access is required/i);
+  await assert.rejects(other.action("edit:101"),/Store manager access is required/i);
+  if(role==="staff"){
+   const inventory=await other.render("Inventory");
+   assert.doesNotMatch(inventory,/data-act="(?:edit:|newlisting|adjust:)/);
+   const detail=await other.action("mg-stock:101");
+   assert.match(detail,/Rice &lt;unsafe&gt;/);
+   assert.doesNotMatch(detail,/data-act="(?:edit:|newlisting|adjust:)/);
+  }
+ }
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("catalog active listing editor explains and explicitly acknowledges deactivation",async()=>{
+ const h=await harness("manager");
+ const editor=await h.action("edit:101");
+ assert.match(editor,/name="confirm_inactive"/);
+ assert.match(editor,/value="yes"/);
+ assert.match(editor,/new order|new purchase|farmer/i);
+ assert.match(editor,/histor|existing/i);
+ assert.match(editor,/name="active"/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("catalog live filter refresh removes previous rows on bad input and restores verified results",async()=>{
+ const h=await harness("manager");h.fixture.dashboardInventory=catalogRows;
+ await h.render("Catalog");
+ const table=()=>h.run('document.querySelector(\'[data-mg-table="catalog"]\').innerHTML');
+ const count=()=>h.run('document.querySelector(\'[data-mg-count="catalog"]\').textContent');
+ catalogFilters(h,{min_price:"125.00",max_price:"125.01",sort:"price-up"});
+ h.run('mgRefresh("catalog")');assert.deepEqual(catalogActionIds(table()),[101,102]);assert.match(count(),/2 records/);
+ catalogFilters(h,{min_price:"125.01",max_price:"125.00"});
+ h.run('mgRefresh("catalog")');assert.deepEqual(catalogActionIds(table()),[]);assert.match(count(),/Invalid price range/);
+ assert.match(table(),/Enter valid PHP prices/);
+ catalogFilters(h,{q:"missing SKU"});
+ h.run('mgRefresh("catalog")');assert.match(table(),/No matching listings\./);assert.match(count(),/0 records/);
+ catalogFilters(h,{});h.run('mgRefresh("catalog")');
+ assert.deepEqual(catalogActionIds(table()).sort((a,b)=>a-b),[101,102,103,104,105]);assert.match(count(),/5 records/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("listing deactivation is not sent without explicit acknowledgement even if native form validation passes",async()=>{
+ const h=await harness("manager");
+ await h.action("edit:101");
+ const events={},selectionEvents={},submitButton=node(),error=node(),confirmation=node(),checkbox=node(),selection=node();
+ const listingForm=form({name:product.name,sku:product.sku,category:product.category,unit:product.unit,price:"125.00",threshold:"4",active:"1"});
+ selection.value="1";selection.addEventListener=(type,fn)=>{selectionEvents[type]=fn};
+ checkbox.checked=false;checkbox.value="yes";checkbox.disabled=true;
+ confirmation.hidden=true;confirmation.querySelector=s=>s==='[name="confirm_inactive"]'?checkbox:null;
+ listingForm.elements=[selection,checkbox,submitButton];listingForm.isConnected=true;
+ listingForm.addEventListener=(type,fn)=>{events[type]=fn};
+ listingForm.querySelector=s=>({
+  '[name="active"]':selection,
+  "#mg-inactive-confirmation":confirmation,
+  'button[type="submit"]':submitButton,
+  "[data-mg-error]":error
+ })[s]||null;
+ const main={querySelector:s=>s==="#mg-listing-form"?listingForm:null,querySelectorAll:()=>[]};
+ const originalQuery=h.context.document.querySelector;
+ h.context.document.querySelector=s=>s==="#main"?main:originalQuery.call(h.context.document,s);
+ h.run("managementBind()");
+ assert.equal(confirmation.hidden,true);assert.equal(checkbox.disabled,true);
+ selection.value="0";listingForm._values.active="0";selectionEvents.change();
+ assert.equal(confirmation.hidden,false);assert.equal(checkbox.disabled,false);assert.equal(checkbox.required,true);
+ // The mocked reportValidity deliberately succeeds to exercise the explicit
+ // JavaScript guard as a second line of defence before a PATCH can be sent.
+ await events.submit({preventDefault(){}});
+ assert.match(error.textContent,/Confirm the deactivation impact/i);
+ assert.equal(h.requests.filter(r=>r.method==="PATCH").length,0);
+ assert.ok(!h.run("mgListingPending()"));
+ checkbox.checked=true;
+ selection.value="1";listingForm._values.active="1";selectionEvents.change();
+ assert.equal(confirmation.hidden,true);assert.equal(checkbox.disabled,true);assert.equal(checkbox.checked,false);
+ selection.value="0";listingForm._values.active="0";selectionEvents.change();
+ assert.equal(confirmation.hidden,false);assert.equal(checkbox.checked,false);
+ checkbox.checked=true;listingForm._values.confirm_inactive="yes";
+ // A stale form must never submit on another page.
+ h.run('page="Catalog"');await events.submit({preventDefault(){}});
+ assert.equal(h.requests.filter(r=>r.method==="PATCH").length,0);
+ h.run('page="Listing form"');
+ // The VM fixture intentionally fails unexpected mutation requests. A valid
+ // acknowledgement reaches the existing scoped endpoint exactly once and
+ // retains the uncertainty recovery state instead of inventing success.
+ await events.submit({preventDefault(){}});
+ const writes=h.requests.filter(r=>r.method==="PATCH");
+ assert.equal(writes.length,1);assert.equal(writes[0].endpoint,"/listings/101");
+ assert.deepEqual(JSON.parse(writes[0].body),{price:12500,threshold:4,active:0});
+ assert.match(h.context.lastMarkup,/Listing change not confirmed/);
+});
+
+test("catalog price display and range maintain adjacent centavos at the maximum safe value",async()=>{
+ const h=await harness("manager");
+ h.fixture.dashboardInventory=[
+  {...product,price:Number.MAX_SAFE_INTEGER},
+  {...product,id:106,sku:"ADJ-6",name:"One cent lower",price:Number.MAX_SAFE_INTEGER-1},
+  {...product,id:107,sku:"HALF-7",name:"Half peso",price:50},
+  {...product,id:108,sku:"TWELVE-8",name:"Twelve pesos",price:1200}
+ ];
+ catalogFilters(h,{min_price:"90071992547409.90",max_price:"90071992547409.91",sort:"price-up"});
+ let markup=await h.render("Catalog");
+ assert.deepEqual(catalogActionIds(markup),[106,101]);
+ assert.equal(catalogCells(markup,106)[4],"₱90,071,992,547,409.90");
+ assert.equal(catalogCells(markup,101)[4],"₱90,071,992,547,409.91");
+ catalogFilters(h,{min_price:"90071992547409.91",max_price:"90071992547409.91"});
+ markup=await h.render("Catalog");assert.deepEqual(catalogActionIds(markup),[101]);
+ catalogFilters(h,{min_price:".5",max_price:".5"});
+ markup=await h.render("Catalog");assert.deepEqual(catalogActionIds(markup),[107]);
+ catalogFilters(h,{min_price:"12.",max_price:"12."});
+ markup=await h.render("Catalog");assert.deepEqual(catalogActionIds(markup),[108]);
+});
