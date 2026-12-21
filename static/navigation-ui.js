@@ -8,7 +8,7 @@ function navParent(){
  if(["Checkout","Order confirmation"].includes(page))return "Cart";
  if(["Order detail","Order action"].includes(page))return "Orders";
  if(["Purchase order draft","Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page))return "Purchase orders";
- if(["Inventory detail","Stock adjustment"].includes(page))return state.management?.origin==="Stock alerts"?"Stock alerts":"Inventory";
+ if(["Inventory detail","Stock adjustment"].includes(page))return state.management?.origin==="Adjustment review"&&manager()?"Adjustment review":state.management?.origin==="Stock alerts"?"Stock alerts":"Inventory";
  if(["Listing detail","Listing form"].includes(page))return "Catalog";
  if(["Supplier detail","Supplier form"].includes(page))return "Suppliers";
  if(["Store detail","Store form","Store status"].includes(page))return "Stores";
@@ -23,7 +23,8 @@ function routePath(){
  else if(page==="Order confirmation")id=state.farmer?.confirmation?.id;
  else if(["Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page))id=state.procurementId;
  else if(["Inventory detail","Stock adjustment","Listing detail","Listing form","Supplier detail","Supplier form","Store detail","Store status","Account detail","Account status","Audit detail"].includes(page))id=state.management?.selected;
- return "#/"+routeSlug(page)+(Number.isSafeInteger(Number(id))&&Number(id)>0?"/"+Number(id):"");
+ const slug=page==="Inventory detail"&&manager()&&state.management?.origin==="Adjustment review"?"adjustment-ledger":routeSlug(page);
+ return "#/"+slug+(Number.isSafeInteger(Number(id))&&Number(id)>0?"/"+Number(id):"");
 }
 function applyRoute(hash){
  if(!user)return false;
@@ -43,6 +44,7 @@ function applyRoute(hash){
   if(slug==="purchase-order-draft"&&manager()){page="Purchase order draft";return true}
   if(["inventory-detail","stock-adjustment"].includes(slug)&&valid){const v=managementState();v.selected=id;v.origin="Inventory";page="Inventory detail";return true}
   if(manager()){
+   if(slug==="adjustment-ledger"&&valid){const v=managementState();v.selected=id;v.origin="Adjustment review";v.filters.movements={};page="Inventory detail";return true}
    if(["listing-detail","listing-form"].includes(slug)){if(valid){managementState().selected=id;page="Listing detail";return true}if(slug==="listing-form"){managementState().selected=null;page="Listing form";return true}}
    if(slug==="supplier-detail"&&valid){managementState().selected=id;page="Supplier detail";return true}
    if(slug==="supplier-form"){managementState().selected=valid?id:null;page=valid?"Supplier detail":"Supplier form";return true}

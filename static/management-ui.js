@@ -139,10 +139,13 @@ async function mgStockDetail(catalog=false){
  const actions=`<div class="actions">${catalog?mgListingAction(x,true):mgAdjustmentAction(x,true)}${btn(catalog?"View inventory":"View listing",(catalog?"mg-stock:":"mg-listing:")+x.id,"secondary")}</div>`;
  let movements=[],ledger="";
  if(!catalog){
-  movements=await api("/inventory/"+x.id+"/movements");if(!current())return null;m.movements=movements;const f=mgFilter("movements"),visible=mgMovementRows(movements,f);
+  m.movements=null;
+  movements=await api("/inventory/"+x.id+"/movements");if(!current())return null;
+  if(m.origin==="Adjustment review"&&!mgAdjustmentLedgerValid(movements,x.id))throw Error("The listing movement ledger could not be verified. Retry to load current movements.");
+  m.movements=movements;const f=mgFilter("movements"),visible=mgMovementRows(movements,f);
   ledger=`<section class="card mg-page"><div class="sectionhead"><h2>Stock movement ledger</h2><span class="pill">Read-only</span></div>${mgFilterBox("movements",mgSearch("Search source or reason","q",f.q)+select("Movement type","kind",mgOptions(movements,r=>r.kind,"All movements"),f.kind)+field("From","start","date",f.start)+field("Through","end","date",f.end))}${mgTableBox("movements",mgMovementTable(visible),visible.length)}</section>`;
  }
- return mgBack(catalog?"Catalog":m.origin==="Stock alerts"?"Stock alerts":"Inventory",catalog?"Catalog":m.origin==="Stock alerts"?"Stock alerts":"Inventory")+
+ return mgBack(catalog?"Catalog":["Stock alerts","Adjustment review"].includes(m.origin)?m.origin:"Inventory",catalog?"Catalog":["Stock alerts","Adjustment review"].includes(m.origin)?m.origin:"Inventory")+
  title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+(catalog?mgListingWarning(rows):mgAdjustmentPending(x.id)?'<div class="banner" role="status">'+(mgAdjustmentPending(x.id).inFlight?"An adjustment is in progress. Wait for the server response.":"An earlier adjustment has no confirmed response. Review the stock ledger and retry the original request.")+'</div>':"")+
  `<section class="card mg-page"><div class="sectionhead"><h2>Listing information</h2>${pill(mgStatus(x))}</div>${mgDetails([["SKU",e(x.sku)],["Category",e(x.category)],["Unit / pack",e(x.unit)],["Selling price",money(x.price)],["Listing status",e(x.active?"Active":"Inactive")],["Low-stock threshold",fmt(x.threshold)]])}</section>
  <div class="mg-stats">${mgStat("On hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}${mgStat("Low-stock threshold",fmt(x.threshold),x.unit)}</div>${ledger}`+
@@ -177,11 +180,95 @@ async function mgAdjustment(){
  <div class="banner" id="mg-adjust-preview" role="status"></div><p class="muted">This authorized manager adjustment posts immediately to the stock ledger. Reserved units cannot be adjusted away.</p>
  <div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit" ${pending?.inFlight?"disabled":""}>${pending?.inFlight?"Waiting for response…":pending?"Retry same adjustment":"Post adjustment"}</button>${mgBack("Cancel","Inventory detail")}</div></form>`;
 }
+// Posted adjustments are an audit-history lens, not an approval queue.
+const mgAdjustmentReviewFilters=()=>({...mgAuditDefault(),entity:"Inventory",action:"Adjusted"});
+const mgAdjustmentReviewState=()=>managementState().adjustmentHistory||(managementState().adjustmentHistory={filters:mgAdjustmentReviewFilters(),cursors:[null],loaded:null});
+function mgAdjustmentLedgerValid(rows,id){
+ const seen=new Set();
+ return Array.isArray(rows)&&rows.every(x=>{
+  if(!x||x.listing_id!==id||!Number.isSafeInteger(x.id)||x.id<=0||seen.has(x.id)||!Number.isSafeInteger(x.delta)||
+   !["kind","source","actor","reason","created"].every(k=>typeof x[k]==="string")||!mgAdjustmentTimestampOK(x.created))return false;
+  seen.add(x.id);return true;
+ });
+}
+const mgAdjustmentReviewIDs=(rows,inventory)=>new Set(rows.filter(x=>mgId(inventory,x.ref)).map(x=>x.ref));
+function mgAdjustmentReviewForm(f){
+ return `<form class="mg-filter tools" id="mg-adjustment-review-form" data-mg-filter="adjustment-review">
+ ${field("Actor, listing ID or reason","q","search",f.q,"maxlength=200 autocomplete=off")}
+ ${field("From (UTC)","start","date",f.start)}${field("Through (UTC)","end","date",f.end)}
+ <button type="submit">Apply filters</button>${btn("Clear filters","mg-clear:adjustment-review","secondary")}
+ </form><p class="error" role="alert" id="mg-adjustment-review-error"></p>
+ ${mgNotice("Search matches recorded actor, listing ID, reason or event labels across all posted adjustments in your store. Calendar dates are UTC; displayed timestamps are Philippine time (PHT). Applying filters resets to the newest matching events.")}`;
+}
+function mgAdjustmentReviewTable(rows,inventory){
+ return table(["Timestamp (PHT)","Listing","Actor","Reason","Ledger"],rows.map(x=>{
+  const listing=inventory&&mgId(inventory,x.ref);
+  return [e(mgTime(x.created)),(listing?`<strong>${e(listing.name)}</strong><div class="muted">${e(listing.sku)}</div>`:"")+"<div>Listing #"+e(x.ref)+"</div>",e(x.actor),e(x.reason||"—"),
+   listing?btn("View ledger","mg-adjustment-ledger:"+x.ref,"secondary","View ledger for listing #"+x.ref):'<span class="muted">Unavailable</span>'];
+ }));
+}
 async function mgAdjustmentReview(){
  if(!manager())throw Error("Only a store manager can review adjustments.");
- const rows=await api("/audit");const adjusted=rows.filter(x=>x.entity==="Inventory"&&x.action==="Adjusted");return title("Adjustment review","Review recorded stock adjustments.")+
+ const current=mgReadCurrent(),a=mgAdjustmentReviewState(),f={...a.filters,entity:"Inventory",action:"Adjusted",store_id:""},before=a.cursors.at(-1);
+ a.loaded=null;
+ let result=null,inventory=null,error="";
+ try{
+  result=await api(mgAuditURL(f,before));if(!current())return null;
+  if(!mgAuditResponseOK(result,f,before)||result.items.some(x=>!mgAdjustmentTimestampOK(x.created)||!mgAdjustmentSearchOK(x,f.q)))throw Error("The server returned an invalid or mismatched adjustment page.");
+ }catch(err){if(!current())return null;result=null;error=err.message||"Adjustment history could not be loaded.";}
+ // The independently authorized inventory snapshot verifies links; a failed
+ // directory cannot turn verified posted events into an empty history.
+ if(result?.items.length){
+  try{const rows=await api("/inventory");if(!current())return null;if(mgInventoryValid(rows))inventory=rows;}
+  catch(err){if(!current())return null;}
+ }
+ if(!current())return null;
+ if(result)a.loaded={version:renderId,next:result.next_before_id,refs:inventory?mgAdjustmentReviewIDs(result.items,inventory):new Set()};
+ const count=result?.items.length??0;
+ return title("Adjustment review","Review posted stock adjustments for your store.",btn("Refresh history","mg-adjustment-refresh","secondary"))+
  mgPending("Pending approvals","The current API only supports direct manager-authorized adjustments. A pending approval queue, approve and reject decisions are not yet available.")+
- `<section class="card mg-page"><div class="sectionhead"><h2>Recent posted adjustments</h2>${btn("Audit trail","nav:Audit","secondary")}</div>${table(["Timestamp","Listing","Actor","Reason","Action"],adjusted.map(x=>[e(mgTime(x.created)),"#"+e(x.ref),e(x.actor),e(x.reason||"—"),btn("View ledger","mg-stock:"+x.ref,"secondary")]))}${mgNotice("Based on the most recent audit events available from the server.")}</section>`;
+ `<section class="card mg-page mg-audit"><div class="sectionhead"><h2>Posted adjustment history</h2>${btn("Audit trail","nav:Audit","secondary")}</div>
+ ${mgAdjustmentReviewForm(f)}
+ ${result?`${mgNotice(mgAuditApplied(f))}<p class="muted mg-results" role="status" data-mg-count="adjustment-review">Page ${a.cursors.length} · ${fmt(count)} ${count===1?"record":"records"} on this page</p>
+ ${count&&!inventory?`<div class="banner" role="status">Ledger links unavailable. Posted events are still shown. ${btn("Retry listing links","mg-adjustment-links-retry","secondary")}</div>`:""}
+ <div data-mg-table="adjustment-review">${count?mgAdjustmentReviewTable(result.items,inventory):'<div class="empty">No matching posted adjustments.</div>'}</div>`:
+ `<div class="error" role="alert">Could not load adjustment history: ${e(error)}</div>${btn("Retry history","mg-adjustment-retry","secondary")}`}
+ <div class="actions">${a.cursors.length>1?btn("Newer adjustments","mg-adjustment-newer","secondary"):""}${result&&result.next_before_id!==null?btn("Older adjustments","mg-adjustment-older","secondary"):""}${result&&result.next_before_id===null&&count?'<span class="muted">No older matching adjustments.</span>':""}</div>
+ ${mgNotice("Read-only posted events. The audit API does not store adjustment quantity or before/after balances. A verified ledger link opens the listing’s full movement history, not a matched individual movement.")}</section>`;
+}
+// Match literal ASCII searches defensively. Non-ASCII case folding differs
+// across SQLite/PostgreSQL locales; those results use the server's filter echo.
+function mgAdjustmentSearchOK(x,q){
+ const fields=[x.actor,x.entity,x.action,x.reason,String(x.ref)];
+ return !q||!/^[\x00-\x7f]+$/.test(q)||fields.some(v=>/[^\x00-\x7f]/.test(v))||fields.some(v=>v.toLowerCase().includes(q.toLowerCase()));
+}
+function mgAdjustmentDateOK(v){
+ if(!v)return true;if(!/^\d{4}-\d{2}-\d{2}$/.test(v)||v.startsWith("0000"))return false;
+ const date=new Date(v+"T00:00:00Z");return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===v;
+}
+function mgAdjustmentTimestampOK(v){
+ return typeof v==="string"&&/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(v)&&mgAdjustmentDateOK(v.slice(0,10))&&Number.isFinite(Date.parse(v));
+}
+async function mgAdjustmentReviewApply(values){
+ if(page!=="Adjustment review"||!manager())throw Error("Only a store manager can review adjustments.");
+ const f=mgAdjustmentReviewFilters();
+ for(const k of ["q","start","end"])f[k]=String(values[k]??"");
+ f.q=f.q.trim();
+ if(f.q.length>200||/[\x00-\x1f\x7f]/.test(f.q)||!mgAdjustmentDateOK(f.start)||!mgAdjustmentDateOK(f.end)||f.start&&f.end&&f.start>f.end)throw Error("Check the adjustment filters and date range.");
+ const a=mgAdjustmentReviewState();a.filters=f;a.cursors=[null];a.loaded=null;await render(true);
+}
+async function mgAdjustmentReviewAction(op,val){
+ if(!["mg-adjustment-older","mg-adjustment-newer","mg-adjustment-refresh","mg-adjustment-retry","mg-adjustment-links-retry","mg-adjustment-ledger"].includes(op)&&!(op==="mg-clear"&&val==="adjustment-review"))return false;
+ if(page!=="Adjustment review"||!manager())throw Error("Only a store manager can review adjustments.");
+ const a=mgAdjustmentReviewState();
+ if(op==="mg-adjustment-ledger"){
+  const id=Number(val);if(!mgAuditID(id)||a.loaded?.version!==renderId||!a.loaded.refs.has(id))throw Error("Refresh to verify this listing’s ledger link.");
+  const m=managementState();m.origin="Adjustment review";m.selected=id;m.filters.movements={};page="Inventory detail";await render(true);return true;
+ }
+ if(op==="mg-adjustment-older"){if(a.loaded?.version!==renderId||!mgAuditID(a.loaded.next))return true;a.cursors.push(a.loaded.next);}
+ else if(op==="mg-adjustment-newer"){if(a.cursors.length<=1)return true;a.cursors.pop();}
+ else if(op==="mg-adjustment-refresh"||op==="mg-clear"){a.cursors=[null];if(op==="mg-clear")a.filters=mgAdjustmentReviewFilters();}
+ a.loaded=null;await render(true);return true;
 }
 async function mgSettings(){
  if(!manager())throw Error("Store settings are available to the store manager.");
@@ -661,7 +748,7 @@ function mgRefresh(kind){
  if(["staff","users"].includes(kind))document.querySelectorAll("[data-account-status]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.accountStatus===(f.status||""))));
 }
 async function managementAction(op,val,other){
- if(await mgAdminAction(op,val)||await mgAuditAction(op,val))return true;
+ if(await mgAdminAction(op,val)||await mgAuditAction(op,val)||await mgAdjustmentReviewAction(op,val))return true;
  const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form","editsupplier":"Supplier form"};
  if(op==="mg-supplier-reviewed"){
   if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierPending()||mgSupplierPending().inFlight)throw Error("Review supplier records first.");
@@ -712,6 +799,7 @@ async function managementAction(op,val,other){
  if(op==="mg-audit"&&!["manager","admin"].includes(user.role))throw Error("Audit access is required.");
  const m=managementState();
  if(["Inventory","Stock alerts","Catalog"].includes(page))m.origin=page;
+ else if(["mg-stock","ledger"].includes(op)&&!["Inventory detail","Stock adjustment","Listing detail"].includes(page))m.origin="Inventory";
  const newId=op==="newlisting"||op==="newsupplier"?null:Number(val);
  if(newId!==null&&(!Number.isSafeInteger(newId)||newId<=0))throw Error("Record not found.");
  m.selected=newId;
@@ -739,8 +827,17 @@ function managementBind(){
   try{await mgAuditApply(Object.fromEntries(new FormData(auditForm)));}
   catch(err){if(auditCurrent()&&auditForm.isConnected){error.textContent=err.message||"Check the audit filters.";b.disabled=false;}}
  });
+ const adjustmentForm=main.querySelector("#mg-adjustment-review-form"),adjustmentCurrent=mgReadCurrent();
+ if(adjustmentForm)adjustmentForm.addEventListener("submit",async ev=>{
+  ev.preventDefault();
+  const b=adjustmentForm.querySelector('button[type="submit"]'),error=main.querySelector("#mg-adjustment-review-error");
+  if(!adjustmentCurrent()||!adjustmentForm.isConnected||page!=="Adjustment review"||!manager()||b.disabled||!adjustmentForm.reportValidity())return;
+  b.disabled=true;error.textContent="";
+  try{await mgAdjustmentReviewApply(Object.fromEntries(new FormData(adjustmentForm)));}
+  catch(err){if(adjustmentCurrent()&&adjustmentForm.isConnected){error.textContent=err.message||"Check the adjustment filters.";b.disabled=false;}}
+ });
  main.querySelectorAll("[data-mg-filter]").forEach(el=>{
-  const kind=el.dataset.mgFilter;if(kind==="audit")return;
+  const kind=el.dataset.mgFilter;if(["audit","adjustment-review"].includes(kind))return;
   const update=()=>{const f=mgFilter(kind);el.querySelectorAll("input,select").forEach(x=>f[x.name]=x.value);mgRefresh(kind);};
   el.addEventListener("input",update);
  });
