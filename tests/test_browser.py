@@ -3843,6 +3843,203 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertNotIn("/api/v1/staff", denied_requests)
         self.assertNotIn("/api/v1/admin/users", denied_requests)
 
+    def test_admin_store_directory_verified_filters_detail_and_recovery(self):
+        # Seed only this disposable SQLite fixture; no production or remote
+        # datastore is reachable. These test accounts cannot sign in. The
+        # browser reconciles counts/membership against genuine authorized GETs.
+        prefix = "QA-STORE-DIR-" + secrets.token_hex(4)
+        store_ids = []
+        names = [prefix + " Active", prefix + " Inactive"]
+        locations = [prefix + " North", prefix + " South"]
+        member_names = [prefix + " AssignedStaff", prefix + " OtherStaff"]
+        with sqlite3.connect(self.fixture_db) as db:
+            for index, enabled in enumerate((1, 0)):
+                sid = db.execute("INSERT INTO stores(name,location,active) VALUES(?,?,?)",
+                                 (names[index], locations[index], enabled)).lastrowid
+                store_ids.append(sid)
+                db.execute(
+                    "INSERT INTO users(name,email,hash,role,store_id,active) VALUES(?,?,?,?,?,?)",
+                    (member_names[index], f"{prefix.lower()}-{index}@example.invalid",
+                     "unusable-test-hash", "staff", sid, 1),
+                )
+
+        def cleanup():
+            with sqlite3.connect(self.fixture_db) as db:
+                for sid in store_ids:
+                    db.execute("DELETE FROM users WHERE store_id=?", (sid,))
+                    db.execute("DELETE FROM stores WHERE id=?", (sid,))
+        self.addCleanup(cleanup)
+
+        page = self.start_role("admin", 390)
+        main = page.locator("#main")
+        headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def get(path):
+            response = page.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+
+        stores, users = get("/admin/stores"), get("/admin/users")
+        self.assertTrue(set(store_ids).issubset({r["id"] for r in stores}))
+        writes = []
+        page.on("request", lambda request: writes.append(request.method)
+                if urlsplit(request.url).path.startswith("/api/v1/admin/stores")
+                and request.method != "GET" else None)
+
+        def detail_ids():
+            return set(main.locator('[data-mg-table="stores"] [data-act^="mg-store:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"))
+
+        def shortcut(status):
+            return main.locator(f'[data-store-status="{status}"]')
+
+        def counts(rows):
+            for status in ("", "1", "0"):
+                count = sum(1 for r in rows if not status or str(r["active"]) == status)
+                self.expect(shortcut(status).locator("strong")).to_have_text(f"{count:,}")
+
+        self.go(page, "Stores", 390)
+        self.ready(page, "Stores")
+        counts(stores)
+        self.assertEqual(detail_ids(), {r["id"] for r in stores})
+        filters = main.locator('[data-mg-filter="stores"]')
+        status = filters.locator('select[name="status"]')
+        search = filters.get_by_role("searchbox")
+        shortcut("0").click()
+        self.expect(status).to_have_value("0")
+        self.expect(shortcut("0")).to_have_attribute("aria-pressed", "true")
+        self.expect(shortcut("")).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(detail_ids(), {r["id"] for r in stores if r["active"] == 0})
+        status.select_option("1")
+        self.expect(shortcut("1")).to_have_attribute("aria-pressed", "true")
+        self.expect(shortcut("0")).to_have_attribute("aria-pressed", "false")
+        self.assertEqual(detail_ids(), {r["id"] for r in stores if r["active"] == 1})
+        search.fill(prefix)
+        self.assertEqual(detail_ids(), {store_ids[0]})
+        shortcut("").click()
+        self.expect(search).to_have_value(prefix)
+        self.expect(status).to_have_value("")
+        self.assertEqual(detail_ids(), set(store_ids))
+        search.fill(locations[1])
+        self.assertEqual(detail_ids(), {store_ids[1]})
+        search.fill(prefix + " no match")
+        self.assertEqual(detail_ids(), set())
+        self.expect(main).to_contain_text("No matching stores")
+        counts(stores)  # platform summary is independent of search and status.
+        filters.get_by_role("button", name="Clear filters", exact=True).click()
+        self.expect(search).to_have_value("")
+        self.expect(shortcut("")).to_have_attribute("aria-pressed", "true")
+        self.assertEqual(detail_ids(), {r["id"] for r in stores})
+        search.fill(names[0])
+        for width in (360, 390, 768, 1440):
+            page.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(page)
+        page.set_viewport_size({"width": 390, "height": 900})
+
+        # Assigned accounts have a separate failure boundary. A verified
+        # store profile remains usable, including its authorized status
+        # action, even if the account source is unavailable or malformed.
+        user_pattern = "**/api/v1/admin/users"
+        for code, response in ((503, {"detail": "Synthetic unavailable accounts"}),
+                               (200, [*users, users[0]])):
+            with self.subTest(assigned_accounts_status=code):
+                def fail_accounts(route):
+                    route.fulfill(status=code, json=response)
+
+                page.route(user_pattern, fail_accounts)
+                try:
+                    page.get_by_role("button", name="Details for " + names[0], exact=True).click()
+                    self.ready(page, names[0])
+                    self.expect(main).to_contain_text("Assigned accounts unavailable")
+                    self.expect(main.locator(".mg-details")).to_contain_text(locations[0])
+                    self.expect(page.get_by_role("button", name="Deactivate " + names[0], exact=True)).to_be_visible()
+                    self.expect(page.get_by_role("button", name="Retry assigned accounts", exact=True)).to_be_visible()
+                    self.expect(main).not_to_contain_text(member_names[0])
+                    self.expect(main).not_to_contain_text(member_names[1])
+                    self.no_page_overflow(page)
+                finally:
+                    page.unroute(user_pattern, fail_accounts)
+                page.get_by_role("button", name="Retry assigned accounts", exact=True).click()
+                self.ready(page, names[0])
+                self.expect(main).not_to_contain_text("Assigned accounts unavailable")
+                self.expect(main).to_contain_text(member_names[0])
+                self.expect(main).not_to_contain_text(member_names[1])
+                self.go(page, "Stores", 390)
+                self.expect(search).to_have_value(names[0])
+                self.assertEqual(detail_ids(), {store_ids[0]})
+
+        # Unverifiable snapshots are not empty store directories: no stale
+        # count, activation, onboarding or details are available before Retry.
+        store_pattern = "**/api/v1/admin/stores"
+        for code, response in ((503, {"detail": "Synthetic unavailable stores"}),
+                               (200, [*stores, stores[0]]),
+                               (200, [{**stores[0], "active": "0"}, *stores[1:]]),
+                               (200, [{**stores[0], "location": None}, *stores[1:]])):
+            with self.subTest(store_status=code, response=response):
+                def fail_stores(route):
+                    route.fulfill(status=code, json=response)
+
+                page.route(store_pattern, fail_stores)
+                try:
+                    # Click the existing navigation link rather than reloading,
+                    # so retained in-session filters remain testable.
+                    page.get_by_role("button", name="Open navigation", exact=True).click()
+                    page.locator('#sidebar [data-act="nav:Stores"]').click()
+                    self.expect(main.locator(".workspace-error")).to_be_visible()
+                    self.expect(main.locator("[data-store-status]")).to_have_count(0)
+                    self.expect(main.locator('[data-act^="storestatus:"]')).to_have_count(0)
+                    self.expect(main.locator('[data-act^="mg-store:"]')).to_have_count(0)
+                    self.expect(page.get_by_role("button", name="Add store", exact=True)).to_have_count(0)
+                    self.expect(main).not_to_contain_text("No stores found")
+                    self.no_page_overflow(page)
+                finally:
+                    page.unroute(store_pattern, fail_stores)
+                page.get_by_role("button", name="Retry", exact=True).click()
+                self.ready(page, "Stores")
+                self.expect(search).to_have_value(names[0])
+                counts(stores)
+                self.assertEqual(detail_ids(), {store_ids[0]})
+
+        # A valid empty response is explicitly distinct from both a filter
+        # miss and a failed source. No mutation issued in this test.
+        def empty_stores(route):
+            route.fulfill(status=200, json=[])
+        page.route(store_pattern, empty_stores)
+        try:
+            self.go(page, "Stores", 390)
+            counts([])
+            self.expect(main).to_contain_text("No stores found")
+            self.expect(main).not_to_contain_text("No matching stores")
+            self.expect(main.locator('[data-act^="storestatus:"]')).to_have_count(0)
+        finally:
+            page.unroute(store_pattern, empty_stores)
+        self.go(page, "Stores", 390)
+        counts(stores)
+
+        # A status confirmation cannot rely on the earlier good detail
+        # snapshot: it must refetch, reject invalid state and recover safely.
+        page.get_by_role("button", name="Details for " + names[0], exact=True).click()
+        self.ready(page, names[0])
+        def bad_confirmation(route):
+            route.fulfill(status=200, json=[*stores, stores[0]])
+        page.route(store_pattern, bad_confirmation)
+        try:
+            page.get_by_role("button", name="Deactivate " + names[0], exact=True).click()
+            self.expect(main.locator(".workspace-error")).to_be_visible()
+            self.expect(main.locator("#mg-admin-form")).to_have_count(0)
+            self.expect(page.get_by_role("button", name="Deactivate", exact=True)).to_have_count(0)
+        finally:
+            page.unroute(store_pattern, bad_confirmation)
+        page.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(page, "Deactivate " + names[0])
+        self.expect(page.get_by_role("button", name="Deactivate", exact=True)).to_be_visible()
+        self.expect(main.locator(".mg-details")).to_contain_text("Active")
+        self.expect(main.locator(".mg-details")).to_contain_text("Inactive")
+        page.get_by_role("button", name=re.compile("Cancel")).click()
+        self.ready(page, "Stores")
+        self.assertEqual(writes, [])
+        self.assertEqual(get("/admin/stores"), stores)
+
     def test_admin_store_staff_and_audit_workflow(self):
         admin = self.start_role("admin", 390)
         self.go(admin, "Stores", 390)

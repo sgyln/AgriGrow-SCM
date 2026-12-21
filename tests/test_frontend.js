@@ -79,6 +79,12 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
     contact:submitted.contact,address:submitted.address,total:lines.reduce((n,x)=>n+x.qty*x.price,0),lines};
    return response(fixture.modifyCheckoutResponse?fixture.modifyCheckoutResponse(confirmed):confirmed);
   }
+  // Only tests explicitly providing a store mutation fixture may write.
+  // Return the actual API's response shape or a deliberately malformed
+  // acknowledgement; this never contacts any remote service.
+  if(["POST","PATCH"].includes(method)&&/^\/admin\/stores(?:\/\d+)?$/.test(endpoint)&&fixture.storeWrite){
+   return response(await fixture.storeWrite({endpoint,method,payload:JSON.parse(opts.body)}));
+  }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
   if(endpoint==="/listings"){
    if(fixture.listingsFailure)return response({detail:"Product catalog unavailable"},503);
@@ -140,7 +146,11 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdAccounts){fixture.holdAccounts=false;return await new Promise(resolve=>fixture.releaseAccounts=()=>resolve(result));}
    return result;
   }
-  if(endpoint==="/admin/stores"&&fixture.storeListFailure)return response({detail:"Service unavailable"},503);
+  if(endpoint==="/admin/stores"){
+   const result=fixture.storeListFailure?response({detail:"Store directory unavailable"},503):response(fixture.stores);
+   if(fixture.holdStores){fixture.holdStores=false;return await new Promise(resolve=>fixture.releaseStores=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/health"&&fixture.healthFailure)return response({detail:"Health unavailable"},503);
   if(endpoint==="/health"&&Object.hasOwn(fixture,"dashboardHealth"))return response(fixture.dashboardHealth);
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
@@ -931,7 +941,7 @@ test("admin reports use applied store scope, include inactive stores and retain 
 });
 test("admin report scope is not silently widened after a directory failure, stale result or mismatched echo",async()=>{
  const h=await harness("admin");
- h.fixture.stores=[store,{id:2,name:"Historical store",active:0}];
+ h.fixture.stores=[store,{id:2,name:"Historical store",location:"QA",active:0}];
  h.run('state.biRequestedFilters={...biDefaultFilters(),store_id:1}');
  await h.render("Reports");
  h.fixture.holdReport=true;
@@ -1354,7 +1364,7 @@ test("stock movement report preserves grouped units, history labels and verified
 
 test("movement CSV shares one export lock, uses applied filters, and discards obsolete scope",async()=>{
  const h=await harness("admin");
- h.fixture.stores=[store,{id:2,name:"Second store",active:1}];
+ h.fixture.stores=[store,{id:2,name:"Second store",location:"QA",active:1}];
  h.run('state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:2};state.biTab="movements"');
  await h.render("Reports");
  h.run('document.querySelector("#biReportFilters [name=store_id]").value="1";document.querySelector("#biReportFilters [name=category]").value="Tools"');
@@ -1618,7 +1628,7 @@ test("staff dashboard failure and invalid scope cannot masquerade as zero or exp
 test("admin overview shows the verified point-in-time health check, store activation records and scoped aggregate report",async()=>{
  const h=await harness("admin");
  h.fixture.dashboardHealth={status:"ok",database:"supabase"};
- h.fixture.stores=[store,{id:2,name:"Inactive <unsafe>",location:"Private location",active:0},{id:3,name:"Third store",active:1}];
+ h.fixture.stores=[store,{id:2,name:"Inactive <unsafe>",location:"Private location",active:0},{id:3,name:"Third store",location:"QA",active:1}];
  const overview=await h.render("Overview");
  assert.match(overview,/Platform overview/);
  assert.match(overview,/Platform health/);
@@ -3285,4 +3295,239 @@ test("farmer only clears confirmed API rejections and compares server-normalized
  assert.equal(h.run('farmerDefinitiveRejection({status:422,message:"Idempotency-Key required"})'),false);
  assert.equal(h.run('farmerDefinitiveRejection({status:404,message:"Record not found"})'),true);
  assert.equal(h.run('farmerServerText("\u0085\u001c contact \u0085")'),"contact");
+});
+
+const directoryStores=[
+ store,
+ {id:8,name:"Harvest <unsafe>",location:"Kabankalan",active:0},
+ {id:19,name:"Farm essentials",location:"San Carlos",active:1}
+];
+const directoryIds=markup=>[...markup.matchAll(/data-act="mg-store:(\d+)"/g)].map(m=>Number(m[1])).sort((a,b)=>a-b);
+const directoryStoreRow=(markup,id)=>[...markup.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(m=>m[0]).find(row=>row.includes('data-act="mg-store:'+id+'"'));
+const setDirectoryFilters=(h,filters)=>{
+ h.context.directoryFilterFixture=filters;
+ h.run('managementState().filters.stores={...directoryFilterFixture}');
+};
+function directoryShortcutPressed(markup,status){
+ const button=[...markup.matchAll(/<button\b[^>]*>/g)].map(m=>m[0]).find(m=>m.includes('data-act="mg-store-filter:'+status+'"'));
+ assert.ok(button,status+" store status shortcut missing");
+ assert.match(button,/aria-pressed="true"/);
+}
+
+test("platform store directory status cards reconcile validated records and preserve scoped filters",async()=>{
+ const h=await harness("admin");h.fixture.stores=directoryStores;
+ const initial=await h.render("Stores");
+ const metrics=[["Total stores",3],["Active stores",2],["Inactive stores",1]];
+ for(const [label,count] of metrics)catalogMetric(initial,label,count);
+ assert.deepEqual(directoryIds(initial),[1,8,19]);
+ assert.match(initial,/Harvest &lt;unsafe&gt;/);
+ assert.match(directoryStoreRow(initial,8),/data-act="storestatus:8"/);
+ assert.match(directoryStoreRow(initial,8),/Activate/);
+ assert.doesNotMatch(directoryStoreRow(initial,8),/Deactivate/);
+ assert.match(directoryStoreRow(initial,19),/Deactivate/);
+ directoryShortcutPressed(initial,"all");
+ await h.action("mg-store-filter:0");
+ assert.equal(h.run('mgFilter("stores").status'),"0");
+ const filtered=await h.render("Stores");
+ assert.deepEqual(directoryIds(filtered),[8]);
+ directoryShortcutPressed(filtered,"0");
+ for(const [label,count] of metrics)catalogMetric(filtered,label,count);
+ await h.action("mg-store-filter:1");
+ assert.deepEqual(directoryIds(await h.render("Stores")),[1,19]);
+ await h.action("mg-store-filter:all");
+ assert.equal(h.run('mgFilter("stores").status')||"","");
+ for(const [filters,expected] of [
+  [{q:"kabankalan"},[8]],[{q:"HARVEST"},[8]],[{q:"19"},[19]],
+  [{q:"farm",status:"1"},[19]],[{q:"farm",status:"0"},[]]
+ ]){
+  setDirectoryFilters(h,filters);
+  assert.deepEqual(directoryIds(await h.render("Stores")),expected,JSON.stringify(filters));
+ }
+ setDirectoryFilters(h,{q:"not in directory"});
+ const noMatch=await h.render("Stores");
+ assert.match(noMatch,/No matching stores/i);
+ assert.deepEqual(directoryIds(noMatch),[]);
+ await h.action("mg-clear:stores");
+ assert.deepEqual(directoryIds(await h.render("Stores")),[1,8,19]);
+ h.fixture.stores=[];
+ const empty=await h.render("Stores");
+ for(const label of metrics.map(([label])=>label))catalogMetric(empty,label,0);
+ assert.match(empty,/No stores found/i);
+ assert.doesNotMatch(empty,/No matching stores/i);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("platform store workspace rejects unreliable directory snapshots, including direct actions and pending review",async()=>{
+ const h=await harness("admin");
+ // A prior successful directory must not survive an unreliable refresh.
+ await h.render("Stores");
+ for(const payload of [
+  null,{},[null],[store,{...store,name:"Duplicate fixture"}],
+  [{...store,id:0}],[{...store,id:-1}],[{...store,id:1.5}],[{...store,id:"1"}],[{...store,id:9007199254740992}],
+  [{...store,name:" "}],[{...store,name:null}],[{...store,location:" "}],[{...store,location:null}],[{...store,location:5}],
+  [{...store,active:2}],[{...store,active:"0"}],[{...store,active:true}]
+ ]){
+  h.fixture.stores=payload;
+  for(const navigate of [()=>h.render("Stores"),()=>h.action("mg-store:1"),()=>h.action("storestatus:1"),()=>h.action("newstore")]){
+   await assert.rejects(navigate(),/store.*(?:verified|invalid|unavailable)|(?:verified|invalid|unavailable).*store/i,JSON.stringify(payload));
+   assert.equal(h.run("state.stores"),null);
+  }
+ }
+ h.fixture.stores=[store];
+ assert.match(await h.render("Stores"),/QA Store/);
+ h.fixture.storeListFailure=true;
+ await assert.rejects(h.render("Stores"),/unavailable/i);
+ assert.equal(h.run("state.stores"),null);
+ h.run('managementState().adminWrites={store:{id:1,name:"QA Store",active:0,inFlight:false}}');
+ await assert.rejects(h.action("mg-admin-reviewed:store"),/review|valid/i);
+ assert.ok(h.run('mgAdminPending("store")'));
+ h.fixture.storeListFailure=false;
+ assert.match(await h.render("Stores"),/Administration change not confirmed/);
+ await h.action("mg-admin-reviewed:store");
+ assert.ok(!h.run('mgAdminPending("store")'));
+ for(const role of ["farmer","staff","manager"]){
+  const other=await harness(role);
+  for(const op of ["mg-store:1","storestatus:1","newstore"])await assert.rejects(other.action(op),/access is required/i);
+  assert.ok(other.requests.every(r=>r.endpoint!=="/admin/stores"));
+ }
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("delayed store snapshots cannot replace the latest directory after navigation",async()=>{
+ const h=await harness("admin");
+ await h.render("Stores");
+ h.fixture.stores=[{...store,name:"Delayed store fixture"}];
+ h.fixture.holdStores=true;
+ const delayed=h.run('mgStores()');
+ await new Promise(setImmediate);
+ assert.ok(h.fixture.releaseStores);
+ assert.equal(h.run("state.stores"),null);
+ h.fixture.stores=directoryStores;
+ const fresh=await h.render("Stores");
+ assert.deepEqual(directoryIds(fresh),[1,8,19]);
+ h.fixture.releaseStores();
+ assert.equal(await delayed,null);
+ assert.equal(h.run("state.stores.length"),3);
+ assert.equal(h.run("state.stores[0].name"),store.name);
+ assert.doesNotMatch(h.context.lastMarkup,/Delayed store fixture/);
+});
+
+test("verified store detail keeps profile and activation separate from assigned account retrieval",async()=>{
+ const h=await harness("admin");h.fixture.stores=directoryStores;
+ const assigned=[{...account,name:"Assigned & private fixture"},{...account,id:101,name:"Other store account",email:"other@example.invalid",store_id:8}];
+ h.fixture.adminAccounts=assigned;
+ await h.render("Stores");
+ const detail=await h.action("mg-store:1");
+ assert.match(detail,/QA Store/);
+ assert.match(detail,/Bacolod/);
+ assert.match(detail,/Assigned &amp; private fixture/);
+ assert.doesNotMatch(detail,/Other store account/);
+ assert.match(detail,/data-act="storestatus:1"/);
+ assert.match(detail,/not supported|unavailable/i); // owner/contact/profile edit remains explicit.
+ for(const invalid of [null,[{...account,store_id:994}], [account,{...account,id:3,name:"Duplicate person"}]]){
+  h.fixture.adminAccounts=invalid;
+  const partial=await h.action("mg-store:1");
+  assert.match(partial,/QA Store/);
+  assert.match(partial,/Assigned accounts unavailable/i);
+  assert.match(partial,/Retry assigned accounts/i);
+  assert.match(partial,/data-act="storestatus:1"/);
+  assert.doesNotMatch(partial,/Duplicate person|Assigned &amp; private fixture/);
+  assert.equal(h.run("state.accounts"),null);
+ }
+ h.fixture.adminAccounts=assigned;h.fixture.accountListFailure=true;
+ const unavailable=await h.action("mg-store:1");
+ assert.match(unavailable,/Assigned accounts unavailable/i);
+ assert.match(unavailable,/Bacolod/);
+ assert.match(unavailable,/data-act="storestatus:1"/);
+ h.fixture.accountListFailure=false;
+ assert.match(await h.action("mg-store:1"),/Assigned &amp; private fixture/);
+ h.fixture.adminAccounts=[];
+ const emptyDetail=await h.action("mg-store:1");
+ assert.doesNotMatch(emptyDetail,/Assigned accounts unavailable/i);
+ assert.match(emptyDetail,/No (?:assigned accounts|accounts|records)/i);
+ // A stale or malformed store response cannot become a confirmation screen.
+ h.fixture.stores=[{...store,active:"0"}];
+ await assert.rejects(h.action("storestatus:1"),/store.*(?:verified|invalid|unavailable)/i);
+ h.fixture.stores=[store];
+ assert.match(await h.action("storestatus:1"),/Deactivate QA Store/);
+ h.fixture.stores=[{...store,active:0}];
+ assert.match(await h.action("storestatus:1"),/Activate QA Store/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+function bindStoreAdmin(h,values,id=null){
+ const submitted=form(values),events={},error=node(),button=node();
+ submitted.isConnected=true;
+ submitted.dataset={kind:"store",id:id===null?"":String(id)};
+ submitted.elements=[button];
+ for(const [k,value] of Object.entries(values)){const control=node();control.value=value;control.name=k;submitted.elements.push(control);submitted.elements[k]=control;}
+ submitted.addEventListener=(type,fn)=>{events[type]=fn};
+ submitted.querySelector=selector=>({"[data-mg-error]":error,'button[type="submit"]':button})[selector]||null;
+ // Bind only the actual administration submit handler, not a fake click
+ // dispatched through an unparsed VM document.
+ h.context.storeFormFixture={querySelector:s=>s==="#mg-admin-form"?submitted:null};
+ h.run("mgAdminBind(storeFormFixture)");
+ assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){}}),error,button,submitted};
+}
+
+test("store write confirmation requires an authoritative matching response and uncertain writes retain review",async()=>{
+ const h=await harness("admin");
+ await h.render("Stores");
+ // Actual PATCH response is {id, active}. Wrong-target or wrong-status
+ // success responses cannot clear an uncertain write or claim success.
+ for(const ack of [{id:19,active:0},{id:1,active:1},{id:1,active:"0"},null,{}]){
+  h.fixture.stores=[store];
+  await h.action("storestatus:1");
+  h.fixture.storeWrite=()=>ack;
+  await bindStoreAdmin(h,{active:"0"},1).send();
+  assert.ok(h.run('mgAdminPending("store")'),JSON.stringify(ack));
+  assert.equal(h.run('mgAdminPending("store").inFlight'),false);
+  assert.match(h.context.lastMarkup,/Administration change not confirmed/);
+  assert.doesNotMatch(h.context.lastMarkup,/data-act="newstore"/);
+  await h.action("mg-admin-reviewed:store");
+ }
+ // A valid acknowledgment still navigates to the actual refreshed detail.
+ h.fixture.stores=[store];
+ h.fixture.storeWrite=({endpoint,method,payload})=>{
+  assert.equal(endpoint,"/admin/stores/1");assert.equal(method,"PATCH");assert.equal(payload.active,0);
+  h.fixture.stores=[{...store,active:0}];
+  return {id:1,active:0};
+ };
+ await h.action("storestatus:1");
+ await bindStoreAdmin(h,{active:"0"},1).send();
+ assert.equal(h.run("page"),"Store detail");
+ assert.match(h.context.lastMarkup,/Inactive/);
+ assert.ok(!h.run('mgAdminPending("store")'));
+ // Actual POST response is {id}; the created row must exist and agree
+ // with the submitted profile before reporting a confirmed outcome.
+ const creation={name:"New agriculture store",location:"Bago"};
+ for(const [ack,rows] of [
+  [{id:"8"},[{...store,id:8,...creation}]], // invalid response ID
+  [{id:8},[store]],                       // missing from fresh directory
+  [{id:8},[store,{id:8,...creation,location:"Unrelated",active:1}]]
+ ]){
+  h.fixture.stores=[store];
+  await h.action("newstore");
+  h.fixture.storeWrite=()=>{h.fixture.stores=rows;return ack};
+  await bindStoreAdmin(h,creation).send();
+  assert.ok(h.run('mgAdminPending("store")'),JSON.stringify(ack));
+  assert.equal(h.run('mgAdminPending("store").inFlight'),false);
+  assert.match(h.context.lastMarkup,/Administration change not confirmed/);
+  await h.action("mg-admin-reviewed:store");
+ }
+ h.fixture.stores=[store];
+ await h.action("newstore");
+ h.fixture.storeWrite=({method,payload})=>{
+  assert.equal(method,"POST");assert.deepEqual(payload,creation);
+  h.fixture.stores=[store,{id:8,...creation,active:1}];
+  return {id:8};
+ };
+ await bindStoreAdmin(h,creation).send();
+ assert.ok(!h.run('mgAdminPending("store")'));
+ assert.equal(h.run("page"),"Store detail");
+ assert.match(h.context.lastMarkup,/New agriculture store/);
+ assert.match(h.context.lastMarkup,/Bago/);
+ assert.equal(h.requests.filter(r=>r.method==="PATCH").length,6);
+ assert.equal(h.requests.filter(r=>r.method==="POST").length,4);
 });
