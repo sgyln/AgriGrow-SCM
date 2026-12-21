@@ -120,6 +120,42 @@ function noticeSnapshot(rows,recipient){
  }
  return result;
 }
+// The same authenticated, recipient-validated inbox powers navigation counts.
+ // Render-scoped snapshots are not cached across sessions or persisted locally.
+function noticeBadgeMarkup(){
+ return '<span class="notice-nav-badge" data-notice-badge data-state="loading" aria-hidden="true" hidden></span>';
+}
+function noticeBadgeSet(count){
+ state.noticeBadgeCount=count;
+ const phase=count===undefined?"loading":count===null?"unknown":"ready";
+ const label=phase==="ready"?"Notifications ("+fmt(count)+" unread)":phase==="unknown"?"Notifications (unread count unavailable)":"Notifications";
+ for(const badge of document.querySelectorAll("[data-notice-badge]")){
+  badge.setAttribute("data-state",phase);
+  if(phase==="ready")badge.setAttribute("data-count",String(count));else badge.removeAttribute("data-count");
+  badge.hidden=phase==="loading"||(phase==="ready"&&count===0);
+  badge.textContent=phase==="unknown"?"?":phase==="ready"&&count>0?(count>99?"99+":fmt(count)):"";
+  const button=badge.closest("button");
+  button?.setAttribute("aria-label",label);
+  button?.setAttribute("title",phase==="loading"?"Checking unread notifications":label);
+ }
+}
+async function noticeBadgeRefresh(version=renderId){
+ if(!user||version!==renderId||page==="Notifications")return;
+ const scope=state,requestToken=token,recipient=user.id,request={};
+ scope.noticeBadgeFlight=request;
+ noticeBadgeSet(undefined);
+ // Never display a pre-write snapshot while the POST is unresolved.
+ if(scope.noticeWrite?.inFlight)return;
+ const current=()=>scope===state&&requestToken===token&&recipient===user?.id&&version===renderId&&page!=="Notifications"&&scope.noticeBadgeFlight===request&&!scope.noticeWrite?.inFlight;
+ try{
+  const response=await api("/notifications");
+  if(!current())return;
+  const rows=noticeSnapshot(response,recipient);
+  noticeBadgeSet(rows===null?null:rows.filter(row=>!row.read).length);
+ }catch(err){
+  if(current())noticeBadgeSet(null);
+ }
+}
 const noticeTime=value=>new Intl.DateTimeFormat("en-PH",{year:"numeric",month:"short",day:"numeric",hour:"numeric",minute:"2-digit",timeZone:"Asia/Manila"}).format(new Date(value))+" PHT";
 function noticeDisabledButton(label,action,disabled){
  return `<button type="button" class="secondary" data-act="${action}" ${disabled?"disabled":""}>${label}</button>`;
@@ -143,21 +179,24 @@ function filterNotifications(mode){
 async function commonScreen(){
  if(page==="Notifications"){
   const requestToken=token, version=renderId, scope=state, recipient=user.id;
+  const pendingAtStart=scope.noticeWrite?.inFlight===true;
   const current=()=>requestToken===token&&scope===state&&version===renderId&&page==="Notifications"&&user?.id===recipient;
   // A new load cannot leave an older snapshot actionable, but obsolete
   // asynchronous responses also cannot erase a newer verified inbox.
-  scope.notifications=null;scope.notificationVersion=null;
+  scope.notifications=null;scope.notificationVersion=null;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
   let rows;
   try{
    const response=await api("/notifications");
    if(!current())return "";
    rows=noticeSnapshot(response,recipient);
-   if(rows===null)return noticeUnavailable("The inbox response could not be verified. The notification list is hidden. Retry to check your inbox.",scope.noticeWrite?.inFlight===true);
+   if(rows===null){if(!pendingAtStart&&!scope.noticeWrite?.inFlight)noticeBadgeSet(null);return noticeUnavailable("The inbox response could not be verified. The notification list is hidden. Retry to check your inbox.",scope.noticeWrite?.inFlight===true);}
   }catch(err){
    if(!current())return "";
+   if(!pendingAtStart&&!scope.noticeWrite?.inFlight)noticeBadgeSet(null);
    return noticeUnavailable("The inbox could not be loaded. Retry to check your inbox.",scope.noticeWrite?.inFlight===true);
   }
   scope.notifications=rows;scope.notificationVersion=version;const unread=rows.filter(x=>!x.read).length;
+  if(!pendingAtStart&&!scope.noticeWrite?.inFlight)noticeBadgeSet(unread);
   if(scope.noticeAcknowledged){
    scope.noticeMessage=unread?"The server acknowledged the read update. Some notifications are still unread; use the Unread filter to review them.":"Read status updated.";
    scope.noticeAcknowledged=false;
@@ -193,7 +232,7 @@ async function noticeRender(focus=noticeFocusKey()){
 async function markNotificationsRead(){
  if(!user||page!=="Notifications"||state.noticeWrite?.inFlight||state.notificationVersion!==renderId||!state.notifications?.some(n=>!n.read))return;
  const requestToken=token, scope=state;
- const write={inFlight:true};scope.noticeWrite=write;
+ const write={inFlight:true};scope.noticeWrite=write;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
  scope.noticeMessage="";scope.noticeAcknowledged=false;
  const status=document.querySelector("#noticeStatus");if(status)status.textContent="Updating read status…";
  document.querySelectorAll('[data-act="read"], [data-act="notice-refresh"]').forEach(b=>b.disabled=true);
@@ -205,17 +244,18 @@ async function markNotificationsRead(){
   scope.noticeMessage="The server acknowledged the read update. Refresh the inbox to verify current status.";
   // Never mutate the cached rows based on an acknowledgement alone.
   write.inFlight=false;
-  if(page==="Notifications")await noticeRender();
+  if(page==="Notifications")await noticeRender();else void noticeBadgeRefresh(renderId);
  }catch(err){
   if(token!==requestToken||scope!==state)return;
   scope.noticeMessage="Read status could not be confirmed. Refresh the inbox to check current status or try again.";
   write.inFlight=false;
   if(page==="Notifications"){
+   noticeBadgeSet(null);
    const msg=document.querySelector("#noticeStatus");if(msg)msg.textContent=scope.noticeMessage;
    document.querySelectorAll('[data-act="read"], [data-act="notice-refresh"]').forEach(b=>b.disabled=false);
    const focus=document.activeElement;
    if(!focus||focus===document.body||focus.dataset?.act==="read")(document.querySelector('[data-act="read"]')||document.querySelector('[data-act="notice-refresh"]'))?.focus?.();
-  }
+  }else void noticeBadgeRefresh(renderId);
  }finally{if(scope===state&&scope.noticeWrite===write)write.inFlight=false;}
 }
 async function commonSignOut(){

@@ -162,3 +162,13 @@ button.text-button{background:none;border:0;color:var(--green);padding:6px 0;tex
  .landing-step p{grid-column:2}
  .landing-footer .landing-wrap{gap:12px}
 }
+
+/* Recipient-scoped, point-in-time unread counts. A missing snapshot is not 0. */
+.notice-nav-badge{display:inline-flex;align-items:center;justify-content:center;min-width:19px;height:19px;padding:0 4px;border-radius:10px;background:#245a42;color:#fff;font-size:10px;font-weight:750;line-height:1;font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
+.notice-nav-badge[hidden]{display:none}
+.notice-nav-badge[data-state="unknown"]{background:#6e746d;color:#fff}
+.sidebar .notice-nav-badge{margin-left:auto}
+.topbar .notice-nav-badge{margin-left:3px;vertical-align:middle}
+.farmer-shell .nav[data-act="nav:Notifications"]{position:relative}
+.farmer-shell .notice-nav-badge{position:absolute;top:0;right:0;min-width:16px;height:16px;border:1px solid #fff;font-size:9px;padding:0 3px}
+.farmer-bottom-nav .notice-nav-badge{top:2px;right:4px}
