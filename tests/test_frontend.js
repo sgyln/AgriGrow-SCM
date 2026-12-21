@@ -139,6 +139,15 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdInventory){fixture.holdInventory=false;return await new Promise(resolve=>fixture.releaseInventory=()=>resolve(result));}
    return result;
   }
+  const ledgerPath=endpoint.match(/^\/inventory\/(\d+)\/movements$/);
+  if(ledgerPath){
+   const listingId=Number(ledgerPath[1]),data=fixture.ledgerByListing&&Object.hasOwn(fixture.ledgerByListing,listingId)?
+    fixture.ledgerByListing[listingId]:Object.hasOwn(fixture,"ledgerMovements")?fixture.ledgerMovements:
+    [{id:11,listing_id:101,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}];
+   const result=fixture.ledgerFailure?response({detail:"Ledger unavailable"},503):response(data);
+   if(fixture.holdLedger){fixture.holdLedger=false;return await new Promise(resolve=>fixture.releaseLedger=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/suppliers"&&fixture.supplierFailure)return response({detail:"Supplier directory unavailable"},503);
   if(endpoint==="/purchase-orders"&&fixture.purchaseOrdersFailure)return response({detail:"Purchase orders unavailable"},503);
   if(endpoint==="/purchase-orders"&&Object.hasOwn(fixture,"dashboardPurchaseOrders"))return response(fixture.dashboardPurchaseOrders);
@@ -160,7 +169,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   if(endpoint==="/health"&&Object.hasOwn(fixture,"dashboardHealth"))return response(fixture.dashboardHealth);
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
   const endpoints={"/config":{demo,database:demo?"Local SQLite":"Supabase PostgreSQL"},"/me":who,"/listings":[product],
-   "/inventory":[product],"/inventory/101/movements":Object.hasOwn(fixture,"ledgerMovements")?fixture.ledgerMovements:[{id:11,listing_id:101,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
+   "/inventory":[product],
    "/suppliers":fixture.suppliers,"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
    "/orders":[order,completed],"/notifications":fixture.notifications,"/health":{status:"ok",database:"sqlite"},
    "/audit":[audit],"/admin/stores":fixture.stores,"/admin/users":[account],"/staff":[account],"/reports":report};
@@ -3571,7 +3580,8 @@ test("adjustment review reads full manager-scoped posted history, pages with fix
  assert.deepEqual(adjustmentLinks(markup),[101],"Historic orphaned listing must not become a ledger link");
  assert.doesNotMatch(markup,/data-act="mg-adjustment-older"|Posted reason 50/);
  assert.deepEqual(adjustmentHistoryRequest(h).query,{...adjustmentQuery,before_id:"801"});
- h.run('mgFilter("movements").q="Previous unrelated filter"');
+ h.run('managementState().selected=101;mgFilter("movements").q="Previous unrelated filter"');
+ assert.equal(h.run('mgFilter("movements").q'),"Previous unrelated filter");
  const ledger=await h.action("mg-adjustment-ledger:101");
  assert.match(ledger,/Stock movement ledger/);
  assert.match(ledger,/data-act="mg-back:Adjustment review"/);
@@ -3752,7 +3762,12 @@ test("adjustment ledger drill-through verifies the actual movement listing and r
  ]){
   await h.render("Adjustment review");
   h.fixture.ledgerMovements=value;
-  await assert.rejects(h.action("mg-adjustment-ledger:101"),/ledger|movement|verified/i);
+  const failed=await h.action("mg-adjustment-ledger:101");
+  assert.match(failed,/Movement history unavailable/i);
+  assert.match(failed,/data-act="mg-ledger-retry"/);
+  assert.match(failed,/On hand/);
+  assert.match(failed,/Rice &lt;unsafe&gt;/);
+  assert.doesNotMatch(failed,/Foreign ledger marker|Verified movement|data-mg-table="movements"|data-mg-filter="movements"/);
  }
  await h.render("Adjustment review");
  h.fixture.ledgerMovements=[movement];
@@ -3761,4 +3776,225 @@ test("adjustment ledger drill-through verifies the actual movement listing and r
  assert.match(markup,/Verified movement/);
  assert.doesNotMatch(markup,/Foreign ledger marker/);
  adjustmentOnlyRead(h);
+});
+
+// S05: the stock snapshot and movement response are independent read boundaries.
+// All data below is VM-local and the harness rejects unexpected writes.
+const ledgerRowsForStock=[
+ {id:54,listing_id:101,created:"2026-12-17T16:30:00Z",kind:"Receipt",delta:4,source:"PO-202 <unsafe>",actor:"QA receiver",reason:"New bags"},
+ {id:53,listing_id:101,created:"2026-12-17T15:59:59Z",kind:"Issue",delta:-2,source:"ORD-201",actor:"QA release",reason:"Released harvest"},
+ {id:52,listing_id:101,created:"2026-12-16T16:01:00Z",kind:"Adjustment",delta:-1,source:"Manual",actor:"QA manager",reason:"Damage count"},
+ {id:51,listing_id:101,created:"2026-12-15T16:00:00Z",kind:"Return",delta:1,source:"ORD-200",actor:"QA return",reason:"Returned bag"},
+ {id:50,listing_id:101,created:"2026-12-15T01:00:00Z",kind:"Opening",delta:3,source:"Opening",actor:"QA manager",reason:""}
+];
+const stockLedgerReads=h=>h.requests.filter(r=>/\/inventory\/\d+\/movements$/.test(r.endpoint));
+const stockSnapshotReads=h=>h.requests.filter(r=>r.endpoint==="/inventory");
+const stockLedgerOnlyRead=h=>assert.ok(h.requests.every(r=>r.method==="GET"));
+const stockLedgerDirect=async(h,id=101)=>{
+ assert.equal(h.run('applyRoute("#/inventory-detail/'+id+'")'),true);
+ return await h.render("Inventory detail");
+};
+function assertVerifiedStock(markup,counts=[5,2,3,4]){
+ for(const [i,heading] of ["On hand","Reserved","Available","Low-stock threshold"].entries()){
+  assert.ok(markup.includes(`<span>${heading}</span><strong>${counts[i]}</strong><small>bag</small>`),heading+" verified balance missing");
+ }
+ assert.match(markup,/Rice &lt;unsafe&gt;/);
+ assert.match(markup,/bag/);
+ assert.match(markup,/Refresh inventory/);
+ assert.match(markup,/Batch and lot inventory/);
+ assert.match(markup,/Not available yet/);
+}
+function assertUnavailableLedger(markup){
+ assertVerifiedStock(markup);
+ assert.match(markup,/Movement history unavailable/i);
+ assert.match(markup,/Retry ledger/);
+ assert.match(markup,/data-act="mg-ledger-retry"/);
+ assert.doesNotMatch(markup,/data-mg-table="movements"|data-mg-filter="movements"|No recorded movements\.|No matching movements\.|foreign row marker|Damage count|Released harvest|New bags/);
+}
+test("inventory detail uses current scoped balances and actual verified movement rows for manager and staff",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);
+  h.fixture.ledgerMovements=ledgerRowsForStock;
+  await h.render("Inventory");
+  let markup=await h.action("mg-stock:101");
+  assertVerifiedStock(markup);
+  assert.match(markup,/Stock movement ledger/);
+  assert.match(markup,/Timestamp \(PHT\)/);
+  assert.match(markup,/Quantity change/);
+  assert.match(markup,/PO-202 &lt;unsafe&gt;/);
+  assert.match(markup,/\+4/);
+  assert.match(markup,/-2/);
+  const displayedOrder=["New bags","Released harvest","Damage count","Returned bag"].map(text=>markup.indexOf(text));
+  assert.ok(displayedOrder.every((v,i)=>v>=0&&(i===0||v>displayedOrder[i-1])),"Server descending movement order should be preserved");
+  if(role==="manager")assert.match(markup,/data-act="adjust:101"/);
+  else assert.doesNotMatch(markup,/data-act="adjust:|data-act="edit:/);
+  // Direct route must perform the same fresh independent GETs, not read a
+  // previous listing's cached balance/history or upgrade a staff account.
+  const readsBefore=[stockSnapshotReads(h).length,stockLedgerReads(h).length];
+  markup=await stockLedgerDirect(h);
+  assertVerifiedStock(markup);
+  assert.match(markup,/Released harvest/);
+  assert.equal(stockSnapshotReads(h).length,readsBefore[0]+1);
+  assert.equal(stockLedgerReads(h).length,readsBefore[1]+1);
+  h.fixture.dashboardInventory=[{...product,on_hand:9,reserved:2,available:7}];
+  h.fixture.ledgerMovements=[{...ledgerRowsForStock[0],id:55,reason:"Fresh verified receipt"}];
+  markup=await h.action("reload");
+  assertVerifiedStock(markup,[9,2,7,4]);
+  assert.match(markup,/Fresh verified receipt/);
+  assert.doesNotMatch(markup,/Released harvest/);
+  assert.equal(stockSnapshotReads(h).length,readsBefore[0]+2);
+  assert.equal(stockLedgerReads(h).length,readsBefore[1]+2);
+  stockLedgerOnlyRead(h);
+ }
+ for(const role of ["farmer","admin"]){
+  const h=await harness(role);
+  assert.equal(h.run('applyRoute("#/inventory-detail/101")'),false);
+  assert.equal(h.run('applyRoute("#/adjustment-ledger/101")'),false);
+  assert.equal(stockLedgerReads(h).length,0);
+ }
+});
+
+test("inventory detail rejects malformed current inventory before requesting a ledger",async()=>{
+ const h=await harness("manager");
+ await stockLedgerDirect(h);
+ const before=stockLedgerReads(h).length;
+ for(const bad of [null,[],[{...product,store_id:2}], [product,{...product}], [{...product,available:6}], [{...product,id:"101"}]]){
+  h.fixture.dashboardInventory=bad;
+  await assert.rejects(stockLedgerDirect(h),/inventory|listing/i);
+  assert.equal(stockLedgerReads(h).length,before,"Unverified or absent listing must not request its movements");
+ }
+ delete h.fixture.dashboardInventory;
+ h.fixture.inventoryFailure=true;
+ await assert.rejects(stockLedgerDirect(h),/inventory|request|unavailable/i);
+ assert.equal(stockLedgerReads(h).length,before);
+ stockLedgerOnlyRead(h);
+});
+
+test("inventory detail retains independent verified balances when ledger transport or shape fails",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);
+  const row=ledgerRowsForStock[0];
+  h.fixture.ledgerMovements=ledgerRowsForStock;await stockLedgerDirect(h);
+  for(const value of [
+   null,{},[null],[{...row,listing_id:102,reason:"foreign row marker"}],
+   [{...row,id:0}],[{...row,id:1.5}],[{...row,id:"54"}],
+   [row,{...row}],[ledgerRowsForStock[1],row],
+   [{...row,kind:"Reserved"}],[{...row,kind:"Issue",delta:4}],[{...row,kind:"Receipt",delta:-4}],
+   [{...row,delta:0}],[{...row,delta:0.5}],
+   [{...row,delta:Number.MAX_SAFE_INTEGER+1}],[{...row,delta:"4"}],
+   [{...row,created:"invalid"}],[{...row,created:"2026-02-30T01:00:00Z"}],
+   [{...row,created:"2026-12-17T16:00:00+08:00"}],
+   [{...row,source:null}],[{...row,actor:null}],[{...row,reason:null}]
+  ]){
+   h.fixture.ledgerMovements=value;
+   assertUnavailableLedger(await stockLedgerDirect(h));
+  }
+  h.fixture.ledgerFailure=true;
+  assertUnavailableLedger(await h.action("mg-ledger-retry"));
+  h.fixture.ledgerFailure=false;
+  h.fixture.ledgerMovements=ledgerRowsForStock;
+  const before=[stockSnapshotReads(h).length,stockLedgerReads(h).length];
+  const recovered=await h.action("mg-ledger-retry");
+  assert.match(recovered,/Damage count/);
+  assert.doesNotMatch(recovered,/Movement history unavailable/);
+  assert.equal(stockSnapshotReads(h).length,before[0]+1);
+  assert.equal(stockLedgerReads(h).length,before[1]+1);
+  stockLedgerOnlyRead(h);
+ }
+});
+
+test("inventory movement filters combine literal matching and Philippine calendar dates without fabricating rows",async()=>{
+ const h=await harness("manager");
+ h.fixture.ledgerMovements=ledgerRowsForStock;
+ await stockLedgerDirect(h);
+ // 15:59 UTC still Dec 17 PHT; 16:30 UTC is already Dec 18 PHT.
+ h.run('Object.assign(mgFilter("movements"),{start:"2026-12-17",end:"2026-12-17"})');
+ let markup=await h.render("Inventory detail");
+ assert.match(markup,/Released harvest/);
+ assert.match(markup,/Damage count/);
+ assert.doesNotMatch(markup,/New bags|Returned bag/);
+ h.run('Object.assign(mgFilter("movements"),{q:"  QA RELEASE  ",kind:"Issue"})');
+ markup=await h.render("Inventory detail");
+ assert.match(markup,/Released harvest/);
+ assert.doesNotMatch(markup,/Damage count|New bags|Returned bag/);
+ h.run('Object.assign(mgFilter("movements"),{q:"not-a-real-source"})');
+ markup=await h.render("Inventory detail");
+ assert.match(markup,/No matching movements\./);
+ assert.doesNotMatch(markup,/No recorded movements\.|Movement history unavailable/);
+ h.run('Object.assign(mgFilter("movements"),{q:"",kind:"",start:"2026-12-18",end:"2026-12-16"})');
+ markup=await h.render("Inventory detail");
+ assert.match(markup,/Check the movement filters and date range\./);
+ assert.doesNotMatch(markup,/Released harvest|New bags|No matching movements\.|No recorded movements\./);
+ h.run('Object.assign(mgFilter("movements"),{start:"2026-02-30",end:""})');
+ markup=await h.render("Inventory detail");
+ assert.match(markup,/Check the movement filters and date range\./);
+ await h.action("mg-clear:movements");
+ markup=await h.render("Inventory detail");
+ assert.match(markup,/Released harvest/);
+ assert.match(markup,/New bags/);
+ h.fixture.ledgerMovements=[];
+ markup=await h.render("Inventory detail");
+ assert.match(markup,/No recorded movements\./);
+ assert.doesNotMatch(markup,/No matching movements\.|Movement history unavailable/);
+ stockLedgerOnlyRead(h);
+});
+
+test("inventory movement filters are retained per listing and across retry, never shared with another listing",async()=>{
+ const h=await harness("manager");
+ h.fixture.dashboardInventory=[product,{...product,id:102,name:"Other own listing",sku:"SEED-2"}];
+ h.fixture.ledgerByListing={101:ledgerRowsForStock,102:[{...ledgerRowsForStock[0],id:60,listing_id:102,reason:"Other listing receipt"}]};
+ await stockLedgerDirect(h);
+ h.run('Object.assign(mgFilter("movements"),{q:"Damage",kind:"Adjustment"})');
+ let markup=await h.render("Inventory detail");
+ assert.match(markup,/Damage count/);
+ assert.doesNotMatch(markup,/New bags/);
+ h.fixture.ledgerFailure=true;
+ assertUnavailableLedger(await h.render("Inventory detail"));
+ h.fixture.ledgerFailure=false;
+ markup=await h.action("mg-ledger-retry");
+ assert.match(markup,/Damage count/);
+ assert.doesNotMatch(markup,/New bags/);
+ markup=await h.action("mg-stock:102");
+ assert.match(markup,/Other listing receipt/);
+ assert.doesNotMatch(markup,/Damage count|No matching movements\./);
+ h.run('mgFilter("movements").q="not present"');
+ markup=await h.render("Inventory detail");
+ assert.match(markup,/No matching movements\./);
+ markup=await h.action("mg-stock:101");
+ assert.match(markup,/Damage count/);
+ assert.doesNotMatch(markup,/New bags|Other listing receipt|No matching movements\./);
+ stockLedgerOnlyRead(h);
+});
+
+test("inventory detail discards obsolete balance and movement fetches across listing navigation",async()=>{
+ const h=await harness("manager");
+ h.fixture.dashboardInventory=[product,{...product,id:102,name:"Other own listing",sku:"SEED-2"}];
+ h.fixture.ledgerByListing={101:ledgerRowsForStock,102:[{...ledgerRowsForStock[0],id:60,listing_id:102,reason:"New listing ledger marker"}]};
+ await stockLedgerDirect(h);
+ h.fixture.holdLedger=true;
+ const staleMovement=h.run('managementState().selected=101;page="Inventory detail";render()');
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseLedger,"function");
+ let active=await h.action("mg-stock:102");
+ assert.match(active,/New listing ledger marker/);
+ h.fixture.releaseLedger();await staleMovement;
+ assert.equal(h.run("managementState().selected"),102);
+ // A client filter re-render uses the active verified cached listing, so
+ // releasing a stale request cannot substitute another listing's rows.
+ h.run('mgRefresh("movements")');
+ const renderedRows=h.run('document.querySelector(\'[data-mg-table="movements"]\').innerHTML');
+ assert.match(renderedRows,/New listing ledger marker/);
+ assert.doesNotMatch(renderedRows,/Damage count|New bags/);
+ h.fixture.holdInventory=true;
+ const staleBalance=h.run('managementState().selected=101;page="Inventory detail";render()');
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseInventory,"function");
+ const before=stockLedgerReads(h).length;
+ active=await h.action("mg-stock:102");
+ assert.match(active,/New listing ledger marker/);
+ h.fixture.releaseInventory();await staleBalance;
+ assert.equal(stockLedgerReads(h).length,before+1,"Stale inventory result must not trigger an obsolete ledger request");
+ h.run('mgRefresh("movements")');
+ assert.match(h.run('document.querySelector(\'[data-mg-table="movements"]\').innerHTML'),/New listing ledger marker/);
+ stockLedgerOnlyRead(h);
 });

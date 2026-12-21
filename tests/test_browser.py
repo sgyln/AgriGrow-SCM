@@ -276,13 +276,15 @@ class BrowserAcceptance(unittest.TestCase):
         manager.route(ledger_pattern, bad_ledger)
         try:
             main.get_by_role("button", name=f"View ledger for listing #{listing_id}", exact=True).click()
-            self.expect(main.locator(".workspace-error")).to_contain_text("ledger could not be verified")
+            self.ready(manager, listing["name"])
+            self.expect(main.locator(".mg-ledger-error")).to_contain_text("Movement history unavailable")
             self.expect(main).not_to_contain_text(prefix + " mismatched movement")
-            self.expect(main.locator('[data-mg-table="movements"]')).to_have_count(0)
+            self.expect(main.locator('[data-mg-table="movements"] tbody tr')).to_have_count(0)
+            self.expect(main.locator(".mg-stat").filter(has_text="On hand").locator("strong")).to_have_text(f'{listing["on_hand"]:,}')
         finally:
             manager.unroute(ledger_pattern, bad_ledger)
         with manager.expect_response(lambda r: urlsplit(r.url).path == f"/api/v1/inventory/{listing_id}/movements" and r.status == 200):
-            main.get_by_role("button", name="Retry", exact=True).click()
+            main.get_by_role("button", name="Retry ledger", exact=True).click()
         self.ready(manager, listing["name"])
         self.expect(main).to_contain_text("Stock movement ledger")
         with manager.expect_response(is_history) as returned:
@@ -1135,6 +1137,264 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(staff.locator(".mg-details")).to_contain_text(prefix + "-Low")
         self.expect(staff.get_by_role("button", name="Edit listing", exact=True)).to_have_count(0)
         self.expect(staff.get_by_role("button", name="Adjust stock", exact=True)).to_have_count(0)
+
+    def test_inventory_detail_validated_ledger_independent_recovery(self):
+        # Keep these fixtures entirely within the suite's disposable SQLite
+        # store; browser interactions below must only read actual API records.
+        prefix = f"QA-S05-{secrets.token_hex(4)}"
+        ids = {}
+        with sqlite3.connect(self.fixture_db) as db:
+            for label, sid, hand, reserved in (
+                ("Stock", 1, 15, 3), ("Empty", 1, 0, 0), ("Foreign", 2, 9, 0),
+            ):
+                ids[label] = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,"
+                    "reserved,threshold,active) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (sid, prefix + "-" + label, prefix + " " + label, "Seeds",
+                     "QA bag", 12500, hand, reserved, 4, 1),
+                ).lastrowid
+            db.executemany(
+                "INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created)"
+                " VALUES(?,?,?,?,?,?,?)",
+                [
+                    (ids["Stock"], 12, "Opening", prefix + " opening", prefix + " actor",
+                     prefix + " initial count", "2026-01-02T15:30:00+00:00"),
+                    (ids["Stock"], -2, "Adjustment", "Manual", prefix + " actor",
+                     prefix + " recount <verified>", "2026-01-02T16:05:00+00:00"),
+                    (ids["Stock"], 5, "Receipt", prefix + " receipt", "Store QA",
+                     prefix + " delivery", "2026-01-03T00:45:00Z"),
+                    (ids["Foreign"], 9, "Opening", prefix + " foreign source", "Store QA",
+                     prefix + " foreign movement", "2026-01-03T02:00:00Z"),
+                ],
+            )
+            initial_stock = db.execute(
+                "SELECT id,on_hand,reserved FROM listings ORDER BY id").fetchall()
+            initial_movements = db.execute("SELECT * FROM movements ORDER BY id").fetchall()
+            initial_audit = db.execute("SELECT * FROM audit ORDER BY id").fetchall()
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                for listing_id in ids.values():
+                    db.execute("DELETE FROM movements WHERE listing_id=?", (listing_id,))
+                    db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+        self.addCleanup(remove_fixtures)
+
+        stock_id = ids["Stock"]
+        stock_path = f"/inventory/{stock_id}/movements"
+        ledger_pattern = "**/api/v1" + stock_path
+        inventory_pattern = "**/api/v1/inventory"
+        stock_route = f"/#/inventory-detail/{stock_id}"
+
+        def get(p, path):
+            headers = {"Authorization": "Bearer " + p.evaluate("sessionStorage.getItem('agri_token')")}
+            response = p.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+
+        def main(p):
+            return p.locator("#main")
+
+        def rows(p):
+            return main(p).locator('[data-mg-table="movements"] tbody tr')
+
+        def filters(p):
+            return main(p).locator('[data-mg-filter="movements"]')
+
+        def refresh(p):
+            main(p).get_by_role("button", name="Refresh inventory", exact=True).click()
+            self.ready(p, prefix + " Stock")
+
+        def balance(p, listing):
+            self.ready(p, listing["name"])
+            for label, value in (("On hand", listing["on_hand"]),
+                                 ("Reserved", listing["reserved"]),
+                                 ("Available", listing["available"]),
+                                 ("Low-stock threshold", listing["threshold"])):
+                stat = main(p).locator(".mg-stat").filter(has_text=label)
+                self.expect(stat.locator("strong")).to_have_text(f"{value:,}")
+                self.expect(stat).to_contain_text(listing["unit"])
+            self.expect(main(p).locator(".mg-details")).to_contain_text(listing["sku"])
+            self.expect(main(p)).to_contain_text("Batch and lot inventory")
+            self.expect(main(p)).to_contain_text("Not available yet")
+
+        def check_rows(p, records):
+            self.expect(rows(p)).to_have_count(len(records))
+            for i, entry in enumerate(records):
+                cells = rows(p).nth(i).get_by_role("cell")
+                self.expect(cells.nth(1)).to_have_text(entry["kind"])
+                self.expect(cells.nth(2)).to_contain_text(f'{entry["delta"]:+,}')
+                self.expect(cells.nth(2)).to_contain_text("QA bag")
+                self.expect(cells.nth(3)).to_have_text(entry["source"])
+                self.expect(cells.nth(4)).to_have_text(entry["actor"])
+                self.expect(cells.nth(5)).to_have_text(entry["reason"])
+
+        def ledger_failed(p, listing):
+            balance(p, listing)
+            self.expect(main(p).locator(".mg-ledger-error")).to_contain_text("Movement history unavailable")
+            self.expect(rows(p)).to_have_count(0)
+            self.expect(main(p)).not_to_contain_text(prefix + " foreign movement")
+            self.expect(main(p)).not_to_contain_text("No recorded movements.")
+            self.expect(main(p)).not_to_contain_text("No matching movements.")
+            self.expect(main(p).get_by_role("button", name="Retry ledger", exact=True)).to_be_visible()
+
+        manager = self.start_role("manager", 390)
+        listings = get(manager, "/inventory")
+        self.assertFalse(any(x["id"] == ids["Foreign"] for x in listings))
+        stock = next(x for x in listings if x["id"] == stock_id)
+        empty = next(x for x in listings if x["id"] == ids["Empty"])
+        history = get(manager, stock_path)
+        self.assertEqual(len(history), 3)
+        self.assertEqual([x["kind"] for x in history], ["Receipt", "Adjustment", "Opening"])
+        self.assertEqual(get(manager, f"/inventory/{ids['Empty']}/movements"), [])
+        manager_requests = []
+        manager.on("request", lambda r: manager_requests.append(r) if "/api/v1/" in r.url else None)
+        self.go(manager, "Inventory", 390)
+        main(manager).locator(f'[data-act="mg-stock:{stock_id}"]').click()
+        balance(manager, stock)
+        self.expect(main(manager).get_by_role("button", name="Adjust stock", exact=True)).to_be_visible()
+        table = main(manager).locator('[data-mg-table="movements"]')
+        self.expect(table.get_by_role("columnheader")).to_have_text(
+            ["Timestamp (PHT)", "Movement", "Quantity change", "Source", "Actor", "Reason"])
+        check_rows(manager, history)
+        for width in (360, 390, 768, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(manager)
+
+        # Search and movement kind intersect, rather than silently applying
+        # only one filter. PHT midnight falls at 16:00 on the previous UTC day.
+        form = filters(manager)
+        search = form.locator('input[name="q"]')
+        kind = form.locator('select[name="kind"]')
+        start, end = form.locator('input[name="start"]'), form.locator('input[name="end"]')
+        clear = form.get_by_role("button", name="Clear filters", exact=True)
+        search.fill(prefix + " actor")
+        check_rows(manager, history[1:])
+        kind.select_option("Receipt")
+        self.expect(table).to_contain_text("No matching movements.")
+        self.expect(rows(manager)).to_have_count(0)
+        clear.click()
+        start.fill("2026-01-03")
+        end.fill("2026-01-03")
+        check_rows(manager, history[:2])
+        kind.select_option("Adjustment")
+        check_rows(manager, history[1:2])
+        start.fill("2026-01-04")
+        self.expect(main(manager)).to_contain_text("Check the movement filters and date range.")
+        self.expect(rows(manager)).to_have_count(0)
+        self.expect(main(manager)).not_to_contain_text("No matching movements.")
+        clear.click()
+        search.fill(prefix + " recount")
+        check_rows(manager, history[1:2])
+
+        # A rejected/malformed ledger must not replace the valid balance with
+        # false zero or show stale movements; a retry retains the filter.
+        def unavailable(route):
+            route.fulfill(status=503, json={"detail": "Synthetic ledger outage"})
+
+        def bad_movement(route):
+            reply = route.fetch().json()
+            route.fulfill(json=[{**reply[0], "listing_id": ids["Foreign"],
+                                 "reason": prefix + " foreign movement"}])
+
+        def duplicate(route):
+            reply = route.fetch().json()
+            route.fulfill(json=[reply[0], reply[0]])
+
+        for intercept in (unavailable, bad_movement, duplicate):
+            with self.subTest(ledger_error=intercept.__name__):
+                manager.route(ledger_pattern, intercept)
+                try:
+                    refresh(manager)
+                    ledger_failed(manager, stock)
+                finally:
+                    manager.unroute(ledger_pattern, intercept)
+                main(manager).get_by_role("button", name="Retry ledger", exact=True).click()
+                balance(manager, stock)
+                self.expect(search).to_have_value(prefix + " recount")
+                check_rows(manager, history[1:2])
+
+        # Empty listing is not a failed or filtered ledger; opening it must
+        # not reuse search text from the other listing.
+        self.go(manager, "Inventory", 1440)
+        main(manager).locator(f'[data-act="mg-stock:{ids["Empty"]}"]').click()
+        balance(manager, empty)
+        self.expect(filters(manager).locator('input[name="q"]')).to_have_value("")
+        self.expect(main(manager)).to_contain_text("No recorded movements.")
+        self.expect(main(manager)).not_to_contain_text("No matching movements.")
+        self.expect(main(manager).locator(".mg-ledger-error")).to_have_count(0)
+        self.go(manager, "Inventory", 1440)
+        main(manager).locator(f'[data-act="mg-stock:{stock_id}"]').click()
+        balance(manager, stock)
+        self.expect(search).to_have_value(prefix + " recount")
+        check_rows(manager, history[1:2])
+
+        # A malformed inventory snapshot is the primary gate. It never
+        # authorizes a ledger request or stock adjustment, even on refresh.
+        def bad_inventory(route):
+            reply = route.fetch().json()
+            route.fulfill(json=[*reply, {**reply[0], "id": ids["Foreign"], "store_id": 2,
+                                        "name": prefix + " foreign inventory"}])
+
+        reads_before = len([r for r in manager_requests if urlsplit(r.url).path == "/api/v1" + stock_path])
+        manager.route(inventory_pattern, bad_inventory)
+        try:
+            main(manager).get_by_role("button", name="Refresh inventory", exact=True).click()
+            self.expect(main(manager).locator(".workspace-error")).to_contain_text("Inventory data unavailable")
+            self.expect(main(manager).locator(".mg-stat")).to_have_count(0)
+            self.expect(main(manager).locator('[data-act^="adjust:"]')).to_have_count(0)
+            self.expect(rows(manager)).to_have_count(0)
+            self.expect(main(manager)).not_to_contain_text(prefix + " foreign inventory")
+            self.assertEqual(len([r for r in manager_requests if urlsplit(r.url).path == "/api/v1" + stock_path]),
+                             reads_before)
+        finally:
+            manager.unroute(inventory_pattern, bad_inventory)
+        main(manager).get_by_role("button", name="Retry", exact=True).click()
+        balance(manager, stock)
+        self.expect(search).to_have_value(prefix + " recount")
+        check_rows(manager, history[1:2])
+        self.assertTrue(all(r.method == "GET" for r in manager_requests))
+
+        # Staff access and direct reloads run through the same ledger checks,
+        # but never expose manager controls or the adjustment-review route.
+        staff = self.start_role("staff", 360)
+        self.assertEqual(get(staff, stock_path), history)
+        staff_requests = []
+        staff.on("request", lambda r: staff_requests.append(r) if "/api/v1/" in r.url else None)
+        staff.goto(self.url + stock_route)
+        staff.reload()
+        balance(staff, stock)
+        check_rows(staff, history)
+        self.expect(main(staff).locator('[data-act^="adjust:"]')).to_have_count(0)
+        self.expect(main(staff).locator('[data-act^="edit:"]')).to_have_count(0)
+        self.no_page_overflow(staff)
+
+        def wrong_order(route):
+            reply = route.fetch().json()
+            route.fulfill(json=list(reversed(reply)))
+
+        def zero_delta(route):
+            reply = route.fetch().json()
+            route.fulfill(json=[{**reply[0], "delta": 0}])
+
+        for intercept in (wrong_order, zero_delta):
+            with self.subTest(staff_ledger_error=intercept.__name__):
+                staff.route(ledger_pattern, intercept)
+                try:
+                    staff.reload()
+                    ledger_failed(staff, stock)
+                    self.expect(main(staff).locator('[data-act^="adjust:"]')).to_have_count(0)
+                finally:
+                    staff.unroute(ledger_pattern, intercept)
+                main(staff).get_by_role("button", name="Retry ledger", exact=True).click()
+                balance(staff, stock)
+                check_rows(staff, history)
+
+        self.assertTrue(all(r.method == "GET" for r in staff_requests))
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute("SELECT id,on_hand,reserved FROM listings ORDER BY id").fetchall(),
+                             initial_stock)
+            self.assertEqual(db.execute("SELECT * FROM movements ORDER BY id").fetchall(), initial_movements)
+            self.assertEqual(db.execute("SELECT * FROM audit ORDER BY id").fetchall(), initial_audit)
 
     def test_manager_catalog_stock_and_farmer_price_snapshot(self):
         manager = self.start_role("manager", 1024)
