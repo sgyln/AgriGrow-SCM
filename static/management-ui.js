@@ -41,7 +41,13 @@ const mgStat=(label,value,sub="")=>`<div class="card mg-stat"><span>${e(label)}<
 const mgBack=(label,pageName)=>btn("← "+label,"mg-back:"+pageName,"secondary mg-back");
 const mgDetails=items=>`<dl class="mg-details">${items.map(([label,value])=>`<div><dt>${e(label)}</dt><dd>${value}</dd></div>`).join("")}</dl>`;
 const mgPending=(heading,explanation)=>`<section class="card mg-unavailable"><h2>${e(heading)}</h2><p>${e(explanation)}</p><span class="pill">Not available yet</span></section>`;
-const mgFilter=(name)=>managementState().filters[name]||(managementState().filters[name]={});
+const mgMovementFilterKey=()=>String(managementState().selected);
+function mgFilter(name){
+ const m=managementState();
+ if(name==="movements"){const filters=m.movementFilters||(m.movementFilters=Object.create(null));return filters[mgMovementFilterKey()]||(filters[mgMovementFilterKey()]={});}
+ return m.filters[name]||(m.filters[name]={});
+}
+function mgClearMovementFilters(){const m=managementState();if(m.movementFilters)delete m.movementFilters[mgMovementFilterKey()];}
 const mgFind=(rows,query,fields)=>!query||fields.some(k=>String(rows[k]??"").toLocaleLowerCase().includes(query.toLocaleLowerCase().trim()));
 const mgSearch=(label,name,value="")=>field(label,name,"search",value,"placeholder='Search…' autocomplete=off");
 const mgFilterBox=(kind,filters)=>`<div class="mg-filter tools" data-mg-filter="${kind}">${filters}${btn("Clear filters","mg-clear:"+kind,"secondary")}</div>`;
@@ -129,26 +135,64 @@ async function mgInventory(){
  ${mgTableBox(kind,html,visible.length)}</section>`+
  (alerts?mgPending("Expiry alerts and acknowledgement","Batch expiry dates and individual acknowledgement are not exposed by the current API. Alerts shown here are calculated from current stock and thresholds."):mgNotice("Available stock is on hand minus reserved. Quantities use each listing’s current base unit."));
 }
+// Movement IDs and quantities are server records; only a complete validated
+// listing ledger may drive filters. Date filtering uses the displayed PHT day.
+const mgMovementKinds=["Opening","Adjustment","Receipt","Issue","Return"];
+function mgMovementLedgerValid(rows,id){
+ const seen=new Set();
+ return Array.isArray(rows)&&rows.every((x,i)=>{
+  if(!x||x.listing_id!==id||!Number.isSafeInteger(x.id)||x.id<=0||seen.has(x.id)||i>0&&x.id>=rows[i-1].id||
+   !Number.isSafeInteger(x.delta)||x.delta===0||!mgMovementKinds.includes(x.kind)||
+   x.kind!=="Adjustment"&&(x.kind==="Issue"?x.delta>0:x.delta<0)||
+   !["source","actor","reason","created"].every(k=>typeof x[k]==="string")||!mgAdjustmentTimestampOK(x.created))return false;
+  seen.add(x.id);return true;
+ });
+}
 const mgMovementRows=(list,f)=>list.filter(x=>(!f.kind||x.kind===f.kind)&&mgFind(x,f.q,["source","actor","reason","kind"])&&(!f.start||mgDay(x.created)>=f.start)&&(!f.end||mgDay(x.created)<=f.end));
-const mgMovementTable=list=>table(["Timestamp","Movement","Quantity change","Source","Actor","Reason"],list.map(x=>[e(mgTime(x.created)),e(x.kind),`<strong class="${x.delta>=0?"mg-positive":"mg-negative"}">${x.delta>0?"+":""}${fmt(x.delta)}</strong>`,e(x.source),e(x.actor),e(x.reason||"—")]));
+const mgMovementTable=(list,unit)=>table(["Timestamp (PHT)","Movement","Quantity change","Source","Actor","Reason"],list.map(x=>[e(mgTime(x.created)),e(x.kind),`<strong class="${x.delta>0?"mg-positive":"mg-negative"}">${x.delta>0?"+":""}${fmt(x.delta)}</strong><div class="muted">${e(unit)}</div>`,e(x.source),e(x.actor),e(x.reason||"—")]));
+function mgMovementResults(rows,f,unit){
+ if(!mgAdjustmentDateOK(f.start||"")||!mgAdjustmentDateOK(f.end||"")||f.start&&f.end&&f.start>f.end||f.kind&&!mgMovementKinds.includes(f.kind))
+  return {visible:[],countLabel:"Invalid movement filters",html:'<div class="error" role="alert">Check the movement filters and date range.</div>'};
+ const visible=mgMovementRows(rows,f);
+ return {visible,html:visible.length?mgMovementTable(visible,unit):`<div class="empty mg-stock-empty"><strong>${rows.length?"No matching movements.":"No recorded movements."}</strong><p>${rows.length?"Change or clear the filters to see other movements.":"No movement entries were returned for this listing."}</p></div>`};
+}
+function mgStockDetailCurrent(){
+ const m=managementState(),view=m.stockDetailView;
+ return mgIsStore()&&page==="Inventory detail"&&view?.version===renderId&&view.id===m.selected;
+}
+function mgLedgerCurrent(){
+ return mgStockDetailCurrent()&&managementState().ledgerView===renderId&&Array.isArray(managementState().movements);
+}
+function mgMovementControls(f){
+ return mgFilterBox("movements",mgSearch("Search source, actor or reason","q",f.q)+select("Movement type","kind",[["","All movements"],...mgMovementKinds],f.kind)+field("From (PHT)","start","date",f.start)+field("Through (PHT)","end","date",f.end));
+}
 async function mgStockDetail(catalog=false){
- const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;const rows=await api("/inventory");if(!current())return null;
+ const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;m.movements=null;m.stockDetailView=null;m.ledgerView=null;const rows=await api("/inventory");if(!current())return null;
  if(!mgInventoryValid(rows))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
  state.inventory=rows;const x=mgId(rows,selected);
  if(!x)throw Error("This listing is not available in your store.");
- const actions=`<div class="actions">${catalog?mgListingAction(x,true):mgAdjustmentAction(x,true)}${btn(catalog?"View inventory":"View listing",(catalog?"mg-stock:":"mg-listing:")+x.id,"secondary")}</div>`;
- let movements=[],ledger="";
+ const actions=`<div class="actions">${catalog?mgListingAction(x,true):mgAdjustmentAction(x,true)}${btn(catalog?"View inventory":"View listing",(catalog?"mg-stock:":"mg-listing:")+x.id,"secondary")}${catalog?"":btn("Refresh inventory","reload","secondary")}</div>`;
+ let ledger="";
  if(!catalog){
-  m.movements=null;
-  movements=await api("/inventory/"+x.id+"/movements");if(!current())return null;
-  if(m.origin==="Adjustment review"&&!mgAdjustmentLedgerValid(movements,x.id))throw Error("The listing movement ledger could not be verified. Retry to load current movements.");
-  m.movements=movements;const f=mgFilter("movements"),visible=mgMovementRows(movements,f);
-  ledger=`<section class="card mg-page"><div class="sectionhead"><h2>Stock movement ledger</h2><span class="pill">Read-only</span></div>${mgFilterBox("movements",mgSearch("Search source or reason","q",f.q)+select("Movement type","kind",mgOptions(movements,r=>r.kind,"All movements"),f.kind)+field("From","start","date",f.start)+field("Through","end","date",f.end))}${mgTableBox("movements",mgMovementTable(visible),visible.length)}</section>`;
+  m.stockDetailView={version:renderId,id:x.id,unit:x.unit};
+  let movements=null;
+  try{const result=await api("/inventory/"+x.id+"/movements");if(!current())return null;if(mgMovementLedgerValid(result,x.id))movements=result;}
+  catch(err){if(!current())return null;}
+  if(!current())return null;
+  const heading='<div class="sectionhead"><h2>Stock movement ledger</h2><span class="pill">Read-only</span></div>';
+  if(movements===null){
+   ledger=`<section class="card mg-page mg-audit">${heading}<div class="mg-ledger-error error" role="alert"><strong>Movement history unavailable</strong><p>The listing movement ledger could not be verified. Current listing balances are shown above.</p></div><div class="actions">${btn("Retry ledger","mg-ledger-retry","secondary")}</div></section>`;
+  }else{
+   m.movements=movements;m.ledgerView=renderId;
+   const f=mgFilter("movements"),{visible,html,countLabel}=mgMovementResults(movements,f,x.unit);
+   ledger=`<section class="card mg-page mg-audit">${heading}${mgNotice("Recorded movements use the listing’s base unit. Dates are Philippine calendar dates (PHT). Filters apply to the returned listing history.")}
+   ${mgMovementControls(f)}${mgTableBox("movements",html,visible.length,countLabel)}</section>`;
+  }
  }
  return mgBack(catalog?"Catalog":["Stock alerts","Adjustment review"].includes(m.origin)?m.origin:"Inventory",catalog?"Catalog":["Stock alerts","Adjustment review"].includes(m.origin)?m.origin:"Inventory")+
  title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+(catalog?mgListingWarning(rows):mgAdjustmentPending(x.id)?'<div class="banner" role="status">'+(mgAdjustmentPending(x.id).inFlight?"An adjustment is in progress. Wait for the server response.":"An earlier adjustment has no confirmed response. Review the stock ledger and retry the original request.")+'</div>':"")+
  `<section class="card mg-page"><div class="sectionhead"><h2>Listing information</h2>${pill(mgStatus(x))}</div>${mgDetails([["SKU",e(x.sku)],["Category",e(x.category)],["Unit / pack",e(x.unit)],["Selling price",money(x.price)],["Listing status",e(x.active?"Active":"Inactive")],["Low-stock threshold",fmt(x.threshold)]])}</section>
- <div class="mg-stats">${mgStat("On hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}${mgStat("Low-stock threshold",fmt(x.threshold),x.unit)}</div>${ledger}`+
+ <div class="mg-stats">${mgStat("On hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}${mgStat("Low-stock threshold",fmt(x.threshold),x.unit)}</div>${catalog?"":mgNotice("Current balances are from the inventory read. The ledger is a separate read; the two are not an atomic report.")}${ledger}`+
  (!catalog?mgPending("Batch and lot inventory","The current API reports listing-level balances and movements only. Lot-specific stock, expiry and allocation details will appear here when supported."):mgNotice("Stock is maintained through receiving, fulfillment and authorized stock adjustments. The current listing model uses one base unit."));
 }
 async function mgListingForm(){
@@ -183,14 +227,6 @@ async function mgAdjustment(){
 // Posted adjustments are an audit-history lens, not an approval queue.
 const mgAdjustmentReviewFilters=()=>({...mgAuditDefault(),entity:"Inventory",action:"Adjusted"});
 const mgAdjustmentReviewState=()=>managementState().adjustmentHistory||(managementState().adjustmentHistory={filters:mgAdjustmentReviewFilters(),cursors:[null],loaded:null});
-function mgAdjustmentLedgerValid(rows,id){
- const seen=new Set();
- return Array.isArray(rows)&&rows.every(x=>{
-  if(!x||x.listing_id!==id||!Number.isSafeInteger(x.id)||x.id<=0||seen.has(x.id)||!Number.isSafeInteger(x.delta)||
-   !["kind","source","actor","reason","created"].every(k=>typeof x[k]==="string")||!mgAdjustmentTimestampOK(x.created))return false;
-  seen.add(x.id);return true;
- });
-}
 const mgAdjustmentReviewIDs=(rows,inventory)=>new Set(rows.filter(x=>mgId(inventory,x.ref)).map(x=>x.ref));
 function mgAdjustmentReviewForm(f){
  return `<form class="mg-filter tools" id="mg-adjustment-review-form" data-mg-filter="adjustment-review">
@@ -263,7 +299,7 @@ async function mgAdjustmentReviewAction(op,val){
  const a=mgAdjustmentReviewState();
  if(op==="mg-adjustment-ledger"){
   const id=Number(val);if(!mgAuditID(id)||a.loaded?.version!==renderId||!a.loaded.refs.has(id))throw Error("Refresh to verify this listing’s ledger link.");
-  const m=managementState();m.origin="Adjustment review";m.selected=id;m.filters.movements={};page="Inventory detail";await render(true);return true;
+  const m=managementState();m.origin="Adjustment review";m.selected=id;mgClearMovementFilters();page="Inventory detail";await render(true);return true;
  }
  if(op==="mg-adjustment-older"){if(a.loaded?.version!==renderId||!mgAuditID(a.loaded.next))return true;a.cursors.push(a.loaded.next);}
  else if(op==="mg-adjustment-newer"){if(a.cursors.length<=1)return true;a.cursors.pop();}
@@ -736,7 +772,7 @@ function mgRefresh(kind){
  const f=mgFilter(kind),m=managementState();let visible,html,countLabel;
  switch(kind){
   case "catalog": case "inventory": case "alerts":if(!Array.isArray(state.inventory))return;({visible,html,countLabel}=mgStockResults(state.inventory,f,kind));break;
-  case "movements":visible=mgMovementRows(m.movements,f);html=mgMovementTable(visible);break;
+  case "movements":if(!mgLedgerCurrent())return;({visible,html,countLabel}=mgMovementResults(m.movements,f,m.stockDetailView.unit));break;
   case "suppliers":if(!Array.isArray(state.suppliers))return;({visible,html}=mgSupplierResults(state.suppliers,f,m.supplierQueue));break;
   case "stores":if(!mgStoreCurrent()||page!=="Stores")return;({visible,html}=mgStoreResults(state.stores,f));break;
   case "staff": case "users":if(!Array.isArray(state.accounts)||!mgAdminAllowed("account"))return;({visible,html}=mgAccountResults(state.accounts,f));break;
@@ -749,6 +785,10 @@ function mgRefresh(kind){
 }
 async function managementAction(op,val,other){
  if(await mgAdminAction(op,val)||await mgAuditAction(op,val)||await mgAdjustmentReviewAction(op,val))return true;
+ if(op==="mg-ledger-retry"){
+  if(!mgStockDetailCurrent())throw Error("Open a verified inventory listing to retry.");
+  await render(true);return true;
+ }
  const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form","editsupplier":"Supplier form"};
  if(op==="mg-supplier-reviewed"){
   if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierPending()||mgSupplierPending().inFlight)throw Error("Review supplier records first.");
@@ -784,7 +824,7 @@ async function managementAction(op,val,other){
  }
  if(op==="mg-clear"){
   if(!managementPages.has(page))return false;
-  managementState().filters[val]={};const group=document.querySelector('[data-mg-filter="'+val+'"]');
+  if(val==="movements"){if(!mgLedgerCurrent())return false;mgClearMovementFilters();}else managementState().filters[val]={};const group=document.querySelector('[data-mg-filter="'+val+'"]');
   if(group){Array.from(group.querySelectorAll("input,select")).forEach(x=>x.value="");mgRefresh(val);}return true;
  }
  if(op==="mg-back"){
@@ -838,7 +878,8 @@ function managementBind(){
  });
  main.querySelectorAll("[data-mg-filter]").forEach(el=>{
   const kind=el.dataset.mgFilter;if(["audit","adjustment-review"].includes(kind))return;
-  const update=()=>{const f=mgFilter(kind);el.querySelectorAll("input,select").forEach(x=>f[x.name]=x.value);mgRefresh(kind);};
+  const filterCurrent=mgReadCurrent();
+  const update=()=>{if(kind==="movements"&&(!filterCurrent()||!mgLedgerCurrent()||!el.isConnected))return;const f=mgFilter(kind);el.querySelectorAll("input,select").forEach(x=>f[x.name]=x.value);mgRefresh(kind);};
   el.addEventListener("input",update);
  });
  const listingForm=main.querySelector("#mg-listing-form");

@@ -44,7 +44,7 @@ function applyRoute(hash){
   if(slug==="purchase-order-draft"&&manager()){page="Purchase order draft";return true}
   if(["inventory-detail","stock-adjustment"].includes(slug)&&valid){const v=managementState();v.selected=id;v.origin="Inventory";page="Inventory detail";return true}
   if(manager()){
-   if(slug==="adjustment-ledger"&&valid){const v=managementState();v.selected=id;v.origin="Adjustment review";v.filters.movements={};page="Inventory detail";return true}
+   if(slug==="adjustment-ledger"&&valid){const v=managementState();v.selected=id;v.origin="Adjustment review";mgClearMovementFilters();page="Inventory detail";return true}
    if(["listing-detail","listing-form"].includes(slug)){if(valid){managementState().selected=id;page="Listing detail";return true}if(slug==="listing-form"){managementState().selected=null;page="Listing form";return true}}
    if(slug==="supplier-detail"&&valid){managementState().selected=id;page="Supplier detail";return true}
    if(slug==="supplier-form"){managementState().selected=valid?id:null;page=valid?"Supplier detail":"Supplier form";return true}
