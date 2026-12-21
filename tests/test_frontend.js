@@ -127,13 +127,18 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
     (!filters.store_id||String(x.store_id)===filters.store_id)&&(!filters.start||x.created.slice(0,10)>=filters.start)&&
     (!filters.end||x.created.slice(0,10)<=filters.end)&&(!query.before_id||x.id<Number(query.before_id))).sort((a,b)=>b.id-a.id);
    const items=sorted.slice(0,size);
-   const result=response({items:fixture.invalidAudit?undefined:items,next_before_id:sorted.length>size?items.at(-1).id:null,
-    filters:fixture.wrongAuditEcho?{...filters,q:"wrong"}:filters,options});
+   const page={items:fixture.invalidAudit?undefined:items,next_before_id:sorted.length>size?items.at(-1).id:null,
+    filters:fixture.wrongAuditEcho?{...filters,q:"wrong"}:filters,options};
+   const result=response(fixture.modifyAuditResponse?fixture.modifyAuditResponse(page):page);
    if(fixture.holdAudit){fixture.holdAudit=false;return await new Promise(resolve=>fixture.releaseAudit=()=>resolve(result));}
    return result;
   }
-  if(endpoint==="/inventory"&&fixture.inventoryFailure)return response({detail:"Inventory unavailable"},503);
-  if(endpoint==="/inventory"&&Object.hasOwn(fixture,"dashboardInventory"))return response(fixture.dashboardInventory);
+  if(endpoint==="/inventory"){
+   const result=fixture.inventoryFailure?response({detail:"Inventory unavailable"},503):
+    response(Object.hasOwn(fixture,"dashboardInventory")?fixture.dashboardInventory:[product]);
+   if(fixture.holdInventory){fixture.holdInventory=false;return await new Promise(resolve=>fixture.releaseInventory=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/suppliers"&&fixture.supplierFailure)return response({detail:"Supplier directory unavailable"},503);
   if(endpoint==="/purchase-orders"&&fixture.purchaseOrdersFailure)return response({detail:"Purchase orders unavailable"},503);
   if(endpoint==="/purchase-orders"&&Object.hasOwn(fixture,"dashboardPurchaseOrders"))return response(fixture.dashboardPurchaseOrders);
@@ -155,7 +160,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   if(endpoint==="/health"&&Object.hasOwn(fixture,"dashboardHealth"))return response(fixture.dashboardHealth);
   const poRows=()=>[po,draft].map(p=>role==="staff"?Object.fromEntries(Object.entries(p).filter(([k])=>k!=="cost")):p);
   const endpoints={"/config":{demo,database:demo?"Local SQLite":"Supabase PostgreSQL"},"/me":who,"/listings":[product],
-   "/inventory":[product],"/inventory/101/movements":[{id:11,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
+   "/inventory":[product],"/inventory/101/movements":Object.hasOwn(fixture,"ledgerMovements")?fixture.ledgerMovements:[{id:11,listing_id:101,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}],
    "/suppliers":fixture.suppliers,"/purchase-orders":poRows(),"/purchase-orders/401":poRows()[0],"/purchase-orders/402":poRows()[1],
    "/orders":[order,completed],"/notifications":fixture.notifications,"/health":{status:"ok",database:"sqlite"},
    "/audit":[audit],"/admin/stores":fixture.stores,"/admin/users":[account],"/staff":[account],"/reports":report};
@@ -3530,4 +3535,230 @@ test("store write confirmation requires an authoritative matching response and u
  assert.match(h.context.lastMarkup,/Bago/);
  assert.equal(h.requests.filter(r=>r.method==="PATCH").length,6);
  assert.equal(h.requests.filter(r=>r.method==="POST").length,4);
+});
+
+// S07 exercises the real audit query contract, not a client-side slice of
+// the recent-300 endpoint. The fixture is in-process and cannot write.
+const adjustmentQuery={limit:"50",entity:"Inventory",action:"Adjusted"};
+const adjustmentHistoryRequest=h=>h.requests.filter(r=>r.endpoint==="/audit/history").at(-1);
+const adjustmentLinks=html=>[...html.matchAll(/data-act="mg-adjustment-ledger:(\d+)"/g)].map(m=>Number(m[1]));
+const adjustmentOnlyRead=h=>assert.ok(h.requests.every(r=>r.method==="GET"&&r.endpoint!=="/audit"));
+function adjustmentFixture(h){
+ h.fixture.audits=[
+  {...audit,reason:"Historical %_ <unsafe>",created:"2026-12-16T16:30:00Z"},
+  ...Array.from({length:51},(_,i)=>({...audit,id:800+i,ref:i===0?999:101,reason:i===0?"No current listing":"Posted reason "+i})),
+  ...Array.from({length:301},(_,i)=>({...audit,id:1000+i,entity:"Order",action:"Confirmed",reason:"Nonadjustment event"})),
+  {...audit,id:1401,store_id:2,actor:"Foreign tenant marker"},
+  {...audit,id:1402,action:"Reserved",reason:"Nonadjustment inventory event"},
+ ];
+}
+test("adjustment review reads full manager-scoped posted history, pages with fixed filters and preserves ledger context",async()=>{
+ const h=await harness("manager");adjustmentFixture(h);
+ let markup=await h.render("Adjustment review");
+ assert.match(markup,/Pending approvals/);
+ assert.match(markup,/Not available yet/);
+ assert.match(markup,/Page 1 · 50 records on this page/);
+ assert.match(markup,/data-mg-table="adjustment-review"/);
+ assert.match(markup,/data-act="mg-adjustment-older"/);
+ assert.doesNotMatch(markup,/Nonadjustment|Foreign tenant marker|data-act="(?:approve|reject):|name="store_id"|name="entity"|name="action"/);
+ assert.equal(adjustmentLinks(markup).length,50);
+ assert.deepEqual([...new Set(adjustmentLinks(markup))],[101]);
+ assert.deepEqual(adjustmentHistoryRequest(h).query,adjustmentQuery);
+ markup=await h.action("mg-adjustment-older");
+ assert.match(markup,/Page 2 · 2 records on this page/);
+ assert.match(markup,/Historical %_ &lt;unsafe&gt;/);
+ assert.match(markup,/#999/);
+ assert.deepEqual(adjustmentLinks(markup),[101],"Historic orphaned listing must not become a ledger link");
+ assert.doesNotMatch(markup,/data-act="mg-adjustment-older"|Posted reason 50/);
+ assert.deepEqual(adjustmentHistoryRequest(h).query,{...adjustmentQuery,before_id:"801"});
+ h.run('mgFilter("movements").q="Previous unrelated filter"');
+ const ledger=await h.action("mg-adjustment-ledger:101");
+ assert.match(ledger,/Stock movement ledger/);
+ assert.match(ledger,/data-act="mg-back:Adjustment review"/);
+ assert.equal(h.run("navParent()"),"Adjustment review");
+ assert.equal(h.run("routePath()"),"#/adjustment-ledger/101");
+ assert.equal(h.run('mgFilter("movements").q'),undefined);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/inventory/101/movements").length,1);
+ assert.equal(h.run('applyRoute("#/adjustment-ledger/101")'),true);
+ assert.equal(h.run("navParent()"),"Adjustment review");
+ assert.match(await h.render("Inventory detail"),/Stock movement ledger/);
+ markup=await h.action("mg-back:Adjustment review");
+ assert.match(markup,/Page 2 · 2 records on this page/);
+ assert.deepEqual(adjustmentHistoryRequest(h).query,{...adjustmentQuery,before_id:"801"});
+ await h.action("mg-adjustment-newer");
+ assert.deepEqual(adjustmentHistoryRequest(h).query,adjustmentQuery);
+ await h.action("mg-adjustment-older");
+ await h.action("mg-adjustment-refresh");
+ assert.deepEqual(adjustmentHistoryRequest(h).query,adjustmentQuery);
+ adjustmentOnlyRead(h);
+});
+
+test("adjustment review applies literal search and UTC date filters with independent audit state",async()=>{
+ const h=await harness("manager");adjustmentFixture(h);
+ await h.render("Audit");
+ await h.run('mgAuditApply({entity:"Order",action:"Confirmed",q:"Nonadjustment"})');
+ const general=JSON.parse(h.run("JSON.stringify(mgAuditState().filters)"));
+ await h.render("Adjustment review");
+ await h.action("mg-adjustment-older");
+ // Scope selectors in a tampered form must never override the fixed lens.
+ await h.run('mgAdjustmentReviewApply({q:"  Historical %_  ",start:"2026-12-16",end:"2026-12-16",entity:"Order",action:"Confirmed",store_id:"2"})');
+ let markup=h.context.lastMarkup;
+ assert.match(markup,/Page 1 · 1 record on this page/);
+ assert.match(markup,/Historical %_ &lt;unsafe&gt;/);
+ assert.match(markup,/UTC/);
+ assert.match(markup,/PHT/);
+ assert.doesNotMatch(markup,/Posted reason|data-act="mg-adjustment-older"|data-act="mg-adjustment-newer"/);
+ assert.deepEqual(adjustmentHistoryRequest(h).query,{...adjustmentQuery,q:"Historical %_",start:"2026-12-16",end:"2026-12-16"});
+ const requests=h.requests.length;
+ await assert.rejects(h.run('mgAdjustmentReviewApply({start:"2026-12-18",end:"2026-12-16"})'),/date|filter/i);
+ assert.equal(h.requests.length,requests,"Invalid date range should be rejected before network access");
+ for(const invalid of [{start:"2026-02-30"},{end:"01/01/2026"},{q:"bad\nquery"},{q:"x".repeat(201)}]){
+  h.context.invalidFilter=invalid;
+  await assert.rejects(h.run("mgAdjustmentReviewApply(invalidFilter)"),/date|filter/i);
+  assert.equal(h.requests.length,requests);
+ }
+ await h.run('mgAdjustmentReviewApply({q:"not-a-posted-reason"})');
+ markup=h.context.lastMarkup;
+ assert.match(markup,/No matching posted adjustments/i);
+ assert.match(markup,/Page 1 · 0 records on this page/);
+ assert.doesNotMatch(markup,/Ledger links unavailable|data-act="mg-adjustment-ledger:/);
+ await h.action("mg-clear:adjustment-review");
+ assert.deepEqual(adjustmentHistoryRequest(h).query,adjustmentQuery);
+ await h.render("Audit");
+ assert.deepEqual(JSON.parse(h.run("JSON.stringify(mgAuditState().filters)")),general);
+ assert.deepEqual(adjustmentHistoryRequest(h).query,{limit:"50",entity:general.entity,action:general.action,q:general.q});
+ adjustmentOnlyRead(h);
+});
+
+test("adjustment review rejects malformed, stale-filter, foreign or nonadjustment audit pages before showing links",async()=>{
+ const h=await harness("manager");adjustmentFixture(h);
+ await h.render("Adjustment review");
+ const invalid=[
+  page=>({...page,items:[{...page.items[0],store_id:2,actor:"Foreign leaked event"},...page.items.slice(1)]}),
+  page=>({...page,items:[{...page.items[0],entity:"Listing",reason:"Wrong entity marker"},...page.items.slice(1)]}),
+  page=>({...page,items:[{...page.items[0],action:"Reserved",reason:"Wrong action marker"},...page.items.slice(1)]}),
+  page=>({...page,filters:{...page.filters,action:""}}),
+  page=>({...page,filters:{...page.filters,store_id:"2"}}),
+  page=>({...page,items:[page.items[0],page.items[0],...page.items.slice(2)]}),
+  page=>({...page,next_before_id:page.items[0].id}),
+  page=>({...page,items:[{...page.items[0],created:"invalid-time"},...page.items.slice(1)]}),
+  page=>({...page,items:[{...page.items[0],ref:0},...page.items.slice(1)]}),
+  page=>({...page,items:null}),
+ ];
+ for(const modify of invalid){
+  h.fixture.modifyAuditResponse=modify;
+  const markup=await h.render("Adjustment review");
+  assert.match(markup,/Retry history/);
+  assert.doesNotMatch(markup,/Foreign leaked event|Wrong entity marker|Wrong action marker|No matching posted adjustments|Page 1 · 50 records|data-act="mg-adjustment-ledger:|data-act="mg-adjustment-older"/);
+ }
+ delete h.fixture.modifyAuditResponse;
+ await h.action("mg-adjustment-retry");
+ assert.match(h.context.lastMarkup,/Page 1 · 50 records/);
+ // A server that echoes the query while returning a wrong reason must
+ // not show a row that contradicts a verifiable literal ASCII search.
+ h.fixture.modifyAuditResponse=page=>({...page,items:[{...audit,id:701,reason:"Wrong literal result"}],next_before_id:null});
+ await h.run('mgAdjustmentReviewApply({q:"needle"})');
+ assert.match(h.context.lastMarkup,/Retry history/);
+ assert.doesNotMatch(h.context.lastMarkup,/Wrong literal result/);
+ delete h.fixture.modifyAuditResponse;
+ await h.action("mg-clear:adjustment-review");
+ await h.action("mg-adjustment-older");
+ h.fixture.failAudit=true;
+ const failed=await h.render("Adjustment review");
+ assert.match(failed,/Retry history/);
+ assert.doesNotMatch(failed,/No matching posted adjustments|Historical %_|data-act="mg-adjustment-ledger:/);
+ h.fixture.failAudit=false;
+ const recovered=await h.action("mg-adjustment-retry");
+ assert.match(recovered,/Page 2 · 2 records/);
+ assert.deepEqual(adjustmentHistoryRequest(h).query,{...adjustmentQuery,before_id:"801"});
+ adjustmentOnlyRead(h);
+});
+
+test("adjustment review keeps posted audit rows when independent current listing verification fails",async()=>{
+ const h=await harness("manager");
+ h.fixture.audits=[audit,{...audit,id:702,ref:102,reason:"Historic listing absent"}];
+ h.fixture.inventoryFailure=true;
+ let markup=await h.render("Adjustment review");
+ assert.match(markup,/Page 1 · 2 records/);
+ assert.match(markup,/Ledger links unavailable/);
+ assert.match(markup,/QA reason/);
+ assert.match(markup,/Historic listing absent/);
+ assert.equal(adjustmentLinks(markup).length,0);
+ h.fixture.inventoryFailure=false;
+ h.fixture.dashboardInventory=[product,{...product,id:102,store_id:2,name:"Foreign listing marker"}];
+ markup=await h.action("mg-adjustment-links-retry");
+ assert.match(markup,/Ledger links unavailable/);
+ assert.equal(adjustmentLinks(markup).length,0);
+ assert.doesNotMatch(markup,/Foreign listing marker/);
+ h.fixture.dashboardInventory=[product,{...product,id:101}]; // duplicate ID invalidates the snapshot
+ markup=await h.action("mg-adjustment-links-retry");
+ assert.match(markup,/Ledger links unavailable/);
+ assert.equal(adjustmentLinks(markup).length,0);
+ h.fixture.dashboardInventory=[{...product,active:0}]; // inactive is still a valid historical listing
+ markup=await h.action("mg-adjustment-links-retry");
+ assert.deepEqual(adjustmentLinks(markup),[101]);
+ assert.doesNotMatch(markup,/Ledger links unavailable/);
+ const movementReads=h.requests.filter(r=>r.endpoint.endsWith("/movements")).length;
+ // Synthetic stale/tampered target must not navigate or issue a ledger fetch.
+ try{await h.action("mg-adjustment-ledger:102");}catch(err){assert.match(err.message,/listing|ledger|record|verified/i);}
+ assert.equal(h.run("page"),"Adjustment review");
+ assert.equal(h.requests.filter(r=>r.endpoint.endsWith("/movements")).length,movementReads);
+ adjustmentOnlyRead(h);
+});
+
+test("adjustment review discards obsolete history and listing requests and is manager-only",async()=>{
+ const h=await harness("manager");adjustmentFixture(h);
+ await h.render("Adjustment review");
+ h.fixture.holdAudit=true;
+ const oldHistory=h.run('mgAdjustmentReviewApply({q:"Historical"})');
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseAudit,"function");
+ await h.run('mgAdjustmentReviewApply({q:"Posted reason 50"})');
+ const current=JSON.parse(h.run("JSON.stringify(mgAdjustmentReviewState())"));
+ h.fixture.releaseAudit();await oldHistory;
+ assert.deepEqual(JSON.parse(h.run("JSON.stringify(mgAdjustmentReviewState())")),current);
+ h.fixture.holdInventory=true;
+ const oldListing=h.run('mgAdjustmentReviewApply({q:"Posted reason 1"})');
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseInventory,"function");
+ h.fixture.dashboardInventory=[];
+ await h.run('mgAdjustmentReviewApply({q:"Posted reason 50"})');
+ const active=JSON.parse(h.run("JSON.stringify(mgAdjustmentReviewState())"));
+ h.fixture.releaseInventory();await oldListing;
+ assert.deepEqual(JSON.parse(h.run("JSON.stringify(mgAdjustmentReviewState())")),active);
+ const verified=await h.render("Adjustment review");
+ assert.match(verified,/Posted reason 50/);
+ assert.equal(adjustmentLinks(verified).length,0);
+ for(const role of ["staff","farmer","admin"]){
+  const other=await harness(role);
+  assert.equal(other.run('applyRoute("#/adjustment-review")'),false);
+  assert.equal(other.run('applyRoute("#/adjustment-ledger/101")'),false);
+  await assert.rejects(other.render("Adjustment review"),/manager/i);
+  assert.equal(other.requests.filter(r=>r.endpoint.startsWith("/audit")||r.endpoint==="/inventory").length,0);
+ }
+ adjustmentOnlyRead(h);
+});
+
+test("adjustment ledger drill-through verifies the actual movement listing and rejects invalid rows",async()=>{
+ const h=await harness("manager");
+ const movement={id:11,listing_id:101,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"Verified movement"};
+ for(const value of [
+  [{...movement,listing_id:202,reason:"Foreign ledger marker"}],
+  [{...movement,id:0}],
+  [{...movement,delta:1.5}],
+  [{...movement,created:"not-time"}],
+  [{...movement},{...movement}],
+  null
+ ]){
+  await h.render("Adjustment review");
+  h.fixture.ledgerMovements=value;
+  await assert.rejects(h.action("mg-adjustment-ledger:101"),/ledger|movement|verified/i);
+ }
+ await h.render("Adjustment review");
+ h.fixture.ledgerMovements=[movement];
+ const markup=await h.action("mg-adjustment-ledger:101");
+ assert.match(markup,/Stock movement ledger/);
+ assert.match(markup,/Verified movement/);
+ assert.doesNotMatch(markup,/Foreign ledger marker/);
+ adjustmentOnlyRead(h);
 });

@@ -122,6 +122,236 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(nav.locator(f'[data-act="nav:{name}"]')).to_have_attribute("aria-current", "page")
         self.ready(page)
 
+    def test_adjustment_review_scoped_history_paging_and_ledger_recovery(self):
+        # Seed historical read-only acceptance fixtures in this browser suite's
+        # disposable loopback SQLite file. The browser must never write stock
+        # or audit records; the manager's server-authorized history is real.
+        manager = self.start_role("manager", 390)
+        headers = {"Authorization": "Bearer " + manager.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def get(path):
+            response = manager.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+
+        inventory = get("/inventory")
+        self.assertTrue(inventory)
+        own_store = get("/me")["store_id"]
+        listing = inventory[0]
+        self.assertEqual(listing["store_id"], own_store)
+        listing_id = listing["id"]
+        prefix = "QA-S07-" + secrets.token_hex(4)
+        stamp = "2026-06-19T16:05:00+00:00"
+        with sqlite3.connect(self.fixture_db) as db:
+            foreign_store = db.execute("SELECT id FROM stores WHERE id<>? LIMIT 1", (own_store,)).fetchone()[0]
+            unknown_id = db.execute("SELECT MAX(id) FROM listings").fetchone()[0] + 1000
+            matching = [
+                (own_store, prefix + " actor", "Inventory", unknown_id if i == 0 else listing_id,
+                 "Adjusted", f"{prefix} adjustment {i:02d}", stamp)
+                for i in range(52)
+            ]
+            # A newer matching event outside the requested UTC date range;
+            # also flood the legacy latest-300 list with irrelevant events.
+            decoys = [
+                (own_store, prefix + " actor", "Inventory", listing_id, "Adjusted",
+                 prefix + " out of range", "2026-06-20T00:00:00+00:00"),
+                (foreign_store, prefix + " foreign actor", "Inventory", listing_id, "Adjusted",
+                 prefix + " foreign record", stamp),
+                (own_store, prefix + " actor", "Inventory", listing_id, "Reserved",
+                 prefix + " other inventory action", stamp),
+            ] + [
+                (own_store, prefix + " actor", "User", listing_id, "Adjusted",
+                 f"{prefix} nonmatching {i:03d}", stamp) for i in range(305)
+            ]
+            db.executemany("INSERT INTO audit(store_id,actor,entity,ref,action,reason,created) VALUES(?,?,?,?,?,?,?)",
+                           matching + decoys)
+            count_before = db.execute("SELECT COUNT(*) FROM audit WHERE actor LIKE ?", (prefix + "%",)).fetchone()[0]
+            stock_before = db.execute("SELECT id,on_hand,reserved FROM listings ORDER BY id").fetchall()
+            movements_before = db.execute("SELECT COUNT(*) FROM movements").fetchone()[0]
+
+        def cleanup():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("DELETE FROM audit WHERE actor LIKE ?", (prefix + "%",))
+        self.addCleanup(cleanup)
+        self.assertFalse(any(str(r.get("reason") or "").startswith(prefix + " adjustment ") for r in get("/audit")))
+
+        fixed = "/audit/history?entity=Inventory&action=Adjusted&limit=50"
+        filtered = fixed + f"&q={prefix}&start=2026-06-19&end=2026-06-19"
+        first = get(filtered)
+        self.assertEqual(len(first["items"]), 50)
+        before_id = first["next_before_id"]
+        self.assertIsNotNone(before_id)
+        second = get(filtered + f"&before_id={before_id}")
+        self.assertEqual(len(second["items"]), 2)
+        self.assertIsNone(second["next_before_id"])
+        self.assertFalse({r["id"] for r in first["items"]} & {r["id"] for r in second["items"]})
+
+        requests = []
+        manager.on("request", lambda req: requests.append(req) if "/api/v1/" in req.url else None)
+        main = manager.locator("#main")
+        rows = main.locator('[data-mg-table="adjustment-review"] tbody tr')
+        form = main.locator("#mg-adjustment-review-form")
+
+        def is_history(response):
+            return urlsplit(response.url).path == "/api/v1/audit/history" and response.status == 200
+
+        def assert_request(response, **extra):
+            query = parse_qs(urlsplit(response.url).query)
+            expected = {"entity": ["Inventory"], "action": ["Adjusted"], "limit": ["50"]}
+            expected.update({k: [str(v)] for k, v in extra.items()})
+            self.assertEqual(query, expected)
+
+        filters = {"q": prefix, "start": "2026-06-19", "end": "2026-06-19"}
+
+        def assert_page(number, expected):
+            self.ready(manager, "Adjustment review")
+            count = len(expected["items"])
+            self.expect(rows).to_have_count(count)
+            suffix = "record" if count == 1 else "records"
+            self.expect(main).to_contain_text(f"Page {number} · {count} {suffix} on this page")
+            # Verify exact server order without coupling to private event IDs
+            # (a listing ID is repeated by design; the reason is distinctive).
+            for index, event in enumerate(expected["items"]):
+                self.expect(rows.nth(index)).to_contain_text(event["reason"])
+            for excluded in ("foreign record", "other inventory action", "out of range", "nonmatching"):
+                self.expect(main).not_to_contain_text(prefix + " " + excluded)
+            self.expect(main.get_by_role("button", name=re.compile("^(Approve|Reject)( |$)"))).to_have_count(0)
+
+        with manager.expect_response(is_history) as initial:
+            self.go(manager, "Adjustment review", 390)
+        assert_request(initial.value)
+        self.expect(main).to_contain_text("Pending approvals")
+        self.expect(main.get_by_role("button", name=re.compile("^(Approve|Reject)( |$)"))).to_have_count(0)
+        self.expect(form.locator('select[name="store_id"]')).to_have_count(0)
+        form.get_by_label("Actor, listing ID or reason").fill(prefix)
+        form.get_by_label("From (UTC)").fill("2026-06-19")
+        form.get_by_label("Through (UTC)").fill("2026-06-19")
+        with manager.expect_response(is_history) as applied:
+            form.get_by_role("button", name="Apply filters", exact=True).click()
+        assert_request(applied.value, **filters)
+        assert_page(1, first)
+        for width in (360, 390, 768, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            self.no_page_overflow(manager)
+
+        # Simulate a mismatched audit response containing a foreign event.
+        # It must render neither stale rows nor foreign details, and retry
+        # must preserve the originally requested older-page cursor.
+        pattern = "**/api/v1/audit/history?*"
+
+        def bad_history(route):
+            reply = route.fetch().json()
+            reply["items"][0] = {**reply["items"][0], "store_id": foreign_store,
+                                   "reason": prefix + " invalid foreign payload"}
+            route.fulfill(json=reply)
+        manager.route(pattern, bad_history)
+        try:
+            manager.get_by_role("button", name="Older adjustments", exact=True).click()
+            self.expect(main.get_by_role("button", name="Retry history", exact=True)).to_be_visible()
+            self.expect(rows).to_have_count(0)
+            self.expect(main.locator('[data-act^="mg-adjustment-ledger:"]')).to_have_count(0)
+            self.expect(main).not_to_contain_text(prefix + " invalid foreign payload")
+        finally:
+            manager.unroute(pattern, bad_history)
+        with manager.expect_response(is_history) as retry:
+            manager.get_by_role("button", name="Retry history", exact=True).click()
+        assert_request(retry.value, **filters, before_id=before_id)
+        assert_page(2, second)
+
+        # Only the listing present in the independently verified store
+        # inventory has a ledger link. A historical missing listing still
+        # remains in the audit result without an invented name or actions.
+        self.expect(main.locator(f'[data-act="mg-adjustment-ledger:{listing_id}"]')).to_have_count(1)
+        self.expect(main.locator(f'[data-act="mg-adjustment-ledger:{unknown_id}"]')).to_have_count(0)
+        self.expect(rows.filter(has_text=prefix + " adjustment 00")).to_contain_text(f"#{unknown_id}")
+        ledger_pattern = f"**/api/v1/inventory/{listing_id}/movements"
+
+        def bad_ledger(route):
+            # A valid JSON movement for the wrong listing must never pass the
+            # linked ledger's independent verification.
+            reply = route.fetch().json()
+            self.assertTrue(reply)
+            route.fulfill(json=[{**reply[0], "listing_id": unknown_id,
+                                 "reason": prefix + " mismatched movement"}])
+        manager.route(ledger_pattern, bad_ledger)
+        try:
+            main.get_by_role("button", name=f"View ledger for listing #{listing_id}", exact=True).click()
+            self.expect(main.locator(".workspace-error")).to_contain_text("ledger could not be verified")
+            self.expect(main).not_to_contain_text(prefix + " mismatched movement")
+            self.expect(main.locator('[data-mg-table="movements"]')).to_have_count(0)
+        finally:
+            manager.unroute(ledger_pattern, bad_ledger)
+        with manager.expect_response(lambda r: urlsplit(r.url).path == f"/api/v1/inventory/{listing_id}/movements" and r.status == 200):
+            main.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(manager, listing["name"])
+        self.expect(main).to_contain_text("Stock movement ledger")
+        with manager.expect_response(is_history) as returned:
+            main.get_by_role("button", name=re.compile("Adjustment review")).click()
+        assert_request(returned.value, **filters, before_id=before_id)
+        assert_page(2, second)
+        self.expect(form.get_by_label("Actor, listing ID or reason")).to_have_value(prefix)
+
+        # Inventory failure must not erase valid audit records or render
+        # stale links. Recover independently on the currently applied page.
+        inventory_pattern = "**/api/v1/inventory"
+
+        def unavailable_inventory(route):
+            route.fulfill(status=503, json={"detail": "Synthetic QA listing failure"})
+        manager.route(inventory_pattern, unavailable_inventory)
+        try:
+            manager.get_by_role("button", name="Newer adjustments", exact=True).click()
+            self.expect(main.get_by_role("button", name="Retry listing links", exact=True)).to_be_visible()
+            self.expect(main).to_contain_text("Ledger links unavailable")
+            assert_page(1, first)
+            self.expect(main.locator('[data-act^="mg-adjustment-ledger:"]')).to_have_count(0)
+        finally:
+            manager.unroute(inventory_pattern, unavailable_inventory)
+        manager.get_by_role("button", name="Retry listing links", exact=True).click()
+        assert_page(1, first)
+        self.expect(main.locator(f'[data-act="mg-adjustment-ledger:{listing_id}"]')).to_have_count(50)
+
+        with manager.expect_response(is_history) as older:
+            manager.get_by_role("button", name="Older adjustments", exact=True).click()
+        assert_request(older.value, **filters, before_id=before_id)
+        assert_page(2, second)
+        with manager.expect_response(is_history) as refreshed:
+            manager.get_by_role("button", name="Refresh history", exact=True).click()
+        assert_request(refreshed.value, **filters)
+        assert_page(1, first)
+        n_before = len([r for r in requests if urlsplit(r.url).path == "/api/v1/audit/history"])
+        form.get_by_label("From (UTC)").fill("2026-06-20")
+        form.get_by_role("button", name="Apply filters", exact=True).click()
+        self.expect(main.locator("#mg-adjustment-review-error")).to_contain_text("date range")
+        self.assertEqual(len([r for r in requests if urlsplit(r.url).path == "/api/v1/audit/history"]), n_before)
+        self.expect(rows).to_have_count(50)
+        form.get_by_label("From (UTC)").fill("2026-06-19")
+        form.get_by_label("Actor, listing ID or reason").fill(prefix + " no such record")
+        with manager.expect_response(is_history) as empty:
+            form.get_by_role("button", name="Apply filters", exact=True).click()
+        assert_request(empty.value, **{**filters, "q": prefix + " no such record"})
+        self.ready(manager, "Adjustment review")
+        self.expect(main).to_contain_text("No matching posted adjustments.")
+        self.expect(main.get_by_role("button", name="Retry history", exact=True)).to_have_count(0)
+        with manager.expect_response(is_history) as cleared:
+            form.get_by_role("button", name="Clear filters", exact=True).click()
+        assert_request(cleared.value)
+        self.ready(manager, "Adjustment review")
+        self.expect(form.get_by_label("Actor, listing ID or reason")).to_have_value("")
+        self.assertFalse(any(urlsplit(r.url).path == "/api/v1/audit" for r in requests))
+        self.assertTrue(all(r.method == "GET" for r in requests))
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit WHERE actor LIKE ?", (prefix + "%",)).fetchone()[0], count_before)
+            self.assertEqual(db.execute("SELECT id,on_hand,reserved FROM listings ORDER BY id").fetchall(), stock_before)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM movements").fetchone()[0], movements_before)
+
+        # The screen is not exposed in staff or platform-admin navigation.
+        for role in ("staff", "admin"):
+            denied = self.start_role(role, 390)
+            self.expect(denied.locator('#sidebar [data-act="nav:Adjustment review"]')).to_have_count(0)
+            denied.goto(self.url + "/#/adjustment-review")
+            self.ready(denied)
+            self.expect(denied.get_by_role("heading", name="Adjustment review", exact=True)).to_have_count(0)
+
     def test_farmer_history_pagination_and_mobile_order_detail(self):
         # Read-only frontend acceptance using isolated records in the disposable
         # loopback SQLite database. No order, payment, return, or stock mutation
