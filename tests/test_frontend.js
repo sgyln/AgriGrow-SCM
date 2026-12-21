@@ -1007,6 +1007,162 @@ test("shared sign-in serializes credentials and demo requests and keeps recovery
  assert.match(h.run("app.innerHTML"),/id="loginform"/);
  assert.equal(h.run('document.querySelector("#loginerror").textContent'),"Identity unavailable");
 });
+// The VM does not parse HTML into DOM nodes. Use deliberately tiny badge
+// elements to exercise the actual update function; the Chromium suite verifies
+// the real rendered navigation, visibility, responsive layout and accessible name.
+function fixtureNoticeBadges(h){
+ const attrs=()=>new Map();
+ const nodes=Array.from({length:2},()=>{
+  const parentAttrs=attrs(),badgeAttrs=attrs();
+  const button={setAttribute:(k,v)=>parentAttrs.set(k,String(v)),getAttribute:k=>parentAttrs.get(k)??null};
+  const badge={textContent:"",hidden:true,dataset:{},parentElement:button,closest:s=>s==="button"?button:null,
+   setAttribute(k,v){badgeAttrs.set(k,String(v));if(k==="data-state")this.dataset.state=String(v);if(k==="data-count")this.dataset.count=String(v);},
+   removeAttribute(k){badgeAttrs.delete(k);if(k==="data-state")delete this.dataset.state;if(k==="data-count")delete this.dataset.count;},
+   getAttribute(k){if(k==="data-state")return this.dataset.state??null;if(k==="data-count")return this.dataset.count??null;return badgeAttrs.get(k)??null;}};
+  return {button,badge};
+ });
+ const fallback=h.context.document.querySelectorAll;
+ h.context.document.querySelectorAll=s=>s==="[data-notice-badge]"?nodes.map(n=>n.badge):fallback(s);
+ return nodes;
+}
+function assertNoticeBadges(nodes,count){
+ for(const {button,badge} of nodes){
+  if(count===undefined){
+   assert.equal(badge.getAttribute("data-state"),"loading");
+   assert.equal(badge.getAttribute("data-count"),null);
+   assert.equal(badge.hidden,true);
+   assert.equal(button.getAttribute("aria-label"),"Notifications");
+  }else if(count===null){
+   assert.equal(badge.getAttribute("data-state"),"unknown");
+   assert.equal(badge.getAttribute("data-count"),null);
+   assert.equal(badge.hidden,false);
+   assert.equal(badge.textContent,"?");
+   assert.equal(button.getAttribute("aria-label"),"Notifications (unread count unavailable)");
+  }else{
+   assert.equal(badge.getAttribute("data-state"),"ready");
+   assert.equal(badge.getAttribute("data-count"),String(count));
+   assert.equal(badge.hidden,count===0);
+   if(count>0)assert.equal(badge.textContent,count>99?"99+":String(count));
+   assert.equal(button.getAttribute("aria-label"),"Notifications ("+count+" unread)");
+  }
+ }
+}
+const noticeGetCount=h=>h.requests.filter(r=>r.method==="GET"&&r.endpoint==="/notifications").length;
+test("shared notification badge renders for every role and uses only a verified unread count",async()=>{
+ for(const role of ["farmer","manager","staff","admin"]){
+  const h=await harness(role);
+  const shell=h.run("shell()");
+  assert.equal((shell.match(/data-act="nav:Notifications"/g)||[]).length,2);
+  assert.equal((shell.match(/data-notice-badge(?:[\s=>])/g)||[]).length,2);
+  assert.doesNotMatch(shell,/ORD-0201|unsafe/);
+  const nodes=fixtureNoticeBadges(h),recipient=h.run("user.id");
+  const valid={id:1,user_id:recipient,message:"Private fixture message",created:date,read:0};
+  h.fixture.notifications=[valid,{...valid,id:2,read:1}];
+  await h.run("noticeBadgeRefresh()");
+  assertNoticeBadges(nodes,1);
+  assert.equal(h.run("state.noticeBadgeCount"),1);
+  assert.doesNotMatch(h.run("shell()"),/Private fixture message/);
+  h.fixture.notifications=[{...valid,read:1}];
+  await h.run("noticeBadgeRefresh()");
+  assertNoticeBadges(nodes,0);
+  h.fixture.notifications=Array.from({length:101},(_,i)=>({...valid,id:i+1}));
+  await h.run("noticeBadgeRefresh()");
+  assertNoticeBadges(nodes,101);
+  // A foreign or malformed row invalidates the complete count, not just the row.
+  for(const snapshot of [[valid,{...valid,id:3,user_id:recipient+100}],[valid,valid],[{...valid,read:true}],null]){
+   h.fixture.notifications=snapshot;
+   await h.run("noticeBadgeRefresh()");
+   assertNoticeBadges(nodes,null);
+  }
+  h.fixture.noticeFailure=true;
+  await h.run("noticeBadgeRefresh()");
+  assertNoticeBadges(nodes,null);
+  assert.equal(h.run("user.id"),recipient);
+  assert.equal(h.requests.filter(r=>r.endpoint==="/notifications/read").length,0);
+ }
+});
+test("notification badge refresh is nonblocking and obsolete render or session results cannot overwrite it",async()=>{
+ // Keep the actual render() implementation for this test, unlike the
+ // component-only harness that intentionally substitutes render for DOM binding.
+ const h=await harness("farmer",{bootstrapOnly:true,session:"fixture-session"});
+ // Ignore unrelated screen event binders: the VM has no parsed form DOM.
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ const nodes=fixtureNoticeBadges(h);
+ const valid={id:1,user_id:2,message:"Current account notification",created:date,read:0};
+ h.fixture.notifications=[valid];
+ h.fixture.holdNotice=true;
+ const gets=noticeGetCount(h);
+ await h.run("page='Account';render()");
+ await new Promise(setImmediate);
+ assert.equal(noticeGetCount(h),gets+1);
+ assert.match(h.run('document.querySelector("#main").innerHTML'),/Account settings/);
+ assertNoticeBadges(nodes,undefined);
+ const releaseOlder=h.fixture.releaseNotice;
+ assert.equal(typeof releaseOlder,"function");
+ h.fixture.notifications=[{...valid,read:1}];
+ await h.run("page='Browse';render()");
+ await new Promise(setImmediate);
+ assertNoticeBadges(nodes,0);
+ releaseOlder();await new Promise(setImmediate);
+ assertNoticeBadges(nodes,0);
+ // Also invalidate an old pending response when the authenticated token and
+ // state are replaced, even if a new session belongs to the same recipient.
+ h.fixture.notifications=[valid,{...valid,id:2}];
+ h.fixture.holdNotice=true;
+ const old=h.run("noticeBadgeRefresh()");
+ await new Promise(setImmediate);
+ const releaseSession=h.fixture.releaseNotice;
+ h.run("globalThis.previousIdentity=user;clearSession();user=previousIdentity;token='replacement-session';page='Browse';state={}");
+ h.fixture.notifications=[valid];
+ await h.run("noticeBadgeRefresh()");
+ assertNoticeBadges(nodes,1);
+ releaseSession();await old;
+ assertNoticeBadges(nodes,1);
+ h.fixture.noticeFailure=true;
+ await h.run("page='Account';render()");
+ await new Promise(setImmediate);
+ assert.match(h.run('document.querySelector("#main").innerHTML'),/Account settings/);
+ assertNoticeBadges(nodes,null);
+});
+test("notification badge reuses the actual inbox snapshot and only reconciles mark-read after acknowledgement",async()=>{
+ const h=await harness("farmer",{bootstrapOnly:true,session:"fixture-session"});
+ // Ignore unrelated screen event binders: the VM has no parsed form DOM.
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ const nodes=fixtureNoticeBadges(h);
+ const valid={id:1,user_id:2,message:"Own notification",created:date,read:0};
+ h.fixture.notifications=[valid,{...valid,id:2}];
+ let gets=noticeGetCount(h);
+ await h.run("page='Notifications';render()");
+ assert.equal(noticeGetCount(h),gets+1,"Inbox must not issue a second GET just for the badge");
+ assertNoticeBadges(nodes,2);
+ h.fixture.failRead=true;
+ await h.run("markNotificationsRead()");
+ assertNoticeBadges(nodes,null);
+ assert.equal(h.run("state.notifications[0].read"),0);
+ assert.match(h.run("state.noticeMessage"),/could not be confirmed/);
+ h.fixture.failRead=false;
+ await h.run("render()");
+ assertNoticeBadges(nodes,2);
+ h.fixture.holdRead=true;
+ const pending=h.run("markNotificationsRead()");
+ await new Promise(setImmediate);
+ assert.notEqual(h.run("state.noticeBadgeCount"),2,"Pending update invalidates the previous count");
+ gets=noticeGetCount(h);
+ await h.run("page='Account';render()");
+ assert.equal(noticeGetCount(h),gets,"No competing count GET while write is pending");
+ h.fixture.releaseRead();
+ await pending;
+ await new Promise(setImmediate);
+ assert.equal(h.run("page"),"Account");
+ assertNoticeBadges(nodes,0);
+ assert.equal(noticeGetCount(h),gets+1,"Refresh after navigation must reconcile from the server");
+ // Reopening the inbox queries once and reconciles the same count.
+ gets=noticeGetCount(h);
+ await h.run("page='Notifications';render()");
+ assert.equal(noticeGetCount(h),gets+1);
+ assert.match(h.run('document.querySelector("#main").innerHTML'),/0 unread · 2 total/);
+ assertNoticeBadges(nodes,0);
+});
 test("inbox ignores obsolete loads and only confirms mark-read after server response",async()=>{
  const h=await harness("farmer");
  await h.render("Notifications");

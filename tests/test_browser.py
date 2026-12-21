@@ -2826,6 +2826,37 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(result.status, expected, "Disposable shared-workflow API call: "+path)
             return result.json()
 
+        def notice_badges(p, count=None, state="ready"):
+            # Both navigation copies must reflect one recipient-scoped
+            # snapshot, even when one layout is currently hidden.
+            buttons = p.locator('button[data-act="nav:Notifications"]')
+            self.expect(buttons).to_have_count(2)
+            self.assertTrue(any(buttons.nth(i).is_visible() for i in range(2)))
+            for i in range(2):
+                button = buttons.nth(i)
+                badge = button.locator("[data-notice-badge]")
+                self.expect(badge).to_have_attribute("data-state", state)
+                if state == "ready":
+                    self.expect(badge).to_have_attribute("data-count", str(count))
+                    self.expect(button).to_have_attribute("aria-label", f"Notifications ({count} unread)")
+                    if count:
+                        self.expect(badge).to_have_text(str(count) if count <= 99 else "99+")
+                        if button.is_visible():
+                            self.expect(badge).to_be_visible()
+                    else:
+                        self.expect(badge).to_be_hidden()
+                else:
+                    self.assertIsNone(badge.get_attribute("data-count"))
+                    if state == "unknown":
+                        self.expect(badge).to_have_text("?")
+                        self.expect(button).to_have_attribute(
+                            "aria-label", "Notifications (unread count unavailable)")
+                        if button.is_visible():
+                            self.expect(badge).to_be_visible()
+                    else:
+                        self.expect(button).to_have_attribute("aria-label", "Notifications")
+                        self.expect(badge).to_be_hidden()
+
         for full_name, address, password in ((name, email, credential), (other_name, other_email, other_credential)):
             api(admin, "/admin/users", "POST", {"name": full_name, "email": address,
                 "password": password, "role": "farmer", "store_id": None})
@@ -2897,8 +2928,13 @@ class BrowserAcceptance(unittest.TestCase):
         signin(second_session, email, credential)
         other = login_page(360)
         signin(other, other_email, other_credential)
+        # Newly created independent accounts begin with a confirmed zero,
+        # never a count copied from a different signed-in account.
+        for p in (farmer, other, second_session):
+            notice_badges(p, 0)
         self.go(farmer, "Account", 360)
         self.ready(farmer, "Account settings")
+        notice_badges(farmer, 0)
         self.expect(farmer.locator(".account-facts")).to_contain_text(email)
         self.expect(farmer.locator(".account-profile")).to_contain_text(name)
         self.expect(farmer.locator(".account-facts")).to_contain_text("Farmer")
@@ -2918,7 +2954,43 @@ class BrowserAcceptance(unittest.TestCase):
             return f"ORD-{order['id']:04d}"
         own_ref, other_ref = order_for(farmer), order_for(other)
         self.assertNotEqual(own_ref, other_ref)
+
+        # A navigation refresh obtains a genuine current count outside the
+        # inbox. An unavailable count cannot block the main workspace or
+        # retain a misleading previously verified value.
+        self.go(farmer, "Browse", 360)
+        notice_badges(farmer, 3)
+        self.no_page_overflow(farmer)
+        pattern = "**/api/v1/notifications"
+        badge_gets = []
+        def fail_badge_get(route):
+            badge_gets.append(route.request.method)
+            route.fulfill(status=503, content_type="application/json",
+                          body='{"detail":"Synthetic navigation unread count failure"}')
+        farmer.route(pattern, fail_badge_get)
+        try:
+            self.go(farmer, "Account", 360)
+            self.ready(farmer, "Account settings")
+            notice_badges(farmer, state="unknown")
+            self.assertEqual(badge_gets, ["GET"])
+            self.no_page_overflow(farmer)
+        finally:
+            farmer.unroute(pattern, fail_badge_get)
+
+        # The inbox must use the same verified snapshot as its badge, with
+        # exactly one request and no duplicate request when filtering rows.
+        inbox_gets = []
+        def monitor_inbox(route):
+            inbox_gets.append(route.request.method)
+            route.continue_()
+        farmer.route(pattern, monitor_inbox)
+        self.addCleanup(lambda: farmer.unroute(pattern, monitor_inbox))
         self.go(farmer, "Notifications", 360)
+        notice_badges(farmer, 3)
+        self.assertEqual(inbox_gets, ["GET"])
+        for button in farmer.locator('button[data-act="nav:Notifications"]').all():
+            self.expect(button).not_to_contain_text(own_ref)
+            self.expect(button).not_to_contain_text(other_ref)
         notices = farmer.locator("#noticeList .notification-item")
         self.expect(notices).to_have_count(3)
         self.expect(notices.filter(has_text=own_ref)).to_have_count(3)
@@ -2930,10 +3002,15 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(farmer.locator("#noticeList")).to_contain_text("No read notifications")
         filters.get_by_role("button", name="Unread", exact=True).click()
         self.expect(notices).to_have_count(3)
+        notice_badges(farmer, 3)
+        self.assertEqual(inbox_gets, ["GET"])
+        farmer.unroute(pattern, monitor_inbox)
         notices.first.get_by_role("button", name="View "+own_ref, exact=True).click()
         self.ready(farmer, own_ref)
         self.expect(farmer.locator(".ou-detail-top .pill")).to_have_text("Cancelled")
+        notice_badges(farmer, 3)
         self.go(farmer, "Notifications", 360)
+        notice_badges(farmer, 3)
         self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
         self.expect(notices).to_have_count(3)
 
@@ -2968,6 +3045,8 @@ class BrowserAcceptance(unittest.TestCase):
                 self.expect(farmer.get_by_role("button", name="Retry inbox", exact=True)).to_be_focused()
                 self.expect(notices).to_have_count(0)
                 self.expect(farmer.locator("#noticeCount")).to_have_count(0)
+                notice_badges(farmer, state="unknown")
+                self.no_page_overflow(farmer)
                 self.expect(farmer.get_by_role("button", name="Mark all read", exact=True)).to_have_count(0)
                 self.expect(farmer.locator("#main")).not_to_contain_text(other_ref)
             finally:
@@ -2975,6 +3054,7 @@ class BrowserAcceptance(unittest.TestCase):
             farmer.keyboard.press("Enter")
             self.ready(farmer, "Notifications")
             self.expect(notices).to_have_count(3)
+            notice_badges(farmer, 3)
             self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
             self.expect(farmer.get_by_role("button", name="Refresh inbox", exact=True)).to_be_focused()
             self.no_page_overflow(farmer)
@@ -2986,6 +3066,11 @@ class BrowserAcceptance(unittest.TestCase):
         mark_calls = []
         def fail_mark_read(route):
             mark_calls.append(route.request.method)
+            # The old positive count is no longer authoritative while a read
+            # mutation is pending, before either response is delivered.
+            for badge in farmer.locator("[data-notice-badge]").all():
+                self.assertIn(badge.get_attribute("data-state"), ("loading", "unknown"))
+                self.assertIsNone(badge.get_attribute("data-count"))
             if len(mark_calls) == 1:
                 route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic notification service failure"}')
             else:
@@ -2994,12 +3079,14 @@ class BrowserAcceptance(unittest.TestCase):
         mark = farmer.get_by_role("button", name="Mark all read", exact=True)
         mark.click()
         self.expect(farmer.locator("#noticeStatus")).to_contain_text("Read status could not be confirmed")
+        notice_badges(farmer, state="unknown")
         self.expect(mark).to_be_enabled()
         self.expect(mark).to_be_focused()
         self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(3)
         self.assertEqual([n["read"] for n in api(farmer, "/notifications")], [0, 0, 0])
         mark.click()
         self.expect(farmer.locator("#noticeList")).to_contain_text("No unread notifications")
+        notice_badges(farmer, 0)
         self.expect(farmer.get_by_role("button", name="Refresh inbox", exact=True)).to_be_focused()
         self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
         self.assertEqual(mark_calls, ["POST", "POST"])
@@ -3012,22 +3099,29 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(farmer, "Notifications")
         self.expect(filters.get_by_role("button", name="Read", exact=True)).to_have_attribute("aria-pressed", "true")
         self.expect(notices).to_have_count(3)
+        notice_badges(farmer, 0)
         self.go(other, "Notifications", 360)
+        notice_badges(other, 3)
         self.expect(other.locator("#noticeList .notification-unread")).to_have_count(3)
         self.expect(other.locator("#noticeList")).to_contain_text(other_ref)
         self.expect(other.locator("#noticeList")).not_to_contain_text(own_ref)
         self.assertEqual([n["read"] for n in api(other, "/notifications")], [0, 0, 0])
         for p, width in ((manager, 1024), (staff, 768), (admin, 390)):
+            expected_unread = sum(n["read"] == 0 for n in api(p, "/notifications"))
             self.go(p, "Notifications", width)
+            notice_badges(p, expected_unread)
             self.expect(p.locator("#noticeList")).not_to_contain_text(own_ref)
             self.expect(p.locator("#noticeList")).not_to_contain_text(other_ref)
             self.go(p, "Account", width)
+            notice_badges(p, expected_unread)
             self.expect(p.locator(".account-facts")).not_to_contain_text(email)
+            self.no_page_overflow(p)
         self.no_page_overflow(farmer)
 
         # Verify client mismatch validation, real current-password rejection,
         # successful change, all-session revocation and device sign-out.
         self.go(farmer, "Account", 360)
+        notice_badges(farmer, 0)
         farmer.get_by_role("button", name="Change password", exact=True).click()
         modal = farmer.get_by_role("dialog", name="Change password")
         current = modal.get_by_label("Current password", exact=True)
@@ -3052,6 +3146,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(farmer.locator("#loginNotice")).to_contain_text("Password changed. Sign in with your new password.")
         self.expect(modal).to_be_hidden()
         self.assertIsNone(session(farmer))
+        self.expect(farmer.locator("[data-notice-badge]")).to_have_count(0)
         for old in (old_token, second_token):
             api(farmer, "/me", bearer=old, expected=401)
         # An already-open device loses authorization at its next API call.
@@ -3065,6 +3160,7 @@ class BrowserAcceptance(unittest.TestCase):
         signin(farmer, email, replacement)
         self.go(farmer, "Notifications", 360)
         self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(0)
+        notice_badges(farmer, 0)
         self.go(farmer, "Account", 360)
         active_token = session(farmer)
         farmer.locator("#main").get_by_role("button", name="Sign out", exact=True).click()
