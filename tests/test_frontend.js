@@ -93,7 +93,12 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return result;
   }
   if(endpoint==="/config"&&failConfig)return response({detail:"Configuration unavailable"},503);
-  if(endpoint==="/me"&&fixture.failMe)return response({detail:"Identity unavailable"},503);
+  if(endpoint==="/me"){
+   const result=fixture.failMe?response({detail:"Identity unavailable"},503):
+    response(Object.hasOwn(fixture,"meResponse")?fixture.meResponse:who,fixture.meStatus??200);
+   if(fixture.holdMe){fixture.holdMe=false;return await new Promise(resolve=>fixture.releaseMe=()=>resolve(result));}
+   return result;
+  }
   if(["/reports/export","/reports/export/movements"].includes(endpoint)){
    const result={ok:true,status:200,headers:{get:()=>fixture.invalidCsv?"application/json":"text/csv; charset=utf-8"},blob:async()=>({fixture:true})};
    if(fixture.holdExport){fixture.holdExport=false;return await new Promise(resolve=>fixture.releaseExport=()=>resolve(result));}
@@ -3997,4 +4002,166 @@ test("inventory detail discards obsolete balance and movement fetches across lis
  h.run('mgRefresh("movements")');
  assert.match(h.run('document.querySelector(\'[data-mg-table="movements"]\').innerHTML'),/New listing ledger marker/);
  stockLedgerOnlyRead(h);
+});
+
+
+const settingsReads=h=>h.requests.filter(r=>r.endpoint==="/me");
+const settingsMarkup=h=>h.context.lastMarkup;
+function assertStoreSettingsUnavailable(markup){
+ assert.match(markup,/class="[^"]*mg-settings-error[^"]*"/);
+ assert.match(markup,/role="alert"/);
+ assert.match(markup,/data-act="mg-settings-refresh"[^>]*>Retry verification</);
+ assert.doesNotMatch(markup,/mg-settings-identity|>Verified<|QA Store|data-act="nav:(?:Catalog|Stock alerts|Staff)"|<input|<form/);
+}
+function assertStoreSettingsVerified(markup,storeName="QA Store"){
+ assert.match(markup,/class="[^"]*mg-settings-identity[^"]*"/);
+ assert.match(markup,/>Verified</);
+ assert.match(markup,/Store name/);
+ assert.ok(markup.includes(storeName),"Verified store name missing");
+ assert.match(markup,/Store ID/);
+ assert.match(markup,/Store manager/);
+ assert.match(markup,/data-act="mg-settings-refresh"[^>]*>Refresh identity</);
+ for(const dest of ["Catalog","Stock alerts","Staff"])assert.ok(markup.includes('data-act="nav:'+dest+'"'),"Missing existing settings shortcut to "+dest);
+ for(const subject of [/contact/i,/hours/i,/pickup/i,/delivery/i,/policy|policies/i,/threshold/i,/unavailable|not available/i])assert.match(markup,subject);
+ assert.doesNotMatch(markup,/<input|<form|data-act="(?:save|write|update|edit|new-store)/i,"Unavailable configuration cannot expose pretend editing");
+}
+
+test("store settings shows a freshly verified manager identity and existing scoped configuration destinations",async()=>{
+ const h=await harness("manager");
+ assert.equal(h.run('applyRoute("#/store-settings")'),true);
+ assert.equal(h.run("page"),"Store settings");
+ const before=settingsReads(h).length;
+ let markup=await h.render("Store settings");
+ assertStoreSettingsVerified(markup);
+ assert.equal(settingsReads(h).length,before+1);
+ assert.ok(settingsReads(h).every(r=>r.method==="GET"&&r.headers.Authorization==="Bearer test-only"));
+ // Escaping is checked on a valid identity, not just a rejected response.
+ h.run('user={...user,store_name:"Verified & <unsafe>"}');
+ h.fixture.meResponse={...h.context.fixtureUser,store_name:"Verified & <unsafe>"};
+ markup=await h.action("mg-settings-refresh");
+ assertStoreSettingsVerified(markup,"Verified &amp; &lt;unsafe&gt;");
+ assert.equal(settingsReads(h).length,before+2);
+ for(const dest of ["Catalog","Stock alerts","Staff"]){
+  await h.action("nav:"+dest);
+  assert.equal(h.run("page"),dest);
+  assertStoreSettingsVerified(await h.action("nav:Store settings"),"Verified &amp; &lt;unsafe&gt;");
+ }
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("store settings is excluded from nonmanager navigation, direct routes, reads and refresh",async()=>{
+ for(const role of ["staff","admin","farmer"]){
+  const h=await harness(role);
+  const before=settingsReads(h).length;
+  assert.equal(h.run('navs().flatMap(x=>x[1]).includes("Store settings")'),false);
+  assert.equal(h.run('applyRoute("#/store-settings")'),false);
+  await assert.rejects(h.action("nav:Store settings"),/unavailable|access|required|denied/i);
+  h.run('page="Store settings"');
+  await assert.rejects(h.run("mgSettings()"),/manager|access|required|denied/i);
+  await assert.rejects(h.action("mg-settings-refresh"),/manager|access|required|denied|unavailable/i);
+  assert.equal(settingsReads(h).length,before,"Role exclusion must precede the identity read");
+ }
+ const h=await harness("manager");
+ const before=settingsReads(h).length;
+ h.run('page="Overview"');
+ await assert.rejects(h.action("mg-settings-refresh"),/settings|manager|access|required|denied|unavailable/i);
+ assert.equal(settingsReads(h).length,before);
+});
+
+test("store settings fails closed on malformed or mismatched identity without exposing stale or foreign fields",async()=>{
+ const h=await harness("manager");
+ assertStoreSettingsVerified(await h.render("Store settings"));
+ const valid=h.context.fixtureUser;
+ for(const malformed of [
+  null,{},[],[valid],{...valid,id:null},{...valid,id:"1"},{...valid,id:0},
+  {...valid,id:1.25},{...valid,id:Number.MAX_SAFE_INTEGER+1},{...valid,id:987},
+  {...valid,store_id:0},{...valid,store_id:"1"},{...valid,store_id:1.1},{...valid,store_id:Number.MAX_SAFE_INTEGER+1},{...valid,store_id:2,store_name:"Foreign <unsafe>"},
+  {...valid,role:"staff"},{...valid,role:"admin"},{...valid,role:"Manager"},{...valid,role:null},{...valid,active:0},{...valid,active:"1"},{...valid,active:null},{...valid,active:undefined},
+  {...valid,store_name:null},{...valid,store_name:12},{...valid,store_name:"   "},{...valid,store_name:"Different store <unsafe>"}
+ ]){
+  h.fixture.meResponse=malformed;
+  const before=settingsReads(h).length;
+  const markup=await h.action("mg-settings-refresh");
+  assertStoreSettingsUnavailable(markup);
+  assert.doesNotMatch(markup,/Foreign|Different store|&lt;unsafe&gt;/);
+  assert.equal(settingsReads(h).length,before+1);
+ }
+ // Matching a corrupt signed-in snapshot is still not verification:
+ // the two identities must independently satisfy the API contract.
+ for(const invalidActor of [
+  {...valid,id:0},{...valid,id:"1"},{...valid,id:Number.MAX_SAFE_INTEGER+1},
+  {...valid,store_id:0},{...valid,store_id:"1"},{...valid,store_id:Number.MAX_SAFE_INTEGER+1},
+  {...valid,store_name:" "},{...valid,active:0},{...valid,active:"1"}
+ ]){
+  h.context.invalidSettingsActor=invalidActor;
+  h.run("user=invalidSettingsActor");
+  h.fixture.meResponse=invalidActor;
+  assertStoreSettingsUnavailable(await h.action("mg-settings-refresh"));
+ }
+ h.run("user=fixtureUser");
+ delete h.fixture.meResponse;
+ assertStoreSettingsVerified(await h.action("mg-settings-refresh"));
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("store settings separates transient verification failure from recovery and revoked session",async()=>{
+ const h=await harness("manager");
+ assertStoreSettingsVerified(await h.render("Store settings"));
+ h.fixture.meResponse={detail:"Untrusted upstream error <unsafe>"};
+ h.fixture.meStatus=503;
+ const failure=await h.action("mg-settings-refresh");
+ assertStoreSettingsUnavailable(failure);
+ assert.doesNotMatch(failure,/Untrusted upstream error|&lt;unsafe&gt;/);
+ assert.equal(h.run("user.role"),"manager");
+ assert.equal(h.run("token"),"test-only");
+ delete h.fixture.meStatus;
+ delete h.fixture.meResponse;
+ assertStoreSettingsVerified(await h.action("mg-settings-refresh"));
+ h.run('sessionStorage.setItem("agri_token",token)');
+ h.fixture.meStatus=401;
+ h.fixture.meResponse={detail:"Session revoked"};
+ // Read directly: the application-wide API handler owns sign-out and the
+ // protected route must not render a fallback identity after session loss.
+ assert.equal(await h.run("mgSettings()"),null);
+ assert.equal(h.run("user"),null);
+ assert.equal(h.run("token"),null);
+ assert.equal(h.storage.has("agri_token"),false);
+ assert.match(h.run("app.innerHTML"),/Sign in/);
+ assert.doesNotMatch(h.run("app.innerHTML"),/mg-settings-identity|QA Store/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("store settings discards stale verifications across refresh, navigation and actor change",async()=>{
+ const h=await harness("manager");
+ assertStoreSettingsVerified(await h.render("Store settings"));
+ h.fixture.holdMe=true;
+ h.fixture.meStatus=503;
+ h.fixture.meResponse={detail:"Delayed failed verification"};
+ const oldFailure=h.run("mgSettings()");
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseMe,"function");
+ delete h.fixture.meResponse;delete h.fixture.meStatus;
+ const active=await h.action("mg-settings-refresh");
+ assertStoreSettingsVerified(active);
+ h.fixture.releaseMe();
+ assert.equal(await oldFailure,null);
+ assert.equal(settingsMarkup(h),active);
+ h.fixture.holdMe=true;
+ const lateSuccess=h.run("mgSettings()");
+ await new Promise(setImmediate);
+ const otherPage=await h.action("nav:Catalog");
+ h.fixture.releaseMe();
+ assert.equal(await lateSuccess,null);
+ assert.equal(settingsMarkup(h),otherPage);
+ assert.equal(h.run("page"),"Catalog");
+ h.run('page="Store settings"');
+ h.fixture.holdMe=true;
+ const latePriorActor=h.run("mgSettings()");
+ await new Promise(setImmediate);
+ h.run('user={...user,id:9};state={};token="replacement-session";++renderId;');
+ h.fixture.releaseMe();
+ assert.equal(await latePriorActor,null);
+ assert.equal(h.run("user.id"),9);
+ assert.equal(h.run("token"),"replacement-session");
+ assert.ok(h.requests.every(r=>r.method==="GET"));
 });

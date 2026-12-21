@@ -1396,6 +1396,174 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(db.execute("SELECT * FROM movements ORDER BY id").fetchall(), initial_movements)
             self.assertEqual(db.execute("SELECT * FROM audit ORDER BY id").fetchall(), initial_audit)
 
+    def test_store_settings_verified_identity_navigation_and_recovery(self):
+        # All records come from the disposable, loopback SQLite fixture. Demo
+        # authentication creates sessions as usual; the settings/navigation
+        # interactions themselves must never mutate any API or business record.
+        business_tables = ("stores", "users", "listings", "suppliers", "pos",
+                           "receipts", "orders", "order_lines", "movements",
+                           "audit", "notifications", "idempotency")
+
+        def business_snapshot():
+            with sqlite3.connect(self.fixture_db) as db:
+                return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                        for table in business_tables}
+
+        before = business_snapshot()
+        manager = self.start_role("manager", 390)
+        token = manager.evaluate("sessionStorage.getItem('agri_token')")
+        result = manager.request.get(self.url + "/api/v1/me",
+                                     headers={"Authorization": "Bearer " + token})
+        self.assertEqual(result.status, 200)
+        account = result.json()
+        self.assertEqual(account["role"], "manager")
+        self.assertGreater(account["store_id"], 0)
+        self.assertTrue(account["store_name"].strip())
+
+        requests = []
+
+        def track(p):
+            p.on("request", lambda req: requests.append((req.method, urlsplit(req.url).path))
+                 if "/api/v1/" in req.url else None)
+
+        track(manager)
+        identity_pattern = "**/api/v1/me"
+        settings_hash = "#/store-settings"
+        main = manager.locator("#main")
+        verification = main.locator(".mg-settings-identity")
+        failure = main.locator(".mg-settings-error")
+        refresh = main.get_by_role("button", name="Refresh identity", exact=True)
+        retry = main.get_by_role("button", name="Retry verification", exact=True)
+        shortcuts = (
+            ("Manage listing thresholds", "Catalog", "Product catalog", "#/catalog"),
+            ("View stock alerts", "Stock alerts", "Stock alerts", "#/stock-alerts"),
+            ("Manage staff", "Staff", "Store staff", "#/staff"),
+        )
+
+        def verified():
+            self.ready(manager, "Store settings")
+            self.expect(verification).to_be_visible()
+            self.expect(verification.get_by_text("Verified", exact=True)).to_be_visible()
+            values = verification.locator(".mg-details dd")
+            self.expect(values).to_have_count(3)
+            self.expect(values.nth(0)).to_have_text(account["store_name"])
+            self.expect(values.nth(1)).to_have_text(re.compile(r"^#?" + str(account["store_id"]) + r"$"))
+            self.expect(values.nth(2)).to_have_text("Store manager")
+            self.expect(failure).to_have_count(0)
+            self.expect(refresh).to_have_attribute("data-act", "mg-settings-refresh")
+            for label, nav, _, _ in shortcuts:
+                link = main.get_by_role("button", name=label, exact=True)
+                self.expect(link).to_be_visible()
+                self.expect(link).to_have_attribute("data-act", "nav:" + nav)
+            # Missing store-level APIs must be represented as unavailable,
+            # not filled with invented store data or editable form controls.
+            for field in ("contact", "hours", "pickup", "delivery", "polic(?:y|ies)"):
+                self.expect(main).to_contain_text(re.compile(field, re.I))
+            self.expect(main).to_contain_text(re.compile("not available yet", re.I))
+            self.expect(main.locator("input, textarea, select, form")).to_have_count(0)
+            self.no_page_overflow(manager)
+
+        def assert_failed():
+            self.ready(manager, "Store settings")
+            self.expect(failure).to_be_visible()
+            self.expect(verification).to_have_count(0)
+            self.expect(main.locator(".mg-details")).to_have_count(0)
+            self.expect(main).not_to_contain_text("S09 foreign payload")
+            self.expect(main).not_to_contain_text("S09 synthetic outage")
+            self.expect(main).not_to_contain_text(account["store_name"])
+            self.expect(main.get_by_text("Verified", exact=True)).to_have_count(0)
+            self.expect(refresh).to_have_count(0)
+            self.expect(retry).to_be_visible()
+            self.expect(retry).to_have_attribute("data-act", "mg-settings-refresh")
+            for label, nav, _, _ in shortcuts:
+                self.expect(main.locator(f'[data-act="nav:{nav}"]')).to_have_count(0)
+                self.expect(main.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            self.no_page_overflow(manager)
+
+        def identity_response(response):
+            return urlsplit(response.url).path == "/api/v1/me"
+
+        self.go(manager, "Store settings", 390)
+        verified()
+        for width in (360, 390, 768, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            verified()
+
+        # Fresh GET on reload and on the dedicated refresh action. No cached
+        # state from a different manager or store may be displayed as verified.
+        manager.reload()
+        verified()
+        self.assertEqual(manager.evaluate("location.hash"), settings_hash)
+        with manager.expect_response(identity_response) as refreshed:
+            refresh.click()
+        self.assertEqual(refreshed.value.status, 200)
+        verified()
+
+        def unavailable(route):
+            route.fulfill(status=503, json={"detail": "S09 synthetic outage"})
+
+        def corrupt_identity(changes):
+            def intercept(route):
+                response = route.fetch()
+                route.fulfill(json={**response.json(), **changes})
+            return intercept
+
+        cases = (
+            ("503", unavailable),
+            ("malformed object", lambda route: route.fulfill(json=[])),
+            ("malformed actor id", corrupt_identity({"id": str(account["id"])})),
+            ("different actor", corrupt_identity({"id": account["id"] + 100000})),
+            ("foreign store", corrupt_identity({"store_id": account["store_id"] + 100000,
+                                                "store_name": "S09 foreign payload"})),
+            ("wrong role", corrupt_identity({"role": "staff"})),
+            ("inactive account", corrupt_identity({"active": 0})),
+            ("blank store name", corrupt_identity({"store_name": "   "})),
+            ("different store name", corrupt_identity({"store_name": "S09 foreign payload"})),
+        )
+        for name, intercept in cases:
+            with self.subTest(verification_failure=name):
+                manager.route(identity_pattern, intercept)
+                try:
+                    with manager.expect_response(identity_response):
+                        refresh.click()
+                    assert_failed()
+                finally:
+                    manager.unroute(identity_pattern, intercept)
+                with manager.expect_response(identity_response) as recovered:
+                    retry.click()
+                self.assertEqual(recovered.value.status, 200)
+                verified()
+                self.expect(main).to_be_focused()
+
+        # Existing destinations are genuine management screens and retain
+        # their established routing. Opening a destination is read-only.
+        for label, nav, heading, route_hash in shortcuts:
+            main.get_by_role("button", name=label, exact=True).click()
+            self.ready(manager, heading)
+            self.assertEqual(manager.evaluate("location.hash"), route_hash)
+            self.expect(manager.locator(f'#sidebar [data-act="nav:{nav}"]')).to_have_attribute(
+                "aria-current", "page")
+            self.go(manager, "Store settings", 1440)
+            verified()
+
+        # A direct or reloaded store settings URL must resolve only for a
+        # manager; an authorized account in another role never sees S09.
+        for role in ("staff", "farmer", "admin"):
+            with self.subTest(excluded_role=role):
+                other = self.start_role(role, 360)
+                track(other)
+                other.goto(self.url + "/" + settings_hash)
+                other.reload()
+                self.ready(other)
+                self.assertNotEqual(other.evaluate("location.hash"), settings_hash)
+                self.expect(other.locator('[data-act="nav:Store settings"]')).to_have_count(0)
+                self.expect(other.locator(".mg-settings-identity, .mg-settings-error")).to_have_count(0)
+                self.expect(other.locator('[data-act="mg-settings-refresh"]')).to_have_count(0)
+
+        self.assertTrue(any(path == "/api/v1/me" for _, path in requests))
+        self.assertEqual([(method, path) for method, path in requests if method != "GET"], [])
+        self.assertEqual(business_snapshot(), before)
+
     def test_manager_catalog_stock_and_farmer_price_snapshot(self):
         manager = self.start_role("manager", 1024)
         self.go(manager, "Catalog", 1024)
