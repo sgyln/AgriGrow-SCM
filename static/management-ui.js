@@ -306,11 +306,32 @@ async function mgAdjustmentReviewAction(op,val){
  else if(op==="mg-adjustment-refresh"||op==="mg-clear"){a.cursors=[null];if(op==="mg-clear")a.filters=mgAdjustmentReviewFilters();}
  a.loaded=null;await render(true);return true;
 }
+// /me is the only manager-authorized identity read; it is not a store
+// configuration endpoint. Never display a mismatched account/store response.
+function mgSettingsIdentityValid(account,actor){
+ const positive=v=>Number.isSafeInteger(v)&&v>0;
+ return !!account&&!Array.isArray(account)&&typeof account==="object"&&
+  actor?.role==="manager"&&actor.active===1&&account.role==="manager"&&account.active===1&&
+  positive(actor.id)&&positive(actor.store_id)&&account.id===actor.id&&account.store_id===actor.store_id&&
+  typeof account.store_name==="string"&&account.store_name.trim().length>0&&account.store_name===actor.store_name;
+}
+function mgSettingsUnavailable(){
+ return mgPending("Profile and fulfillment configuration","Store contact details, opening hours, pickup and delivery instructions, and store-wide policy settings are not available through the current API. No defaults or editable settings are assumed.");
+}
 async function mgSettings(){
- if(!manager())throw Error("Store settings are available to the store manager.");
- const account=await api("/me");return title("Store settings","Your authorized store workspace.")+
- `<section class="card mg-page"><h2>Store profile</h2>${mgDetails([["Store name",e(account.store_name||"—")],["Store ID",e(account.store_id)],["Your role",e(mgRole(account.role))]])}</section>`+
- mgPending("Profile and fulfillment configuration","Store contacts, opening hours, pickup/delivery instructions and policy settings are not exposed by the current API. Only the verified workspace identity is shown.");
+ if(user?.role!=="manager")throw Error("Store settings are available to the store manager.");
+ const current=mgReadCurrent(),actor=user;let account=null;
+ try{account=await api("/me");}catch(err){if(!current())return null;}
+ if(!current())return null;
+ const heading=title("Store settings","Manage the settings available to your store.");
+ if(!mgSettingsIdentityValid(account,actor))return heading+
+  `<section class="card mg-page"><div class="mg-settings-error error" role="alert"><strong>Store identity unavailable</strong><p>The current account and store could not be verified. Retry or sign in again if your role or store assignment has changed.</p></div><div class="actions">${btn("Retry verification","mg-settings-refresh","secondary")}</div></section>`+
+  mgSettingsUnavailable();
+ return title("Store settings","Manage the settings available to your store.",btn("Refresh identity","mg-settings-refresh","secondary"))+
+  `<section class="card mg-page mg-settings-identity"><div class="sectionhead"><h2>Store profile</h2><span class="pill">Verified</span></div>${mgDetails([["Store name",e(account.store_name)],["Store ID",e(account.store_id)],["Your role",e(mgRole(account.role))]])}${mgNotice("Read-only identity from your current account. Store profile editing is not supported.")}</section>
+  <section class="card mg-page"><h2>Inventory thresholds</h2><p>Low-stock thresholds are configured per listing in its base stock unit. Review or edit a listing in Catalog; stock alerts reflect active listings and available stock.</p><div class="actions">${btn("Manage listing thresholds","nav:Catalog","secondary")}${btn("View stock alerts","nav:Stock alerts","secondary")}</div></section>
+  <section class="card mg-page"><h2>Staff access</h2><p>Manage authorized staff accounts and account status in the Staff workspace.</p><div class="actions">${btn("Manage staff","nav:Staff","secondary")}</div></section>`+
+  mgSettingsUnavailable();
 }
 const mgSupplierRows=(rows,f)=>rows.filter(x=>mgFind(x,f.q,["name","contact"])&&(!f.status||String(x.active)===f.status));
 // The directory API returns complete manager/store-scoped supplier records.
@@ -785,6 +806,10 @@ function mgRefresh(kind){
 }
 async function managementAction(op,val,other){
  if(await mgAdminAction(op,val)||await mgAuditAction(op,val)||await mgAdjustmentReviewAction(op,val))return true;
+ if(op==="mg-settings-refresh"){
+  if(user?.role!=="manager"||page!=="Store settings")throw Error("Open Store settings as a store manager to refresh.");
+  await render(true);return true;
+ }
  if(op==="mg-ledger-retry"){
   if(!mgStockDetailCurrent())throw Error("Open a verified inventory listing to retry.");
   await render(true);return true;
