@@ -107,3 +107,7 @@
 .mg-account-panel .sectionhead h2{font-size:17px}
 .mg-account-panel .tablebox table{min-width:820px}
 @media(max-width:460px){.mg-account-overview .mg-stat{padding:12px}}
+
+/* A02: three authoritative directory totals with the shared filter-card style. */
+.mg-store-overview .mg-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:640px){.mg-store-overview .mg-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
