@@ -156,6 +156,15 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   if(endpoint==="/suppliers"&&fixture.supplierFailure)return response({detail:"Supplier directory unavailable"},503);
   if(endpoint==="/purchase-orders"&&fixture.purchaseOrdersFailure)return response({detail:"Purchase orders unavailable"},503);
   if(endpoint==="/purchase-orders"&&Object.hasOwn(fixture,"dashboardPurchaseOrders"))return response(fixture.dashboardPurchaseOrders);
+  const poDetailPath=endpoint.match(/^\/purchase-orders\/(\d+)$/);
+  if(poDetailPath){
+   const id=Number(poDetailPath[1]),original=[po,draft].find(p=>p.id===id),scoped=original&&role==="staff"?Object.fromEntries(Object.entries(original).filter(([k])=>k!=="cost")):original;
+   const data=fixture.poDetails&&Object.hasOwn(fixture.poDetails,id)?fixture.poDetails[id]:scoped;
+   const result=fixture.poDetailStatus?response({detail:"Sensitive synthetic upstream detail <unsafe>"},fixture.poDetailStatus):
+    data===undefined?response({detail:"Record not found"},404):response(data);
+   if(fixture.holdPoDetail){fixture.holdPoDetail=false;return await new Promise(resolve=>fixture.releasePoDetail=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
   if(endpoint==="/admin/users"||endpoint==="/staff"){
@@ -4163,5 +4172,255 @@ test("store settings discards stale verifications across refresh, navigation and
  assert.equal(await latePriorActor,null);
  assert.equal(h.run("user.id"),9);
  assert.equal(h.run("token"),"replacement-session");
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+// S14/S15: read the same scoped purchase order contract on list, detail,
+// approval, receipt and confirmation routes. These tests use only the local
+// fetch harness; a failed identity or ledger check must not unlock a write.
+function poDetailFixture(role,overrides={}){
+ const {cost,...publicRecord}={...po,...overrides};
+ return role==="staff"?publicRecord:{...publicRecord,cost};
+}
+const poDetailReads=h=>h.requests.filter(r=>/^\/purchase-orders\/\d+$/.test(r.endpoint));
+function assertPODetailError(markup){
+ assert.match(markup,/procurement-detail-error/);
+ assert.match(markup,/Purchase order unavailable/i);
+ assert.match(markup,/role="alert"/);
+ assert.match(markup,/data-act="po-detail-refresh"[^>]*>Retry detail</);
+ assert.doesNotMatch(markup,/procurement-summary|procurement-history|data-act="(?:receive|approve|ledger):|id="procurement(?:Approve|Receipt)"|Foreign private PO|Sensitive synthetic upstream detail|No (?:goods |recorded )?receipts|No records yet/);
+}
+function assertPODetailReconciled(markup){
+ assert.match(markup,/procurement-summary/);
+ assert.match(markup,/procurement-history/);
+ assert.match(markup,/>Reconciled</);
+ assert.match(markup,/data-act="po-detail-refresh"[^>]*>Refresh detail</);
+ assert.doesNotMatch(markup,/procurement-detail-error|Unreconciled/);
+}
+
+test("purchase order detail verifies scoped manager and staff data, costs, receipts and empty history",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);
+  assert.equal(h.run('applyRoute("#/purchase-order-detail/401")'),true);
+  assert.equal(h.run("page"),"Purchase order detail");
+  const before=poDetailReads(h).length;
+  let markup=await h.render("Purchase order detail");
+  assertPODetailReconciled(markup);
+  assert.match(markup,/PO-0401|Receipt/);
+  assert.match(markup,/Rice &lt;unsafe&gt;/);
+  assert.match(markup,/Supply &lt;unsafe&gt;/);
+  assert.match(markup,/REC-601/);
+  assert.match(markup,/QA reason/);
+  assert.match(markup,/data-act="receive:401"/);
+  assert.match(markup,/data-act="ledger:101"/);
+  assert.equal(h.run("state.procurementRecord.id"),401);
+  assert.equal(poDetailReads(h).length,before+1);
+  if(role==="manager"){
+   assert.match(markup,/Unit cost/);
+   assert.match(markup,/Ordered cost/);
+   assert.match(markup,/₱75\.00/);
+  }else assert.doesNotMatch(markup,/Unit cost|Ordered cost|₱75\.00/);
+  markup=await h.action("po-detail-refresh");
+  assertPODetailReconciled(markup);
+  assert.equal(poDetailReads(h).length,before+2);
+  const large=poDetailFixture(role,{qty:2147483647,cost:2147483647,outstanding:2147483645,receipt_history:[{...po.receipt_history[0],reason:"Damaged <unsafe>"}]});
+  h.fixture.poDetails={401:large};
+  markup=await h.action("po-detail-refresh");
+  assertPODetailReconciled(markup);
+  assert.match(markup,/Damaged &lt;unsafe&gt;/);
+  if(role==="manager")assert.match(markup,/₱46,116,860,141,324,206\.09/,"Ordered cost uses exact cents even above safe integer multiplication");
+  else assert.doesNotMatch(markup,/46,116,860,141,324,206|Unit cost|Ordered cost/);
+  markup=await h.action("po:402");
+  assertPODetailReconciled(markup);
+  assert.match(markup,/Draft/);
+  assert.doesNotMatch(markup,/REC-601/);
+  assert.match(markup,/No (?:goods |recorded )?receipts|No receipt records/i);
+  if(role==="manager")assert.match(markup,/data-act="approve:402"/);
+  else assert.doesNotMatch(markup,/data-act="approve:402"/);
+  h.fixture.poDetails[401]=poDetailFixture(role,{received:0,outstanding:5,receipt_history:[{...po.receipt_history[0],accepted:0,rejected:1}]});
+  markup=await h.action("po:401");
+  assertPODetailReconciled(markup);
+  assert.match(markup,/Partial/,"Rejected-only zero-accepted partial PO is valid");
+  assert.ok(poDetailReads(h).every(r=>r.method==="GET"&&!Object.hasOwn(r.query,"store_id")));
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+});
+
+test("purchase order detail fails closed on malformed, unscoped or inconsistent PO and receipt fields",async()=>{
+ const h=await harness("manager");
+ assertPODetailReconciled(await h.action("po:401"));
+ const row=po.receipt_history[0];
+ const invalid=[
+  null,[],{}, {...po,id:402},{...po,id:"401"},{...po,id:0},{...po,id:Number.MAX_SAFE_INTEGER+1},
+  {...po,store_id:2,product:"Foreign private PO"},{...po,store_id:"1"},
+  {...po,supplier_id:0},{...po,listing_id:-1},{...po,product:" "},{...po,sku:null},{...po,supplier:4},
+  {...po,qty:0},{...po,qty:"5"},{...po,received:-1},{...po,received:6},{...po,received:1.2},
+  {...po,status:"In transit"},{...po,status:"Received"},{...po,status:"Draft"},{...po,status:"Approved"},
+  {...po,outstanding:4},{...po,outstanding:"3"},{...po,cost:-1},{...po,cost:"1500"},{...po,cost:Number.MAX_SAFE_INTEGER+1},{...po,cost:undefined},
+  {...po,eta:"2026-02-29"},{...po,created:"2026-12-17T01:00:00"},
+  {...po,rejected_total:0},{...po,rejected_total:"1"},{...po,history_reconciled:"true"},
+  {...po,history_reconciled:false},
+  {...po,received:1,outstanding:4}, // accepted history sum disagrees with declared true flag
+  {...po,receipt_history:null},{...po,receipt_history:{}},{...po,receipt_history:[null]},
+  {...po,receipt_history:[{...row,id:0}]},{...po,receipt_history:[{...row,id:"601"}]},
+  {...po,receipt_history:[{...row,id:Number.MAX_SAFE_INTEGER+1}]},
+  {...po,receipt_history:[row,row],rejected_total:2,received:4,outstanding:1},
+  {...po,receipt_history:[row,{...row,id:602}],rejected_total:2,received:4,outstanding:1},
+  {...po,receipt_history:[{...row,accepted:-1}]},{...po,receipt_history:[{...row,rejected:-1}]},
+  {...po,receipt_history:[{...row,accepted:0,rejected:0}],received:0,outstanding:5,rejected_total:0},
+  {...po,receipt_history:[{...row,accepted:5,rejected:1}],received:5,outstanding:0,status:"Received"},
+  {...po,receipt_history:[{...row,accepted:1.5}]},{...po,receipt_history:[{...row,rejected:"1"}]},
+  {...po,receipt_history:[{...row,accepted:Number.MAX_SAFE_INTEGER+1}]},
+  {...po,receipt_history:[{...row,created:"not-a-date"}]},
+  {...po,receipt_history:[{...row,created:"2026-02-30T01:00:00Z"}]},
+  {...po,receipt_history:[{...row,created:"2026-12-17T01:00:00"}]},
+  {...po,receipt_history:[{...row,created:"2026-12-17T01:00:00+08:00"}]},
+  {...po,receipt_history:[{...row,lot:4}]},{...po,receipt_history:[{...row,expiry:null}]},
+  {...po,receipt_history:[{...row,expiry:"2027-02-29"}]},
+  {...po,receipt_history:[{...row,reason:null}]},{...po,receipt_history:[{...row,reason:" "}]},
+  {...po,received:4,outstanding:1,rejected_total:3,receipt_history:[{...row,id:602,accepted:3,rejected:2},{...row,accepted:1,rejected:1}]},
+  {...po,status:"Approved",received:0,outstanding:5,rejected_total:1,receipt_history:[{...row,accepted:0}]},
+  {...po,received:0,outstanding:5,rejected_total:0,receipt_history:[]},
+  {...po,qty:Number.MAX_SAFE_INTEGER,received:0,outstanding:Number.MAX_SAFE_INTEGER,history_reconciled:true,rejected_total:Number.MAX_SAFE_INTEGER,
+   receipt_history:[{...row,id:602,accepted:0,rejected:Number.MAX_SAFE_INTEGER},{...row,accepted:0,rejected:1}]},
+
+ ];
+ for(const payload of invalid){
+  h.fixture.poDetails={401:payload};
+  assertPODetailError(await h.action("po-detail-refresh"));
+  assert.equal(h.run("state.procurementRecord==null"),true,"Invalid detail cannot remain in action cache");
+ }
+ h.fixture.poDetails={401:po};
+ assertPODetailReconciled(await h.action("po-detail-refresh"));
+ const staff=await harness("staff");
+ assertPODetailReconciled(await staff.action("po:401"));
+ staff.fixture.poDetails={401:po}; // the actual staff endpoint must omit cost entirely
+ assertPODetailError(await staff.action("po-detail-refresh"));
+ assert.equal(staff.run("state.procurementRecord==null"),true);
+ staff.fixture.poDetails={401:poDetailFixture("staff")};
+ assertPODetailReconciled(await staff.action("po-detail-refresh"));
+ assert.ok([...h.requests,...staff.requests].every(r=>r.method==="GET"));
+});
+
+test("purchase order detail distinguishes structurally valid unreconciled history and retains but blocks pending writes",async()=>{
+ const h=await harness("manager");
+ h.run('state.procurementPendings={401:{id:401,payload:{accepted:3,rejected:0,lot:"",expiry:"",reason:""},idem:"fixture-po-key"}}');
+ h.fixture.poDetails={401:{...po,received:1,outstanding:4,history_reconciled:false}};
+ let markup=await h.action("po:401");
+ assert.match(markup,/procurement-summary/);
+ assert.match(markup,/procurement-history/);
+ assert.match(markup,/Unreconciled/);
+ assert.match(markup,/REC-601/);
+ assert.match(markup,/role="alert"/);
+ assert.doesNotMatch(markup,/procurement-detail-error|data-act="(?:receive|approve):|Retry same receipt/);
+ assert.equal(h.run("state.procurementPendings[401].idem"),"fixture-po-key");
+ const receipt=await h.action("receive:401");
+ assert.doesNotMatch(receipt,/id="procurementReceipt"|Retry same receipt|>Post receipt</);
+ assert.equal(h.run("state.procurementPendings[401].idem"),"fixture-po-key");
+ h.fixture.poDetails={401:{...po,received:5,outstanding:0,status:"Received",rejected_total:1,history_reconciled:true,receipt_history:[{...po.receipt_history[0],id:602,accepted:3,rejected:0,reason:"Final"},po.receipt_history[0]]}};
+ markup=await h.action("po:401");
+ assertPODetailReconciled(markup);
+ assert.match(markup,/REC-602/);
+ assert.match(markup,/Recover receipt/);
+ const recovering=await h.action("receive:401");
+ assert.match(recovering,/Retry same receipt/);
+ assert.match(recovering,/<fieldset disabled/);
+ assert.equal(h.run("state.procurementPendings[401].idem"),"fixture-po-key");
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("purchase-order detail and write views verify PO snapshots on each visit and recover from failed reads",async()=>{
+ const h=await harness("manager");
+ assert.match(await h.action("approve:402"),/id="procurementApprove"/);
+ h.fixture.poDetails={402:{...draft,store_id:2,product:"Foreign private PO"}};
+ assertPODetailError(await h.action("approve:402"));
+ assert.equal(h.run("state.procurementRecord==null"),true);
+ h.fixture.poDetails={401:{...po,id:402}};
+ assertPODetailError(await h.action("receive:401"));
+ h.fixture.poDetails={401:po};
+ assert.match(await h.action("receive:401"),/id="procurementReceipt"/);
+ h.fixture.poDetailStatus=503;
+ assertPODetailError(await h.action("po:401"));
+ assert.equal(h.run("state.procurementRecord==null"),true);
+ delete h.fixture.poDetailStatus;
+ assertPODetailReconciled(await h.action("po-detail-refresh"));
+ h.fixture.poDetails={401:{...po,received:1,outstanding:4,history_reconciled:true}};
+ h.run('state.procurementId=401;page="Receipt confirmation"');
+ assertPODetailError(await h.render("Receipt confirmation"));
+ for(const role of ["farmer","admin"]){
+  const outsider=await harness(role);
+  assert.equal(outsider.run('applyRoute("#/purchase-order-detail/401")'),false);
+  outsider.run('state.procurementId=401;page="Purchase order detail"');
+  await assert.rejects(outsider.run("procurementScreen()"),/unavailable|role/i);
+  assert.equal(poDetailReads(outsider).length,0);
+ }
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("purchase order detail discards obsolete success and failure across refresh, selected record and session change",async()=>{
+ const h=await harness("manager");
+ assertPODetailReconciled(await h.action("po:401"));
+ h.fixture.holdPoDetail=true;
+ h.fixture.poDetails={401:{...po,product:"Obsolete prior record"}};
+ const delayed=h.run("procurementScreen()");
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releasePoDetail,"function");
+ const currentMarkup=await h.action("po:402");
+ assertPODetailReconciled(currentMarkup);
+ h.fixture.releasePoDetail();
+ assert.equal(await delayed,null);
+ assert.equal(h.run("state.procurementRecord.id"),402);
+ assert.equal(h.context.lastMarkup,currentMarkup);
+ h.fixture.holdPoDetail=true;
+ h.fixture.poDetailStatus=503;
+ const obsoleteFailure=h.run("procurementScreen()");
+ await new Promise(setImmediate);
+ delete h.fixture.poDetailStatus;
+ const refreshed=await h.action("po-detail-refresh");
+ assertPODetailReconciled(refreshed);
+ h.fixture.releasePoDetail();
+ assert.equal(await obsoleteFailure,null);
+ assert.equal(h.run("state.procurementRecord.id"),402);
+ h.fixture.holdPoDetail=true;
+ const priorActor=h.run("procurementScreen()");
+ await new Promise(setImmediate);
+ h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+ h.fixture.releasePoDetail();
+ assert.equal(await priorActor,null);
+ assert.equal(h.run("state.procurementRecord==null"),true);
+ assert.equal(h.run("user.id"),999);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("purchase order receipt confirmation requires a verified history reference and 401 clears the workspace",async()=>{
+ const h=await harness("staff");
+ h.run('state.procurementId=401;page="Receipt confirmation"');
+ for(const acknowledgement of [null,{id:402,receipt_id:601},{id:401,receipt_id:999},{id:401,receipt_id:"601"},{id:401}]){
+  h.context.fixtureAcknowledgement=acknowledgement;
+  h.run("state.procurementReceiptResult=fixtureAcknowledgement");
+  const markup=await h.render("Receipt confirmation");
+  assert.match(markup,/Receipt confirmation unavailable/);
+  assert.match(markup,/REC-601/);
+  assert.doesNotMatch(markup,/procurement-success|Goods receipt recorded|REC-999/);
+ }
+ h.run('state.procurementReceiptResult={id:401,receipt_id:601}');
+ const confirmed=await h.render("Receipt confirmation");
+ assert.match(confirmed,/Goods receipt recorded/);
+ assert.match(confirmed,/procurement-success/);
+ assert.match(confirmed,/REC-601/);
+ assert.doesNotMatch(confirmed,/Unit cost|Ordered cost/);
+ h.fixture.poDetails={401:poDetailFixture("staff",{received:1,outstanding:4,history_reconciled:false})};
+ const unreconciled=await h.render("Receipt confirmation");
+ assert.match(unreconciled,/Unreconciled/);
+ assert.doesNotMatch(unreconciled,/Goods receipt recorded|procurement-success/);
+ h.fixture.poDetailStatus=401;
+ h.run('sessionStorage.setItem("agri_token",token)');
+ assert.equal(await h.run("procurementScreen()"),null);
+ assert.equal(h.run("user"),null);
+ assert.equal(h.run("token"),null);
+ assert.equal(h.storage.has("agri_token"),false);
+ assert.equal(h.run("state.procurementRecord==null"),true);
+ assert.match(h.run("app.innerHTML"),/Sign in/);
+ assert.doesNotMatch(h.run("app.innerHTML"),/REC-601|Sensitive synthetic upstream detail/);
  assert.ok(h.requests.every(r=>r.method==="GET"));
 });

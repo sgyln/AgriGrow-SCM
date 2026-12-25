@@ -2470,6 +2470,289 @@ class BrowserAcceptance(unittest.TestCase):
         finally:
             staff.unroute(pattern, empty_list)
 
+    def test_purchase_order_detail_verified_history_roles_and_recovery(self):
+        # Independent synthetic records are seeded only into this suite's
+        # disposable loopback database. Actual API detail responses (including
+        # a genuine legacy reconciliation mismatch) drive the acceptance checks.
+        prefix = "QA PO detail " + secrets.token_hex(4)
+        timestamp = "2030-06-28T08:00:00+00:00"
+        eta = "2030-07-02"
+        ids = {}
+        supplier_ids, listing_ids = {}, {}
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            for sid in (1, 2):
+                suffix = " own" if sid == 1 else " foreign"
+                supplier_ids[sid] = db.execute(
+                    "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",
+                    (sid, prefix + suffix + " supplier", "Synthetic local test only", 1),
+                ).lastrowid
+                listing_ids[sid] = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (sid, prefix + suffix, prefix + suffix + " product", "Seeds", "QA bag", 17500, 0, 2),
+                ).lastrowid
+            for name, sid, status, ordered, accepted, entries in (
+                ("Partial", 1, "Partial", 10, 5, [(2, 1), (3, 0)]),
+                ("Unreconciled", 1, "Partial", 10, 3, [(2, 1)]),
+                ("Empty draft", 1, "Draft", 10, 0, []),
+                ("Foreign", 2, "Partial", 10, 1, [(1, 0)]),
+            ):
+                po_id = db.execute(
+                    "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (sid, supplier_ids[sid], listing_ids[sid], ordered, 12345,
+                     accepted, status, eta, timestamp),
+                ).lastrowid
+                ids[name] = po_id
+                for i, (a, r) in enumerate(entries):
+                    note = prefix + " " + name + " receipt " + str(i + 1)
+                    lot = "QA LOT " + name + " " + str(i + 1)
+                    rid = db.execute(
+                        "INSERT INTO receipts(po_id,accepted,rejected,lot,expiry,reason,created) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (po_id, a, r, lot, eta, note, timestamp),
+                    ).lastrowid
+                    # Stock movements reflect actual accepted receipts, not the
+                    # deliberately mismatched historical PO counter.
+                    if a:
+                        db.execute("UPDATE listings SET on_hand=on_hand+? WHERE id=?", (a, listing_ids[sid]))
+                        db.execute(
+                            "INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) "
+                            "VALUES(?,?,?,?,?,?,?)",
+                            (listing_ids[sid], a, "Receipt", f"REC-{rid}", "QA", note, timestamp),
+                        )
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                for po_id in ids.values():
+                    db.execute("DELETE FROM receipts WHERE po_id=?", (po_id,))
+                    db.execute("DELETE FROM pos WHERE id=?", (po_id,))
+                for listing_id in listing_ids.values():
+                    db.execute("DELETE FROM movements WHERE listing_id=?", (listing_id,))
+                    db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+                for supplier_id in supplier_ids.values():
+                    db.execute("DELETE FROM suppliers WHERE id=?", (supplier_id,))
+        self.addCleanup(remove_fixtures)
+
+        tables = ("stores", "users", "listings", "suppliers", "pos", "receipts",
+                  "orders", "order_lines", "movements", "audit", "notifications", "idempotency")
+
+        def business_snapshot():
+            with sqlite3.connect(self.fixture_db) as db:
+                return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                        for table in tables}
+
+        before = business_snapshot()
+        requests = []
+
+        def track(p):
+            p.on("request", lambda req: requests.append((req.method, urlsplit(req.url).path))
+                 if "/api/v1/" in req.url else None)
+
+        def main(p):
+            return p.locator("#main")
+
+        def api_detail(p, po_id):
+            token = p.evaluate("sessionStorage.getItem('agri_token')")
+            return p.request.get(self.url + f"/api/v1/purchase-orders/{po_id}",
+                                 headers={"Authorization": "Bearer " + token})
+
+        def po_ref(po_id):
+            return f"PO-{po_id:04d}"
+
+        def open_detail(p, po_id):
+            p.goto(self.url + f"/#/purchase-order-detail/{po_id}")
+            p.reload()
+            self.ready(p, po_ref(po_id))
+
+        def detail_button(p, label):
+            return main(p).get_by_role("button", name=label, exact=True)
+
+        def check_valid(p, actual, role):
+            self.ready(p, po_ref(actual["id"]))
+            summary = main(p).locator(".procurement-summary")
+            history = main(p).locator(".procurement-history")
+            self.expect(summary).to_be_visible()
+            self.expect(history).to_be_visible()
+            self.expect(main(p).locator(".procurement-detail-error")).to_have_count(0)
+            self.expect(summary).to_contain_text(actual["supplier"])
+            self.expect(summary).to_contain_text(actual["product"])
+            self.expect(summary).to_contain_text(actual["sku"])
+            self.expect(summary.locator(".pill")).to_have_text(actual["status"])
+            for label, value in (("Ordered", actual["qty"]), ("Accepted", actual["received"]),
+                                 ("Outstanding", actual["outstanding"]),
+                                 ("Rejected attempts", actual["rejected_total"])):
+                item = summary.locator(".procurement-facts > div").filter(
+                    has=p.get_by_text(label, exact=True))
+                self.expect(item.locator("dd")).to_have_text(str(value))
+            if role == "manager":
+                self.expect(summary).to_contain_text("Unit cost")
+                self.expect(summary).to_contain_text("123.45")
+                self.expect(summary).to_contain_text("1,234.50")
+            else:
+                self.expect(summary).not_to_contain_text(re.compile("Unit cost|Ordered cost|123\\.45|1,234\\.50"))
+                self.expect(detail_button(p, "Approve")).to_have_count(0)
+            state_label = "Reconciled" if actual["history_reconciled"] else "Unreconciled"
+            self.expect(history.get_by_text(state_label, exact=True)).to_be_visible()
+            self.expect(history.get_by_text(f"{len(actual['receipt_history'])} receipts", exact=True)).to_be_visible()
+            if actual["receipt_history"]:
+                self.expect(history.get_by_role("columnheader", name="Posted (PHT)", exact=True)).to_be_visible()
+            rows = history.locator("tbody tr")
+            self.expect(rows).to_have_count(len(actual["receipt_history"]))
+            for i, entry in enumerate(actual["receipt_history"]):
+                cells = rows.nth(i).get_by_role("cell")
+                self.expect(cells.nth(0)).to_have_text("REC-" + str(entry["id"]))
+                self.expect(cells.nth(2)).to_have_text(str(entry["accepted"]))
+                self.expect(cells.nth(3)).to_have_text(str(entry["rejected"]))
+                self.expect(rows.nth(i)).to_contain_text(entry["lot"])
+                self.expect(rows.nth(i)).to_contain_text(entry["reason"])
+                self.expect(rows.nth(i)).to_contain_text(entry["expiry"])
+            self.expect(detail_button(p, "Refresh detail")).to_be_visible()
+            self.expect(detail_button(p, "View stock ledger")).to_be_visible()
+            self.expect(main(p)).not_to_contain_text(prefix + " foreign")
+            if not actual["history_reconciled"]:
+                self.expect(main(p)).to_contain_text(re.compile("does not reconcile", re.I))
+                self.expect(main(p).locator('[data-act^="receive:"], [data-act^="approve:"]')).to_have_count(0)
+            elif actual["status"] == "Partial":
+                self.expect(detail_button(p, "Receive")).to_be_visible()
+            elif actual["status"] == "Draft" and role == "manager":
+                self.expect(detail_button(p, "Approve")).to_be_visible()
+            self.no_page_overflow(p)
+
+        def check_invalid(p):
+            error = main(p).locator(".procurement-detail-error")
+            self.expect(error).to_contain_text("Purchase order unavailable")
+            self.expect(main(p).locator(".procurement-summary, .procurement-history")).to_have_count(0)
+            self.expect(main(p).locator('[data-act^="receive:"], [data-act^="approve:"], '
+                                        '[data-act^="ledger:"]')).to_have_count(0)
+            self.expect(main(p)).not_to_contain_text(prefix + " foreign")
+            self.expect(main(p)).not_to_contain_text(prefix + " own supplier")
+            self.expect(main(p)).not_to_contain_text("S14 synthetic outage")
+            self.expect(detail_button(p, "Retry detail")).to_be_visible()
+            self.no_page_overflow(p)
+
+        manager = self.start_role("manager", 390)
+        track(manager)
+        good = api_detail(manager, ids["Partial"])
+        self.assertEqual(good.status, 200)
+        actual = good.json()
+        self.assertTrue(actual["history_reconciled"])
+        self.assertEqual(len(actual["receipt_history"]), 2)
+        self.assertEqual(actual["cost"], 12345)
+        self.go(manager, "Purchase orders", 390)
+        main(manager).get_by_role("button", name="View " + po_ref(ids["Partial"]), exact=True).click()
+        check_valid(manager, actual, "manager")
+        for width in (360, 390, 768, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            check_valid(manager, actual, "manager")
+        manager.reload()
+        check_valid(manager, actual, "manager")
+
+        def identity_response(response):
+            return urlsplit(response.url).path == f"/api/v1/purchase-orders/{ids['Partial']}"
+
+        with manager.expect_response(identity_response) as refreshed:
+            detail_button(manager, "Refresh detail").click()
+        self.assertEqual(refreshed.value.status, 200)
+        check_valid(manager, actual, "manager")
+
+        # Every invalid response must replace the preceding valid view. Error
+        # text is generic, never a foreign record or fabricated empty history.
+        def unavailable(route):
+            route.fulfill(status=503, json={"detail": "S14 synthetic outage"})
+
+        def bad_field(changes):
+            def corrupt(route):
+                reply = route.fetch().json()
+                route.fulfill(json={**reply, **changes})
+            return corrupt
+
+        def duplicate_receipt(route):
+            reply = route.fetch().json()
+            reply["receipt_history"].append(reply["receipt_history"][0])
+            route.fulfill(json=reply)
+
+        def bad_receipt(route):
+            reply = route.fetch().json()
+            reply["receipt_history"][0]["created"] = "not a UTC timestamp"
+            route.fulfill(json=reply)
+
+        pattern = f"**/api/v1/purchase-orders/{ids['Partial']}"
+        failures = (("503", unavailable),
+                    ("wrong record", bad_field({"id": ids["Unreconciled"]})),
+                    ("foreign scope", bad_field({"store_id": 2, "supplier": prefix + " foreign response"})),
+                    ("wrong outstanding", bad_field({"outstanding": 0})),
+                    ("wrong rejected total", bad_field({"rejected_total": 999})),
+                    ("invalid reconciliation flag", bad_field({"history_reconciled": False})),
+                    ("duplicate receipt", duplicate_receipt),
+                    ("invalid timestamp", bad_receipt))
+        for name, intercept in failures:
+            with self.subTest(detail_failure=name):
+                manager.route(pattern, intercept)
+                try:
+                    detail_button(manager, "Refresh detail").click()
+                    check_invalid(manager)
+                finally:
+                    manager.unroute(pattern, intercept)
+                with manager.expect_response(identity_response) as recovered:
+                    detail_button(manager, "Retry detail").click()
+                self.assertEqual(recovered.value.status, 200)
+                check_valid(manager, actual, "manager")
+                self.expect(main(manager)).to_be_focused()
+
+        # Valid but unreconciled historical records must stay visible. No
+        # approval or receive form is offered until a reconciled detail exists.
+        mismatch = api_detail(manager, ids["Unreconciled"]).json()
+        self.assertFalse(mismatch["history_reconciled"])
+        open_detail(manager, ids["Unreconciled"])
+        check_valid(manager, mismatch, "manager")
+        draft = api_detail(manager, ids["Empty draft"]).json()
+        open_detail(manager, ids["Empty draft"])
+        check_valid(manager, draft, "manager")
+        self.expect(main(manager).locator(".procurement-history")).to_contain_text("No recorded receipts.")
+
+        staff = self.start_role("staff", 360)
+        track(staff)
+        staff_actual = api_detail(staff, ids["Partial"]).json()
+        self.assertNotIn("cost", staff_actual)
+        open_detail(staff, ids["Partial"])
+        check_valid(staff, staff_actual, "staff")
+        staff.route(pattern, bad_field({"cost": 12345}))
+        try:
+            detail_button(staff, "Refresh detail").click()
+            check_invalid(staff)
+            self.expect(main(staff)).not_to_contain_text("123.45")
+        finally:
+            staff.unroute(pattern)
+        detail_button(staff, "Retry detail").click()
+        check_valid(staff, staff_actual, "staff")
+        staff.get_by_role("button", name="Receive", exact=True).click()
+        self.ready(staff, "Receive goods · " + po_ref(ids["Partial"]))
+        self.expect(staff.locator("#procurementReceipt")).to_be_visible()
+        self.expect(main(staff)).not_to_contain_text("Unit cost")
+        staff.get_by_role("button", name="Back to purchase order", exact=True).first.click()
+        check_valid(staff, staff_actual, "staff")
+
+        detail_button(staff, "View stock ledger").click()
+        self.ready(staff, prefix + " own product")
+        for entry in staff_actual["receipt_history"]:
+            self.expect(main(staff).locator("tbody tr").filter(
+                has_text="REC-" + str(entry["id"]))).to_have_count(1)
+
+        # The actual unauthorized endpoint must deny access to the other
+        # store's PO, even if its numeric identifier is known.
+        self.assertEqual(api_detail(staff, ids["Foreign"]).status, 404)
+        staff.goto(self.url + f"/#/purchase-order-detail/{ids['Foreign']}")
+        staff.reload()
+        check_invalid(staff)
+
+        self.assertTrue(any("/api/v1/purchase-orders/" in path for _, path in requests))
+        self.assertEqual([(method, path) for method, path in requests if method != "GET"], [])
+        self.assertEqual(business_snapshot(), before)
+
+
     def test_supplier_directory_scoped_purchase_context_and_recovery(self):
         # Real store-scoped suppliers and related POs in the suite's
         # disposable database, never against a remote service.
