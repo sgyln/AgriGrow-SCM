@@ -47,3 +47,11 @@
 .procurement-list-empty p{max-width:500px;line-height:1.5}
 @media(max-width:640px){.procurement-list-panel .tools .field{flex:1 1 100%}}
 @media(max-width:460px){.procurement-shortcut{padding:12px;min-height:120px}.procurement-list-actions{width:100%}.procurement-list-actions button{width:auto;flex:1 1 130px}}
+
+/* Verified receipt history stays inside the workspace at narrow widths. */
+.procurement-history{grid-template-columns:minmax(0,1fr);min-width:0}
+.procurement-history .sectionhead,.procurement-summary .sectionhead{flex-wrap:wrap;align-items:flex-start;gap:10px;margin-bottom:0}
+.procurement-history .sectionhead>div,.procurement-summary .sectionhead>div{min-width:0;overflow-wrap:anywhere}
+.procurement-history .tablebox{border:1px solid var(--border);border-radius:9px}
+.procurement-history .tablebox table{min-width:760px}
+.procurement-history td{overflow-wrap:anywhere}
