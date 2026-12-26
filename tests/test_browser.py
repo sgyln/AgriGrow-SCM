@@ -6490,6 +6490,250 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(writes, [])
         self.assertEqual(get("/admin/stores"), stores)
 
+    def test_account_mutations_require_verified_scoped_acknowledgement(self):
+        """Only a matching receipt plus a fresh scoped read can confirm a write."""
+        prefix = "QA-S10-A03-" + secrets.token_hex(5)
+        manager = self.start_role("manager", 1024)
+        headers = {"Authorization": "Bearer " + manager.evaluate("sessionStorage.getItem('agri_token')")}
+        response = manager.request.get(self.url + "/api/v1/me", headers=headers)
+        self.assertEqual(response.status, 200)
+        store_id = response.json()["store_id"]
+
+        def clean():
+            # None of these disposable test accounts signs in. Remove only
+            # the synthetic accounts and their own audit records.
+            with sqlite3.connect(self.fixture_db) as db:
+                for (uid,) in db.execute("SELECT id FROM users WHERE name LIKE ?", (prefix + "%",)).fetchall():
+                    db.execute("DELETE FROM audit WHERE entity='User' AND ref=?", (uid,))
+                    db.execute("DELETE FROM users WHERE id=?", (uid,))
+        self.addCleanup(clean)
+
+        def open_create(p, navigation, width, name, email, credential, role=None):
+            self.go(p, navigation, width)
+            p.get_by_role("button", name="Add staff" if navigation == "Staff" else "Add user",
+                          exact=True).click()
+            self.ready(p, "Create staff account" if navigation == "Staff" else "Create user account")
+            form = p.locator("#mg-admin-form")
+            form.get_by_label("Full name").fill(name)
+            form.get_by_label("Email address").fill(email)
+            form.get_by_label("Temporary password").fill(credential)
+            if role is not None:
+                form.get_by_label("Account role").select_option(value=role)
+                if role in ("manager", "staff"):
+                    form.get_by_label("Store assignment").select_option(value=str(store_id))
+            else:
+                self.expect(form.locator('select[name="role"], select[name="store_id"]')).to_have_count(0)
+            return form
+
+        def unseen_credential(p, credential):
+            # The password is only for the write. It must not enter recovery
+            # state, either storage, or the rendered notice.
+            self.assertFalse(p.evaluate("""(secret) => [
+                JSON.stringify(managementState().adminWrites || {}),
+                JSON.stringify(sessionStorage), JSON.stringify(localStorage),
+                document.querySelector('#main').innerText,
+                ...[...document.querySelectorAll('input[type=password]')].map(el => el.value)
+            ].some(value => value.includes(secret))""", credential))
+
+        def review(p, heading, name, label, add_button, credential=None):
+            self.ready(p, heading)
+            warning = p.locator("#main .mg-write-warning")
+            self.expect(warning).to_contain_text("Administration change not confirmed")
+            self.expect(warning).to_contain_text(label)
+            self.expect(p.locator("#toast")).not_to_have_text("Administration change saved")
+            self.expect(p.get_by_role("button", name=add_button, exact=True)).to_have_count(0)
+            self.expect(p.locator('#main [data-act^="userstatus:"]')).to_have_count(0)
+            if credential:
+                unseen_credential(p, credential)
+            p.get_by_role("button", name="View matching record", exact=True).click()
+            self.ready(p, name)
+            self.expect(warning).to_be_visible()
+            self.expect(p.locator('#main [data-act^="userstatus:"]')).to_have_count(0)
+            p.get_by_role("button", name="I reviewed the records", exact=True).click()
+            self.ready(p, name)
+            self.expect(warning).to_have_count(0)
+
+        first_name, second_name = prefix + " first staff", prefix + " second staff"
+        first_email, second_email = prefix.lower() + "-first@example.invalid", prefix.lower() + "-second@example.invalid"
+        first_password, second_password = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+        staff_pattern = "**/api/v1/staff"
+        writes, receipts, reads = [], [], []
+        patch_receipts, patches, corrupt_reads = [], [], []
+        corrupt_create, corrupt_next_read = [False], [False]
+        requests = []
+        manager.on("request", lambda request: requests.append(urlsplit(request.url).path))
+
+        def staff(route):
+            request = route.request
+            if request.method == "POST":
+                payload = request.post_data_json
+                # Keep only non-credential request metadata for assertions.
+                writes.append({k: v for k, v in payload.items() if k != "password"})
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                receipt = response.json()
+                receipts.append(receipt)
+                if corrupt_create[0]:
+                    # The real write committed once, but the receipt points
+                    # at an account that already existed before submission.
+                    route.fulfill(response=response, json={**receipt, "id": receipts[0]["id"]})
+                else:
+                    route.fulfill(response=response)
+                return
+            self.assertEqual(request.method, "GET")
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            rows = response.json()
+            reads.append((len(receipts), len(patch_receipts), rows))
+            if corrupt_next_read[0]:
+                corrupt_next_read[0] = False
+                corrupt_reads.append(True)
+                # A valid scoped list disagrees with the acknowledged status
+                # transition. A subsequent read shows the actual committed row.
+                rows = [{**r, "active": 1} if r["id"] == receipts[0]["id"] else r for r in rows]
+                route.fulfill(response=response, json=rows)
+            else:
+                route.fulfill(response=response)
+
+        manager.route(staff_pattern, staff)
+        try:
+            form = open_create(manager, "Staff", 1024, first_name, first_email, first_password)
+            form.get_by_role("button", name="Create account", exact=True).click()
+            self.ready(manager, first_name)
+            self.expect(manager.locator("#main .mg-write-warning")).to_have_count(0)
+            self.expect(manager.locator(".mg-details")).to_contain_text(first_email)
+            unseen_credential(manager, first_password)
+            first_id = receipts[0]["id"]
+            self.assertEqual(receipts[0], {"id": first_id, "name": first_name, "email": first_email,
+                                           "role": "staff", "store_id": store_id, "active": 1})
+            self.assertTrue(any(n == 1 and any(r["id"] == first_id and r["email"] == first_email
+                                               and r["role"] == "staff" for r in rows)
+                                for n, _, rows in reads))
+
+            corrupt_create[0] = True
+            form = open_create(manager, "Staff", 1024, second_name, second_email, second_password)
+            form.get_by_role("button", name="Create account", exact=True).click()
+            review(manager, "Store staff", second_name, second_email, "Add staff", second_password)
+            self.assertEqual(writes, [{"name": first_name, "email": first_email},
+                                      {"name": second_name, "email": second_email}])
+            self.assertNotEqual(receipts[0]["id"], receipts[1]["id"])
+
+            patch_pattern = f"**/api/v1/staff/{first_id}"
+            def status(route):
+                self.assertEqual(route.request.method, "PATCH")
+                patches.append(route.request.post_data_json)
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                patch_receipts.append(response.json())
+                corrupt_next_read[0] = len(patches) == 1
+                route.fulfill(response=response)
+
+            manager.route(patch_pattern, status)
+            try:
+                self.go(manager, "Staff", 1024)
+                manager.get_by_role("button", name="Deactivate " + first_name, exact=True).click()
+                self.ready(manager, "Deactivate " + first_name)
+                manager.get_by_role("button", name="Deactivate", exact=True).click()
+                review(manager, "Store staff", first_name, "Inactive", "Add staff")
+                self.assertEqual(corrupt_reads, [True])
+                self.assertEqual(patches, [{"active": 0}])
+                self.expect(manager.locator(".mg-details")).to_contain_text("Inactive")
+
+                manager.get_by_role("button", name="Activate " + first_name, exact=True).click()
+                self.ready(manager, "Activate " + first_name)
+                manager.get_by_role("button", name="Activate", exact=True).click()
+                self.ready(manager, first_name)
+                self.expect(manager.locator("#main .mg-write-warning")).to_have_count(0)
+                self.expect(manager.locator(".mg-details")).to_contain_text("Active")
+                self.assertEqual(patches, [{"active": 0}, {"active": 1}])
+                self.assertTrue(any(n == 2 and any(r["id"] == first_id and r["active"] == 1
+                                                   for r in rows) for _, n, rows in reads))
+            finally:
+                manager.unroute(patch_pattern, status)
+        finally:
+            manager.unroute(staff_pattern, staff)
+        self.assertNotIn("/api/v1/admin/users", requests)
+        self.assertNotIn("/api/v1/admin/stores", requests)
+
+        # The platform admin must also refresh the account's store assignment.
+        # A 4xx on the follow-up store read is not a definitive POST rejection.
+        admin = self.start_role("admin", 390)
+        admin_pattern, stores_pattern = "**/api/v1/admin/users", "**/api/v1/admin/stores"
+        admin_writes, admin_receipts, failed_store_reads, admin_reads = [], [], [], []
+        fail_store_read = [False]
+        admin_name, farmer_name = prefix + " assigned manager", prefix + " unassigned farmer"
+        admin_email, farmer_email = prefix.lower() + "-manager@example.invalid", prefix.lower() + "-farmer@example.invalid"
+        admin_password, farmer_password = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+
+        def admin_users(route):
+            if route.request.method == "POST":
+                payload = route.request.post_data_json
+                admin_writes.append({k: v for k, v in payload.items() if k != "password"})
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                admin_receipts.append(response.json())
+                fail_store_read[0] = len(admin_receipts) == 1
+                route.fulfill(response=response)
+                return
+            self.assertEqual(route.request.method, "GET")
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            admin_reads.append((len(admin_receipts), response.json()))
+            route.fulfill(response=response)
+
+        def admin_stores(route):
+            self.assertEqual(route.request.method, "GET")
+            if fail_store_read[0]:
+                fail_store_read[0] = False
+                failed_store_reads.append(True)
+                route.fulfill(status=404, content_type="application/json",
+                              body='{"detail":"Synthetic follow-up read failure"}')
+                return
+            route.continue_()
+
+        admin.route(admin_pattern, admin_users)
+        admin.route(stores_pattern, admin_stores)
+        try:
+            form = open_create(admin, "Users", 390, admin_name, admin_email, admin_password, "manager")
+            form.get_by_role("button", name="Create account", exact=True).click()
+            review(admin, "Users and roles", admin_name, admin_email, "Add user", admin_password)
+            self.assertEqual(failed_store_reads, [True])
+            self.assertEqual(len(admin_writes), 1)
+
+            form = open_create(admin, "Users", 390, farmer_name, farmer_email, farmer_password, "farmer")
+            form.get_by_role("button", name="Create account", exact=True).click()
+            self.ready(admin, farmer_name)
+            self.expect(admin.locator("#main .mg-write-warning")).to_have_count(0)
+            self.expect(admin.locator(".mg-details")).to_contain_text("Not assigned")
+            unseen_credential(admin, farmer_password)
+            farmer_id = admin_receipts[1]["id"]
+            self.assertEqual(admin_writes, [
+                {"name": admin_name, "email": admin_email, "role": "manager", "store_id": store_id},
+                {"name": farmer_name, "email": farmer_email, "role": "farmer", "store_id": None},
+            ])
+            self.assertTrue(any(n == 2 and any(r["id"] == farmer_id and r["store_id"] is None
+                                               and r["role"] == "farmer" for r in rows)
+                                for n, rows in admin_reads))
+        finally:
+            admin.unroute(stores_pattern, admin_stores)
+            admin.unroute(admin_pattern, admin_users)
+
+        # Observe actual local data and audit rows, not intercepted HTTP replies.
+        with sqlite3.connect(self.fixture_db) as db:
+            actual = db.execute("SELECT name,email,role,store_id,active FROM users WHERE name LIKE ?",
+                                (prefix + "%",)).fetchall()
+            self.assertCountEqual(actual, [
+                (first_name, first_email, "staff", store_id, 1),
+                (second_name, second_email, "staff", store_id, 1),
+                (admin_name, admin_email, "manager", store_id, 1),
+                (farmer_name, farmer_email, "farmer", None, 1),
+            ])
+            for receipt in [*receipts, *admin_receipts]:
+                actions = [r[0] for r in db.execute(
+                    "SELECT action FROM audit WHERE entity='User' AND ref=?", (receipt["id"],))]
+                self.assertCountEqual(actions, ["Provisioned", "Disabled", "Enabled"]
+                                      if receipt["id"] == first_id else ["Provisioned"])
+
     def test_admin_store_staff_and_audit_workflow(self):
         admin = self.start_role("admin", 390)
         self.go(admin, "Stores", 390)

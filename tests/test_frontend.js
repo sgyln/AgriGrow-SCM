@@ -88,6 +88,10 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   // Only tests explicitly providing a store mutation fixture may write.
   // Return the actual API's response shape or a deliberately malformed
   // acknowledgement; this never contacts any remote service.
+  if(["POST","PATCH"].includes(method)&&/^\/(?:staff|admin\/users)(?:\/\d+)?$/.test(endpoint)&&fixture.accountWrite){
+   const result=await fixture.accountWrite({endpoint,method,payload:JSON.parse(opts.body)});
+   return response(result,fixture.accountWriteStatus??200);
+  }
   if(["POST","PATCH"].includes(method)&&/^\/admin\/stores(?:\/\d+)?$/.test(endpoint)&&fixture.storeWrite){
    return response(await fixture.storeWrite({endpoint,method,payload:JSON.parse(opts.body)}));
   }
@@ -208,14 +212,14 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return result;
   }
   if(endpoint==="/admin/users"||endpoint==="/staff"){
-   if(fixture.accountListFailure)return response({detail:"Accounts unavailable"},503);
+   if(fixture.accountListFailure)return response({detail:"Accounts unavailable"},fixture.accountListFailureStatus??503);
    const key=endpoint==="/admin/users"?"adminAccounts":"staffAccounts";
    const result=response(Object.hasOwn(fixture,key)?fixture[key]:[account]);
    if(fixture.holdAccounts){fixture.holdAccounts=false;return await new Promise(resolve=>fixture.releaseAccounts=()=>resolve(result));}
    return result;
   }
   if(endpoint==="/admin/stores"){
-   const result=fixture.storeListFailure?response({detail:"Store directory unavailable"},503):response(fixture.stores);
+   const result=fixture.storeListFailure?response({detail:"Store directory unavailable"},fixture.storeListFailureStatus??503):response(fixture.stores);
    if(fixture.holdStores){fixture.holdStores=false;return await new Promise(resolve=>fixture.releaseStores=()=>resolve(result));}
    return result;
   }
@@ -897,7 +901,7 @@ test("administration write recovery is scoped, escaped and deliberately acknowle
  assert.match(await h.action("storestatus:1"),/Deactivate QA Store/);
  assert.equal(h.run('applyRoute("#/store-status/1")'),true);
  assert.equal(h.run("page"),"Store detail");
- h.run('managementState().adminWrites={account:{id:null,email:"new<unsafe>@example.invalid",role:"staff",store_id:1,inFlight:false}}');
+ h.run('managementState().adminWrites={account:{id:null,email:"new<unsafe>@example.invalid",role:"staff",store_id:1,inFlight:false,actor:user,actorId:user.id,actorRole:user.role,actorStore:user.store_id,session:token}}');
  assert.match(await h.render("Users"),/new&lt;unsafe&gt;@example.invalid/);
  assert.doesNotMatch(h.context.lastMarkup,/data-act="newuser"/);
  const staff=await harness("staff");
@@ -3087,7 +3091,7 @@ test("manager account overview uses only current store staff and manager records
 test("account snapshots fail closed on malformed roles, IDs, fields or foreign membership in lists and direct actions",async()=>{
  const h=await harness("manager");
  const invalid=[
-  null,{},[null],[account,{...account,name:"Duplicate private record"}],
+  null,{},[null],[account,{...account,name:"Duplicate private record"}],[account,{...account,id:8,email:account.email.toUpperCase()}],
   [{...account,id:0}],[{...account,id:"3"}],[{...account,active:2}],[{...account,active:"1"}],
   [{...account,name:" "}],[{...account,email:null}],[{...account,email:""}],
   [{...account,role:"admin"}],[{...account,role:"farmer"}],[{...account,role:"unknown"}],
@@ -6204,4 +6208,265 @@ test("supplier review cannot resolve a missing original edit target or re-used s
  assert.doesNotMatch(replaced,/Submitted contact|data-act="mg-supplier-reviewed"/);
  await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
  assert.equal(supplierWrites(h).length,1);
+});
+
+// S10/A03: account provisioning returns a full user record, status PATCH
+// returns {id,active}; both must reconcile against an independent scoped read.
+// These synthetic permissions and credentials never reach a real API.
+const accountWrites=h=>h.requests.filter(r=>["POST","PATCH"].includes(r.method)&&/^\/(?:staff|admin\/users)(?:\/\d+)?$/.test(r.endpoint));
+const accountPending=h=>h.run('mgAdminPending("account")');
+const accountToast=h=>h.run('document.querySelector("#toast").textContent');
+const accountSuccess=/Administration change saved|Account (?:created|updated|.*acknowledged|.*saved|.*verified)/i;
+const accountCreateValues={name:"  New QA <unsafe> staff ",email:" New.QA@EXAMPLE.INVALID ",password:"Synthetic-QA-only!42"};
+const accountCreatePayload={name:"New QA <unsafe> staff",email:"new.qa@example.invalid",password:accountCreateValues.password};
+const accountCreated={id:37,name:accountCreatePayload.name,email:accountCreatePayload.email,role:"staff",store_id:1,active:1};
+const accountProjection=(h,row)=>h.run('user.role')==="manager"?Object.fromEntries(Object.entries(row).filter(([k])=>k!=="store_id")):row;
+const accountDirectory=(h,rows)=>{h.fixture[h.run('user.role')==="manager"?"staffAccounts":"adminAccounts"]=rows===null?null:rows.map(x=>accountProjection(h,x));};
+async function accountOpen(h,id=null,rows=[account]){
+ accountDirectory(h,rows);
+ assert.match(await h.action(id===null?"newuser":"userstatus:"+id),/id="mg-admin-form"/);
+}
+function bindAccountAdmin(h,values,id=null){
+ const submitted=form(values),events={},error=node(),button=node(),fields={};
+ submitted.isConnected=true;submitted.dataset={kind:"account",id:id===null?"":String(id)};
+ button.disabled=false;submitted.elements=[button];
+ for(const [k,value] of Object.entries(values)){
+  const control=node(),label=node();control.value=value;control.name=k;control.disabled=false;control.closest=()=>label;
+  fields[k]=control;submitted.elements.push(control);submitted.elements[k]=control;
+ }
+ submitted.elements.namedItem=k=>fields[k]||null;
+ // Stubs preserve native FormData's enabled-control behavior and current value.
+ Object.defineProperty(submitted,"_values",{get:()=>Object.fromEntries(Object.entries(fields).filter(([,c])=>!c.disabled).map(([k,c])=>[k,c.value]))});
+ submitted.addEventListener=(type,fn)=>{events[type]=fn;};
+ submitted.querySelector=s=>({"[data-mg-error]":error,'button[type="submit"]':button})[s]||fields[s.match(/^\[name="([^"]+)"\]$/)?.[1]]||null;
+ submitted.querySelectorAll=()=>submitted.elements;
+ const main={querySelector:s=>s==="#mg-admin-form"?submitted:null,querySelectorAll:()=>[]};
+ const original=h.context.document.querySelector.bind(h.context.document);
+ h.context.document.querySelector=s=>s==="#main"?main:original(s);
+ h.context.accountFormFixture=main;
+ h.run("mgAdminBind(accountFormFixture)");assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){},currentTarget:submitted}),submitted,error,button,fields};
+}
+function accountMutate(h,ack,rows){h.fixture.accountWrite=()=>{accountDirectory(h,rows);return ack;};}
+async function sendAccount(h,values,id=null){
+ const ui=bindAccountAdmin(h,values,id);
+ try{await ui.send();}catch(err){assert.match(err.message,/account|records|store|unavailable|review|verif/i);}
+ return ui;
+}
+function assertAccountAmbiguous(h){
+ assert.ok(accountPending(h));assert.equal(accountPending(h).inFlight,false);
+ assert.doesNotMatch(accountToast(h),accountSuccess);
+ assert.doesNotMatch(h.run("JSON.stringify(state)"),/Synthetic-QA-only!/);
+}
+function assertAccountConfirmed(h,id){
+ assert.ok(!accountPending(h));assert.match(accountToast(h),accountSuccess);
+ assert.equal(h.run("page"),"Account detail");assert.equal(h.run("managementState().selected"),id);
+ assert.doesNotMatch(h.run("JSON.stringify(state)"),/Synthetic-QA-only!/);
+}
+
+test("account create requires complete acknowledged membership and separately verified scoped directory before success",async()=>{
+ for(const [role,targetRole,sid] of [["manager","staff",1],["admin","staff",1],["admin","manager",2],["admin","farmer",null],["admin","admin",null]]){
+  const h=await harness(role);h.fixture.stores=[store,{id:2,name:"Other QA store",location:"QA",active:1}];
+  await accountOpen(h);
+  const values=role==="manager"?accountCreateValues:{...accountCreateValues,role:targetRole,store_id:sid===null?"":String(sid)};
+  const expected=role==="manager"?accountCreatePayload:{...accountCreatePayload,role:targetRole,store_id:sid};
+  const created={...accountCreated,role:targetRole,store_id:sid};
+  h.fixture.accountWrite=({endpoint,method,payload})=>{
+   assert.equal(endpoint,role==="manager"?"/staff":"/admin/users");assert.equal(method,"POST");
+   assert.deepEqual(payload,expected);
+   accountDirectory(h,[account,created]);return created;
+  };
+  const start=h.requests.length;
+  const ui=await sendAccount(h,values);
+  assert.equal(accountWrites(h).length,1);
+  const calls=h.requests.slice(start);
+  assert.equal(calls[0].method,"POST");
+  assert.ok(calls.slice(1).some(r=>r.method==="GET"&&r.endpoint===(role==="manager"?"/staff":"/admin/users")),"independent GET required");
+  if(role==="admin")assert.ok(calls.slice(1).some(r=>r.method==="GET"&&r.endpoint==="/admin/stores"));
+  else assert.ok(h.requests.every(r=>!r.endpoint.startsWith("/admin/")));
+  assert.equal(ui.fields.password.value,"");
+  assertAccountConfirmed(h,created.id);
+  assert.match(h.context.lastMarkup,/new\.qa@example\.invalid/);
+  assert.match(h.context.lastMarkup,/New QA &lt;unsafe&gt; staff/);
+  assert.doesNotMatch(h.context.lastMarkup,/Synthetic-QA-only!/);
+ }
+});
+test("account activation and deactivation require exactly the requested ID and active value plus preserved verified identity",async()=>{
+ for(const [role,before] of [["manager",account],["manager",{...account,active:0}],["admin",account],["admin",{...account,id:22,store_id:null,role:"farmer",active:0}]]){
+  const h=await harness(role);await accountOpen(h,before.id,[before]);
+  const active=1-before.active;
+  h.fixture.accountWrite=({endpoint,method,payload})=>{
+   assert.equal(endpoint,(role==="manager"?"/staff/":"/admin/users/")+before.id);
+   assert.equal(method,"PATCH");assert.deepEqual(payload,{active});
+   accountDirectory(h,[{...before,active}]);return {id:before.id,active};
+  };
+  const start=h.requests.length;
+  await sendAccount(h,{active:String(active)},before.id);
+  assert.equal(accountWrites(h).length,1);assertAccountConfirmed(h,before.id);
+  assert.match(h.context.lastMarkup,active?/Active/:/Inactive/);
+  const calls=h.requests.slice(start);
+  assert.equal(calls[0].method,"PATCH");
+  assert.ok(calls.slice(1).some(r=>r.method==="GET"&&r.endpoint===(role==="manager"?"/staff":"/admin/users")));
+ }
+});
+
+test("account creation rejects incomplete, reused, malformed and contradictory acknowledgement records",async()=>{
+ for(const ack of [null,{}, {id:37},{...accountCreated,id:"37"},{...accountCreated,id:0},{...accountCreated,id:2147483648},{...accountCreated,id:3},
+  {...accountCreated,name:"Wrong name"},{...accountCreated,email:"wrong@example.invalid"},{...accountCreated,role:"manager"},
+  {...accountCreated,store_id:2},{...accountCreated,active:0},{...accountCreated,active:"1"}]){
+  const h=await harness("manager");await accountOpen(h);
+  accountMutate(h,ack,[account,accountCreated]);
+  const ui=await sendAccount(h,accountCreateValues);
+  assert.equal(accountWrites(h).length,1);assert.equal(ui.fields.password.value,"");
+  assertAccountAmbiguous(h);
+  assert.match(h.context.lastMarkup,/Administration change not confirmed/);
+  assert.doesNotMatch(h.context.lastMarkup,/data-act="newuser"/);
+ }
+});
+test("account status rejects malformed and wrong-target or wrong-status acknowledgements",async()=>{
+ for(const ack of [null,{}, {id:3}, {id:"3",active:0},{id:4,active:0},{id:3,active:1},{id:3,active:"0"}]){
+  const h=await harness("admin");await accountOpen(h,3);
+  accountMutate(h,ack,[{...account,active:0}]);
+  await sendAccount(h,{active:"0"},3);
+  assert.equal(accountWrites(h).length,1);assertAccountAmbiguous(h);
+ }
+});
+test("account acknowledgements remain uncertain when independent data is missing, duplicate, stale or contradictory",async()=>{
+ const cases=[
+  [null,[account]],[null,null],[null,[account,{...accountCreated,id:38}]],
+  [null,[account,{...accountCreated,name:"Wrong name"}]],[null,[account,{...accountCreated,email:"wrong@example.invalid"}]],
+  [null,[account,{...accountCreated,role:"manager"}]],[null,[account,{...accountCreated,store_id:2}]],
+  [null,[account,{...accountCreated,active:0}]],[null,[account,accountCreated,accountCreated]],
+  [null,[account,accountCreated,{...accountCreated,id:38,email:accountCreated.email.toUpperCase()}]],
+  [3,[]],[3,[account]],[3,[{...account,active:0,name:"Different identity"}]],
+  [3,[{...account,active:0,email:"different@example.invalid"}]],[3,[{...account,active:0,role:"manager"}]],
+  [3,[{...account,active:0,store_id:2}]],[3,[{...account,active:0},{...account,active:0}]]
+ ];
+ for(const [id,rows] of cases){
+  const h=await harness("admin");h.fixture.stores=[store,{id:2,name:"Other store",location:"QA",active:1}];await accountOpen(h,id);
+  accountMutate(h,id===null?accountCreated:{id:3,active:0},rows);
+  await sendAccount(h,id===null?{...accountCreateValues,role:"staff",store_id:"1"}:{active:"0"},id);
+  assert.equal(accountWrites(h).length,1);assertAccountAmbiguous(h);
+ }
+ // A manager's live projection omits the store field. It still cannot
+ // reconcile a create whose returned membership does not match the scope.
+ const h=await harness("manager");await accountOpen(h);
+ h.fixture.accountWrite=()=>{h.fixture.staffAccounts=[accountProjection(h,account),{...accountCreated,store_id:2}];return accountCreated;};
+ await sendAccount(h,accountCreateValues);assertAccountAmbiguous(h);
+});
+
+test("account write stays pending while independent verification is held and prevents duplicate submissions",async()=>{
+ const h=await harness("manager");await accountOpen(h);
+ h.fixture.accountWrite=()=>{accountDirectory(h,[account,accountCreated]);h.fixture.holdAccounts=true;return accountCreated;};
+ const ui=bindAccountAdmin(h,accountCreateValues);const pending=ui.send();await new Promise(setImmediate);
+ assert.equal(accountWrites(h).length,1);assert.equal(typeof h.fixture.releaseAccounts,"function");
+ assert.equal(accountPending(h).inFlight,true);assert.doesNotMatch(accountToast(h),accountSuccess);
+ assert.equal(ui.fields.password.value,"");assert.doesNotMatch(h.run("JSON.stringify(state)"),/Synthetic-QA-only!/);
+ await ui.send();assert.equal(accountWrites(h).length,1);
+ h.fixture.releaseAccounts();await pending;
+ assertAccountConfirmed(h,37);
+});
+
+test("account post-ack read rejection is uncertain even on 4xx and never echoes credentials",async()=>{
+ for(const status of [403,404,422,503]){
+  for(const kind of ["account","store"]){
+   const h=await harness("admin");await accountOpen(h);
+   h.fixture.accountWrite=()=>{
+    accountDirectory(h,[account,accountCreated]);
+    if(kind==="account"){h.fixture.accountListFailure=true;h.fixture.accountListFailureStatus=status;}
+    else{h.fixture.storeListFailure=true;h.fixture.storeListFailureStatus=status;}
+    return accountCreated;
+   };
+   const ui=await sendAccount(h,{...accountCreateValues,role:"staff",store_id:"1"});
+   assert.equal(accountWrites(h).length,1);assert.equal(ui.fields.password.value,"");assertAccountAmbiguous(h);
+  }
+ }
+ const h=await harness("manager");await accountOpen(h);
+ h.fixture.accountWrite=()=>({detail:accountCreateValues.password});h.fixture.accountWriteStatus=422;
+ const ui=await sendAccount(h,accountCreateValues);
+ assert.equal(accountWrites(h).length,1);assert.ok(!accountPending(h));assert.equal(ui.button.disabled,false);
+ assert.equal(ui.fields.password.value,"");
+ assert.doesNotMatch(ui.error.textContent,/Synthetic-QA-only!/);assert.doesNotMatch(accountToast(h),/Synthetic-QA-only!/);
+});
+
+test("ambiguous account changes require current verified review and cannot infer success from matching values",async()=>{
+ const h=await harness("manager");await accountOpen(h);
+ accountMutate(h,null,[account,accountCreated]);
+ const ui=await sendAccount(h,accountCreateValues);
+ assertAccountAmbiguous(h);assert.match(h.context.lastMarkup,/matching record or status is not proof/i);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="newuser"/);
+ await ui.send();assert.equal(accountWrites(h).length,1);
+ await h.render("Overview");await assert.rejects(h.action("mg-admin-reviewed:account"),/review|verif/i);
+ await h.render("Staff");
+ h.fixture.accountListFailure=true;await assert.rejects(h.render("Staff"),/account|unavailable/i);
+ await assert.rejects(h.action("mg-admin-reviewed:account"),/review|verif/i);
+ assertAccountAmbiguous(h);
+ h.fixture.accountListFailure=false;
+ assert.match(await h.render("Staff"),/mg-admin-reviewed:account/);
+ await h.action("mg-admin-reviewed:account");
+ assert.ok(!accountPending(h));assert.equal(accountWrites(h).length,1);assert.doesNotMatch(accountToast(h),accountSuccess);
+ assert.match(h.context.lastMarkup,/data-act="newuser"/);
+ // Status review must reconcile the original identity, not merely a fresh
+ // list whose target is missing or whose ID represents another account.
+ const status=await harness("admin");await accountOpen(status,3);
+ accountMutate(status,null,[{...account,active:0}]);await sendAccount(status,{active:"0"},3);
+ assertAccountAmbiguous(status);
+ for(const rows of [[],[{...account,active:0,email:"different@example.invalid"}]]){
+  accountDirectory(status,rows);
+  assert.doesNotMatch(await status.render("Users"),/data-act="mg-admin-reviewed:account"/);
+  await assert.rejects(status.action("mg-admin-reviewed:account"),/review|verif/i);
+  assertAccountAmbiguous(status);
+ }
+ accountDirectory(status,[{...account,active:0}]);
+ assert.match(await status.render("Users"),/data-act="mg-admin-reviewed:account"/);
+ await status.action("mg-admin-reviewed:account");
+ assert.ok(!accountPending(status));assert.equal(accountWrites(status).length,1);
+});
+ 
+test("account forms reject stale, detached, revoked and native-validation-bypassed invalid submissions",async()=>{
+ const h=await harness("manager");
+ for(const values of [
+  {...accountCreateValues,name:"   "},{...accountCreateValues,email:"invalid"},
+  {...accountCreateValues,email:"qa@@example.invalid"},{...accountCreateValues,email:"a@b"},
+  {...accountCreateValues,password:"short"},{...accountCreateValues,password:"a".repeat(257)}
+ ]){
+  await accountOpen(h);await sendAccount(h,values);assert.equal(accountWrites(h).length,0);
+ }
+ for(const active of ["","1","00","0x0","false"]){
+  await accountOpen(h,3);await sendAccount(h,{active},3);assert.equal(accountWrites(h).length,0);
+ }
+ await accountOpen(h);const detached=bindAccountAdmin(h,accountCreateValues);detached.submitted.isConnected=false;await detached.send();
+ assert.equal(accountWrites(h).length,0);
+ await accountOpen(h);const stale=bindAccountAdmin(h,accountCreateValues);await h.render("Staff");await stale.send();
+ assert.equal(accountWrites(h).length,0);
+ await accountOpen(h,3);const replaced=bindAccountAdmin(h,{active:"0"},3);
+ h.run('state.accounts=[{...state.accounts[0],active:0}]');await replaced.send();assert.equal(accountWrites(h).length,0);
+ await accountOpen(h);const revoked=bindAccountAdmin(h,accountCreateValues);h.run('user={...user,role:"staff"}');await revoked.send();
+ assert.equal(accountWrites(h).length,0);
+ const admin=await harness("admin");admin.fixture.stores=[store,{id:2,name:"Inactive",location:"QA",active:0}];
+ for(const roleStore of [{role:"staff",store_id:""},{role:"manager",store_id:"2"},{role:"staff",store_id:"999"},{role:"staff",store_id:"1e0"},{role:"unsupported",store_id:""}]){
+  await accountOpen(admin);await sendAccount(admin,{...accountCreateValues,...roleStore});assert.equal(accountWrites(admin).length,0);
+ }
+});
+
+test("late account write/verification cannot navigate a different selection or populate a replacement session",async()=>{
+ const h=await harness("manager");await accountOpen(h);
+ h.fixture.accountWrite=()=>new Promise(resolve=>{h.fixture.releaseAccountWrite=()=>resolve(accountCreated);});
+ const ui=bindAccountAdmin(h,accountCreateValues),sending=ui.send();await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseAccountWrite,"function");
+ accountDirectory(h,[account,accountCreated]);await h.action("mg-account:3");
+ h.fixture.releaseAccountWrite();await sending;
+ assert.ok(!accountPending(h));assert.match(accountToast(h),accountSuccess);
+ assert.equal(h.run("page"),"Account detail");assert.equal(h.run("managementState().selected"),3);
+ for(const held of ["Write","Read"]){
+  const old=await harness("manager");await accountOpen(old);
+  if(held==="Write")old.fixture.accountWrite=()=>new Promise(resolve=>{old.fixture.releaseAccountWrite=()=>resolve(accountCreated);});
+  else old.fixture.accountWrite=()=>{accountDirectory(old,[account,accountCreated]);old.fixture.holdAccounts=true;return accountCreated;};
+  const pending=bindAccountAdmin(old,accountCreateValues).send();await new Promise(setImmediate);
+  const release=held==="Write"?old.fixture.releaseAccountWrite:old.fixture.releaseAccounts;
+  assert.equal(typeof release,"function");assert.equal(accountWrites(old).length,1);
+  old.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+  release();await pending;assert.deepEqual(Object.keys(old.run("state")),[]);
+  assert.doesNotMatch(accountToast(old),accountSuccess);
+ }
 });
