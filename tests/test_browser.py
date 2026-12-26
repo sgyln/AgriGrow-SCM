@@ -122,6 +122,195 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(nav.locator(f'[data-act="nav:{name}"]')).to_have_attribute("aria-current", "page")
         self.ready(page)
 
+    def test_adjustment_acknowledgement_requires_verified_inventory_and_ledger(self):
+        # A real manager writes only to this suite's disposable SQLite server.
+        # The isolated listing and one original movement make retention and
+        # duplicate prevention observable independently of other scenarios.
+        manager = self.start_role("manager", 390)
+        prefix = "QA-S06-" + secrets.token_hex(4)
+        name = prefix + " product"
+        reason = prefix + " recount"
+        original_reason = prefix + " opening"
+        headers = {"Authorization": "Bearer " + manager.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def get(path):
+            response = manager.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+
+        me = get("/me")
+        with sqlite3.connect(self.fixture_db) as db:
+            listing_id = db.execute(
+                "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,reserved,threshold,active) "
+                "VALUES(?,?,?,?,?,?,?,?,?,1)",
+                (me["store_id"], prefix, name, "Tools", "piece", 1000, 8, 2, 1),
+            ).lastrowid
+            original_id = db.execute(
+                "INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",
+                (listing_id, 8, "Opening", "QA fixture", "System", original_reason, "2026-06-19T16:05:00+00:00"),
+            ).lastrowid
+
+        def clean():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("DELETE FROM idempotency WHERE operation=?", (f"adjust:{listing_id}",))
+                db.execute("DELETE FROM audit WHERE entity='Inventory' AND ref=?", (listing_id,))
+                db.execute("DELETE FROM movements WHERE listing_id=?", (listing_id,))
+                db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+        self.addCleanup(clean)
+
+        manager.goto(self.url + f"/#/inventory-detail/{listing_id}")
+        self.ready(manager, name)
+        main = manager.locator("#main")
+        ledger_path = f"/api/v1/inventory/{listing_id}/movements"
+        adjust_path = f"/api/v1/inventory/{listing_id}/adjust"
+        ledger_pattern, adjust_pattern = "**" + ledger_path, "**" + adjust_path
+        old_movements = get(f"/inventory/{listing_id}/movements")
+        self.assertEqual([row["id"] for row in old_movements], [original_id])
+
+        # Even when the listing detail was successfully read, the adjustment
+        # form must obtain its own current independent ledger baseline.
+        blocked_reads = []
+        def unavailable_ledger(route):
+            blocked_reads.append(route.request.url)
+            route.fulfill(status=503, json={"detail": "Synthetic baseline ledger unavailable"})
+
+        manager.route(ledger_pattern, unavailable_ledger)
+        try:
+            manager.get_by_role("button", name="Adjust stock", exact=True).click()
+            self.expect(main.locator("h1")).to_be_visible()
+            self.expect(main.locator("#mg-adjust-form")).to_have_count(0)
+            self.expect(main.get_by_role("button", name="Retry adjustment", exact=True)).to_be_visible()
+            self.assertTrue(blocked_reads)
+        finally:
+            manager.unroute(ledger_pattern, unavailable_ledger)
+        main.get_by_role("button", name="Retry adjustment", exact=True).click()
+        self.ready(manager, "Adjust stock")
+
+        # A definitive rejection of a first submission must not lock the
+        # editor into recovery or change stock. The subsequent new attempt
+        # must use a new key, even with the exact same values.
+        rejected = []
+        def reject_initial(route):
+            rejected.append((route.request.headers.get("idempotency-key"), route.request.post_data))
+            route.fulfill(status=409, json={"detail": "Synthetic initial rejection"})
+
+        manager.get_by_label("Quantity", exact=True).fill("3")
+        manager.get_by_label("Adjustment reason").fill("  " + reason + "  ")
+        manager.route(adjust_pattern, reject_initial)
+        try:
+            manager.get_by_role("button", name="Post adjustment", exact=True).click()
+            self.ready(manager, name)
+            self.expect(manager.get_by_role("button", name="Recover adjustment", exact=True)).to_have_count(0)
+            self.assertEqual(len(rejected), 1)
+        finally:
+            manager.unroute(adjust_pattern, reject_initial)
+        self.assertEqual(get(f"/inventory/{listing_id}/movements"), old_movements)
+
+        # The first real operation commits, but its listing acknowledgement
+        # references the wrong listing. A valid replay with tampered fresh
+        # history, then a synthetic 409 replay, must preserve the original
+        # key/body and prevent fresh requests until the real replay verifies.
+        attempts, valid_values, tampered_reads = [], [], []
+        tamper_next_ledger = [False]
+
+        def adjustment(route):
+            request = route.request
+            attempts.append((request.headers.get("idempotency-key"), request.post_data))
+            attempt = len(attempts)
+            if attempt == 3:
+                route.fulfill(status=409, json={"detail": "Synthetic rejected replay"})
+                return
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            actual = response.json()
+            valid_values.append(actual)
+            if attempt == 1:
+                route.fulfill(response=response, json={**actual, "id": listing_id + 100000})
+            elif attempt == 2:
+                tamper_next_ledger[0] = True
+                route.fulfill(response=response)
+            else:
+                route.fulfill(response=response)
+
+        def ledger(route):
+            if not tamper_next_ledger[0]:
+                route.continue_()
+                return
+            tamper_next_ledger[0] = False
+            response = route.fetch()
+            actual = response.json()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(len(actual), 2)
+            # Valid schema and original history, but the newly recorded
+            # movement's reason cannot corroborate the submitted values.
+            tampered = [{**row, "reason": "Incorrect fresh ledger reason"} if row["kind"] == "Adjustment"
+                        else row for row in actual]
+            tampered_reads.append(True)
+            route.fulfill(response=response, json=tampered)
+
+        manager.route(adjust_pattern, adjustment)
+        manager.route(ledger_pattern, ledger)
+        try:
+            manager.get_by_role("button", name="Adjust stock", exact=True).click()
+            self.ready(manager, "Adjust stock")
+            manager.get_by_label("Quantity", exact=True).fill("3")
+            manager.get_by_label("Adjustment reason").fill("  " + reason + "  ")
+            manager.get_by_role("button", name="Post adjustment", exact=True).click()
+            for attempt in (1, 2, 3):
+                self.ready(manager, name)
+                self.assertEqual(len(attempts), attempt)
+                self.expect(main.get_by_role("button", name="Adjust stock", exact=True)).to_have_count(0)
+                self.expect(manager.locator("#toast")).not_to_contain_text("Adjustment acknowledged")
+                self.expect(main.locator(".mg-stat").filter(has_text="On hand").locator("strong")).to_have_text("11")
+                main.get_by_role("button", name="Recover adjustment", exact=True).click()
+                self.ready(manager, "Adjust stock")
+                self.expect(manager.get_by_label("Quantity", exact=True)).to_have_value("3")
+                self.expect(manager.get_by_label("Quantity", exact=True)).to_be_disabled()
+                self.expect(manager.get_by_label("Adjustment reason")).to_have_value("  " + reason + "  ")
+                self.expect(manager.get_by_label("Adjustment reason")).to_be_disabled()
+                manager.get_by_role("button", name="Retry same adjustment", exact=True).click()
+            self.ready(manager, name)
+            self.assertEqual(len(attempts), 4)
+            self.assertEqual(len(valid_values), 3)
+            self.assertEqual(tampered_reads, [True])
+            self.assertTrue(attempts[0][0])
+            self.assertNotEqual(rejected[0][0], attempts[0][0])
+            self.assertTrue(all(attempt == attempts[0] for attempt in attempts))
+            self.assertTrue(all(value == valid_values[0] for value in valid_values))
+            self.expect(main.get_by_role("button", name="Recover adjustment", exact=True)).to_have_count(0)
+            self.expect(main.get_by_role("button", name="Adjust stock", exact=True)).to_be_visible()
+            self.expect(main.locator("tbody tr").filter(has_text=reason)).to_have_count(1)
+            self.expect(main.locator("tbody tr").filter(has_text=original_reason)).to_have_count(1)
+        finally:
+            manager.unroute(adjust_pattern, adjustment)
+            manager.unroute(ledger_pattern, ledger)
+
+        detail = next(row for row in get("/inventory") if row["id"] == listing_id)
+        self.assertEqual((detail["on_hand"], detail["reserved"], detail["available"]), (11, 2, 9))
+        movements = get(f"/inventory/{listing_id}/movements")
+        self.assertEqual(len(movements), 2)
+        self.assertEqual(movements[1:], old_movements)
+        actual = movements[0]
+        self.assertEqual((actual["kind"], actual["source"], actual["delta"], actual["reason"], actual["actor"]),
+                         ("Adjustment", "Manual", 3, reason, me["name"]))
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM idempotency WHERE operation=?", (f"adjust:{listing_id}",)
+            ).fetchone()[0], 1)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM audit WHERE entity='Inventory' AND ref=? AND action='Adjusted'", (listing_id,)
+            ).fetchone()[0], 1)
+
+        # The same store staff role can read the real history but cannot find
+        # manager write controls or reach a stock adjustment form.
+        staff = self.start_role("staff", 390)
+        staff.goto(self.url + f"/#/stock-adjustment/{listing_id}")
+        self.ready(staff, name)
+        self.expect(staff.locator("#mg-adjust-form")).to_have_count(0)
+        self.expect(staff.get_by_role("button", name="Adjust stock", exact=True)).to_have_count(0)
+        self.expect(staff.locator("#main tbody tr").filter(has_text=reason)).to_have_count(1)
+
     def test_adjustment_review_scoped_history_paging_and_ledger_recovery(self):
         # Seed historical read-only acceptance fixtures in this browser suite's
         # disposable loopback SQLite file. The browser must never write stock

@@ -93,6 +93,10 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    const result=await fixture.poMutation({endpoint,method,payload:opts.body===undefined?undefined:JSON.parse(opts.body),headers:opts.headers});
    return response(result,fixture.poMutationStatus??200);
   }
+  if(method==="POST"&&/^\/inventory\/\d+\/adjust$/.test(endpoint)&&fixture.adjustmentMutation){
+   const result=await fixture.adjustmentMutation({endpoint,method,payload:JSON.parse(opts.body),headers:opts.headers});
+   return response(result,fixture.adjustmentMutationStatus??200);
+  }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
   if(endpoint==="/listings"){
    if(fixture.listingsFailure)return response({detail:"Product catalog unavailable"},503);
@@ -147,7 +151,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return result;
   }
   if(endpoint==="/inventory"){
-   const result=fixture.inventoryFailure?response({detail:"Inventory unavailable"},503):
+   const result=fixture.inventoryFailure?response({detail:"Inventory unavailable"},fixture.inventoryFailureStatus??503):
     response(Object.hasOwn(fixture,"dashboardInventory")?fixture.dashboardInventory:[product]);
    if(fixture.holdInventory){fixture.holdInventory=false;return await new Promise(resolve=>fixture.releaseInventory=()=>resolve(result));}
    return result;
@@ -157,7 +161,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    const listingId=Number(ledgerPath[1]),data=fixture.ledgerByListing&&Object.hasOwn(fixture.ledgerByListing,listingId)?
     fixture.ledgerByListing[listingId]:Object.hasOwn(fixture,"ledgerMovements")?fixture.ledgerMovements:
     [{id:11,listing_id:101,created:date,kind:"Adjustment",delta:1,source:"Manual",actor:"QA manager",reason:"QA reason"}];
-   const result=fixture.ledgerFailure?response({detail:"Ledger unavailable"},503):response(data);
+   const result=fixture.ledgerFailure?response({detail:"Ledger unavailable"},fixture.ledgerFailureStatus??503):response(data);
    if(fixture.holdLedger){fixture.holdLedger=false;return await new Promise(resolve=>fixture.releaseLedger=()=>resolve(result));}
    return result;
   }
@@ -4918,4 +4922,229 @@ test("PO mutation handlers reject detached and obsolete forms and discard old-se
  await staff.action("receive:401");
  const stale=bindPOMutation(staff,"receipt",payload);await staff.action("po:401");await stale.send();
  assert.equal(mutationPosts(staff).length,0);
+});
+
+// S06: true form submit binding over a deliberately non-validating VM form.
+// Fixture writes remain completely local; browser acceptance checks real
+// database effects separately.
+const adjustPosts=h=>h.requests.filter(r=>r.method==="POST"&&/^\/inventory\/\d+\/adjust$/.test(r.endpoint));
+const adjustToast=h=>h.run('document.querySelector("#toast").textContent');
+const adjustPending=h=>h.run("managementState().adjustments?.[101]");
+const adjustBefore={...product};
+const adjustPrior={id:61,listing_id:101,created:date,kind:"Opening",delta:5,source:"Opening",actor:"QA manager",reason:""};
+const adjustPayload={delta:2,reason:"  QA recount <unsafe>  "};
+const adjustAck={...product,on_hand:7,available:5};
+const adjustMove={id:62,listing_id:101,created:"2026-12-17T02:00:00Z",kind:"Adjustment",delta:2,source:"Manual",actor:"QA manager",reason:"QA recount <unsafe>"};
+const adjustConcurrent={id:63,listing_id:101,created:"2026-12-17T03:00:00Z",kind:"Receipt",delta:3,source:"PO-403",actor:"QA staff",reason:"Concurrent receipt"};
+const adjustCurrent={...product,on_hand:10,reserved:4,available:6};
+async function adjustFixture(h){
+ h.fixture.dashboardInventory=[adjustBefore];
+ h.fixture.ledgerMovements=[adjustPrior];
+ const markup=await h.action("adjust:101");
+ assert.match(markup,/id="mg-adjust-form"/);
+ return markup;
+}
+function bindAdjustment(h,values={direction:"1",qty:"2",reason:adjustPayload.reason}){
+ const submitted=form({...values}),events={},button=node(),error=node(),preview=node(),fieldset=node();
+ submitted.isConnected=true;button.disabled=false;fieldset.disabled=false;
+ submitted.elements=[button];
+ for(const [name,value] of Object.entries(values)){
+  const control=node();control.name=name;control.value=String(value);control.valueAsNumber=Number(value);
+  control.setCustomValidity=message=>{control.validationMessage=message};control.disabled=false;
+  submitted.elements.push(control);submitted.elements[name]=control;
+ }
+ submitted.elements.namedItem=k=>submitted.elements[k]||null;
+ submitted.addEventListener=(type,fn)=>{events[type]=fn};
+ submitted.querySelector=selector=>({
+  "button[type=\"submit\"]":button,"button[type=submit]":button,"[type=\"submit\"]":button,"[data-mg-error]":error,
+  "#mg-adjust-preview":preview,"fieldset":fieldset
+ })[selector]||null;
+ const main={querySelector:s=>s==="#mg-adjust-form"?submitted:null,querySelectorAll:()=>[]};
+ const original=h.context.document.querySelector.bind(h.context.document);
+ h.context.document.querySelector=s=>s==="#main"?main:original(s);
+ h.run("managementBind()");
+ assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){}}),input:()=>events.input?.({}),submitted,button,preview,error,fieldset};
+}
+function setAdjusted(h,inventory=adjustCurrent,movements=[adjustConcurrent,adjustMove,adjustPrior]){
+ h.fixture.dashboardInventory=[inventory];
+ h.fixture.ledgerMovements=movements;
+}
+
+test("adjustment form requires fresh store listing and its independent verified ledger",async()=>{
+ const h=await harness("manager");
+ await adjustFixture(h);
+ const count=stockLedgerReads(h).length;
+ for(const rows of [null,[],[{...product,store_id:2}],[{...product,available:4}]]){
+  h.fixture.dashboardInventory=rows;
+  let markup="";
+  try{markup=await h.action("adjust:101");}catch(err){assert.match(err.message,/inventory|listing|adjust/i);}
+  assert.doesNotMatch(markup,/id="mg-adjust-form"/);
+  assert.equal(stockLedgerReads(h).length,count,"Unverified listing must not fetch its ledger");
+ }
+ h.fixture.dashboardInventory=[adjustBefore];
+ for(const ledger of [null,{},[{...adjustPrior,listing_id:102}],[adjustPrior,adjustPrior]]){
+  h.fixture.ledgerMovements=ledger;
+  const markup=await h.action("adjust:101");
+  assert.doesNotMatch(markup,/id="mg-adjust-form"/);
+  assert.match(markup,/Retry|unavailable/i);
+ }
+ h.fixture.ledgerFailure=true;
+ assert.doesNotMatch(await h.action("adjust:101"),/id="mg-adjust-form"/);
+ delete h.fixture.ledgerFailure;h.fixture.ledgerMovements=[];
+ assert.match(await h.action("adjust:101"),/id="mg-adjust-form"/,"A verified empty ledger is legitimate");
+ assert.equal(adjustPosts(h).length,0);
+ const staff=await harness("staff");
+ await assert.rejects(staff.action("adjust:101"),/manager/i);
+ assert.equal(adjustPosts(staff).length,0);
+});
+
+test("adjustment explicit submit guard rejects invalid quantities, direction and reason",async()=>{
+ const h=await harness("manager");
+ for(const values of [
+  {direction:"-1",qty:"4",reason:"Reserved units would be removed"},
+  {direction:"1",qty:"1.5",reason:"Fractional stock"},
+  {direction:"1",qty:"2147483647",reason:"Would overflow PostgreSQL integer"},
+  {direction:"2",qty:"1",reason:"Invalid adjustment direction"},
+  {direction:"1",qty:"0",reason:"Zero movement"},
+  {direction:"1",qty:"2",reason:" \t "},
+  {direction:"1",qty:"2",reason:"x".repeat(501)}
+ ]){
+  await adjustFixture(h);
+  await bindAdjustment(h,values).send();
+  assert.equal(adjustPosts(h).length,0,JSON.stringify(values).slice(0,120));
+  assert.ok(!adjustPending(h));
+ }
+});
+
+test("adjustment accepts selected listing acknowledgement only after fresh inventory and matching new ledger history",async()=>{
+ const h=await harness("manager");
+ await adjustFixture(h);
+ h.fixture.adjustmentMutation=({endpoint,payload})=>{
+  assert.equal(endpoint,"/inventory/101/adjust");assert.deepEqual(payload,adjustPayload);
+  setAdjusted(h);
+  return adjustAck;
+ };
+ const start=h.requests.length;
+ await bindAdjustment(h).send();
+ const calls=h.requests.slice(start);
+ assert.equal(calls[0].method,"POST");
+ assert.ok(calls.some(r=>r.endpoint==="/inventory"&&r.method==="GET"));
+ assert.ok(calls.some(r=>r.endpoint==="/inventory/101/movements"&&r.method==="GET"));
+ assert.equal(adjustPosts(h).length,1);
+ assert.ok(!adjustPending(h));
+ assert.match(adjustToast(h),/acknowledged/i);
+ assert.equal(h.run("page"),"Inventory detail");
+ assert.match(h.context.lastMarkup,/QA recount &lt;unsafe&gt;/);
+ assert.match(h.context.lastMarkup,/Concurrent receipt/);
+ assert.doesNotMatch(h.context.lastMarkup,/Recover adjustment/);
+});
+
+test("adjustment malformed acknowledgement, rejected replay, and discrepant ledger retain byte-identical request",async()=>{
+ const h=await harness("manager");
+ await adjustFixture(h);
+ h.fixture.adjustmentMutation=()=>{setAdjusted(h);return {...adjustAck,id:999};};
+ await bindAdjustment(h).send();
+ assert.ok(adjustPending(h));assert.equal(adjustPending(h).inFlight,false);
+ assert.match(h.context.lastMarkup,/Recover adjustment/);
+ assert.doesNotMatch(adjustToast(h),/acknowledged/i);
+ const first=adjustPosts(h)[0];
+ assert.ok(first.headers["Idempotency-Key"]);
+ assert.deepEqual(JSON.parse(first.body),adjustPayload);
+ assert.match(await h.action("adjust:101"),/Retry same adjustment/);
+ h.fixture.adjustmentMutation=()=>({detail:"Synthetic replay conflict"});
+ h.fixture.adjustmentMutationStatus=409;
+ // The disabled recovery fields can differ in a fixture; the handler must
+ // still send only the saved, original request rather than reading the form.
+ await bindAdjustment(h,{direction:"-1",qty:"1",reason:"Changed during recovery"}).send();
+ assert.ok(adjustPending(h));assert.equal(adjustPending(h).inFlight,false);
+ assert.match(h.context.lastMarkup,/Recover adjustment/);
+ assert.doesNotMatch(adjustToast(h),/acknowledged/i);
+ delete h.fixture.adjustmentMutationStatus;
+ await h.action("adjust:101");
+ h.fixture.adjustmentMutation=()=>{setAdjusted(h,adjustCurrent,[adjustConcurrent,adjustMove,{...adjustPrior,reason:"Tampered baseline"}]);return adjustAck;};
+ await bindAdjustment(h).send();
+ assert.ok(adjustPending(h),"Old history must remain immutable across retry");
+ assert.doesNotMatch(adjustToast(h),/acknowledged/i);
+ setAdjusted(h);await h.action("adjust:101");
+ h.fixture.adjustmentMutation=()=>adjustAck;
+ await bindAdjustment(h).send();
+ assert.ok(!adjustPending(h));assert.match(adjustToast(h),/acknowledged/i);
+ assert.equal(adjustPosts(h).length,4);
+ for(const request of adjustPosts(h)){
+  assert.equal(request.body,first.body);
+  assert.equal(request.headers["Idempotency-Key"],first.headers["Idempotency-Key"]);
+ }
+ assert.doesNotMatch(h.context.lastMarkup,/Recover adjustment/);
+});
+
+test("adjustment cannot infer its own acknowledgement from unrelated movements or a foreign listing",async()=>{
+ for(const [ack,inventory,ledger] of [
+  [null,adjustCurrent,[adjustConcurrent,adjustMove,adjustPrior]],
+  [{...adjustAck,store_id:2},adjustCurrent,[adjustConcurrent,adjustMove,adjustPrior]],
+  [{...adjustAck,unit:"box"},adjustCurrent,[adjustConcurrent,adjustMove,adjustPrior]],
+  [{...adjustAck,available:6},adjustCurrent,[adjustConcurrent,adjustMove,adjustPrior]],
+  [{...adjustAck,on_hand:Number.MAX_SAFE_INTEGER+1,available:Number.MAX_SAFE_INTEGER-1},adjustCurrent,[adjustMove,adjustPrior]],
+  [adjustAck,{...adjustCurrent,store_id:2},[adjustMove,adjustPrior]],
+  [adjustAck,adjustCurrent,[adjustConcurrent,adjustPrior]],
+  [adjustAck,adjustCurrent,[{...adjustMove,actor:"QA staff"},adjustPrior]],
+  [adjustAck,adjustCurrent,[{...adjustMove,source:"Unknown"},adjustPrior]],
+  [adjustAck,adjustCurrent,[{...adjustMove,delta:3},adjustPrior]],
+  [adjustAck,adjustCurrent,[{...adjustMove,reason:"Wrong reason"},adjustPrior]],
+  [adjustAck,adjustCurrent,[adjustMove]],
+  [adjustAck,adjustCurrent,null]
+ ]){
+  const h=await harness("manager");
+  await adjustFixture(h);
+  h.fixture.adjustmentMutation=()=>{setAdjusted(h,inventory,ledger);return ack;};
+  try{await bindAdjustment(h).send();}catch(err){assert.match(err.message,/inventory|listing|adjust|ledger/i);}
+  assert.equal(adjustPosts(h).length,1);
+  assert.ok(adjustPending(h),"Uncorroborated write must remain pending: "+JSON.stringify({ack,inventory,ledger}).slice(0,100));
+  assert.equal(adjustPending(h).inFlight,false);
+  assert.doesNotMatch(adjustToast(h),/acknowledged/i);
+ }
+});
+
+test("adjustment only clears initial definitive rejection and ignores detached or old-session forms",async()=>{
+ const h=await harness("manager");
+ await adjustFixture(h);
+ const detached=bindAdjustment(h);detached.submitted.isConnected=false;await detached.send();
+ await adjustFixture(h);
+ const stale=bindAdjustment(h);await h.action("mg-stock:101");await stale.send();
+ assert.equal(adjustPosts(h).length,0);
+ await adjustFixture(h);
+ h.fixture.adjustmentMutation=()=>({detail:"Invalid adjustment"});h.fixture.adjustmentMutationStatus=422;
+ await bindAdjustment(h).send();
+ assert.ok(!adjustPending(h));
+ assert.equal(adjustPosts(h).length,1);
+ delete h.fixture.adjustmentMutationStatus;
+ await adjustFixture(h);
+ h.fixture.adjustmentMutation=()=>new Promise(resolve=>{h.fixture.releaseAdjustment=()=>resolve(adjustAck)});
+ const sending=bindAdjustment(h).send();
+ await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseAdjustment,"function");
+ h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+ h.fixture.releaseAdjustment();await sending;
+ assert.deepEqual(Object.keys(h.run("state")),[]);
+ assert.doesNotMatch(adjustToast(h),/acknowledged/i);
+});
+
+test("adjustment's fresh-read HTTP failures do not convert a successful but ambiguous POST into a definite rejection",async()=>{
+ for(const endpoint of ["inventory","ledger"]){
+  const h=await harness("manager");await adjustFixture(h);
+  h.fixture.adjustmentMutation=()=>{setAdjusted(h);h.fixture[endpoint+"Failure"]=true;h.fixture[endpoint+"FailureStatus"]=404;return adjustAck;};
+  try{await bindAdjustment(h).send();}catch(err){assert.match(err.message,/unavailable|inventory|ledger/i);}
+  assert.equal(adjustPosts(h).length,1);
+  assert.ok(adjustPending(h),"A failed independent read is not a rejection of the earlier POST");
+  assert.equal(adjustPending(h).inFlight,false);
+  assert.doesNotMatch(adjustToast(h),/acknowledged/i);
+  delete h.fixture[endpoint+"Failure"];delete h.fixture[endpoint+"FailureStatus"];
+  await h.action("adjust:101");
+  h.fixture.adjustmentMutation=()=>adjustAck;
+  await bindAdjustment(h).send();
+  assert.ok(!adjustPending(h));assert.match(adjustToast(h),/acknowledged/i);
+  assert.equal(adjustPosts(h).length,2);
+  assert.equal(adjustPosts(h)[0].body,adjustPosts(h)[1].body);
+  assert.equal(adjustPosts(h)[0].headers["Idempotency-Key"],adjustPosts(h)[1].headers["Idempotency-Key"]);
+ }
 });
