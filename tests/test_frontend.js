@@ -57,12 +57,12 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return response({ok:true});
   }
   if(method==="POST"&&endpoint==="/notifications/read"){
-   const finish=()=>{if(fixture.failRead)return response({detail:"Unavailable"},503);if(Object.hasOwn(fixture,"readAck"))return response(fixture.readAck);fixture.notifications=fixture.notifications.map(n=>({...n,read:1}));return response({ok:true});};
+   const finish=()=>{if(fixture.failRead)return response({detail:"Unavailable"},503);if(fixture.noticeWrite)return response(fixture.noticeWrite());if(Object.hasOwn(fixture,"readAck"))return response(fixture.readAck);fixture.notifications=fixture.notifications.map(n=>({...n,read:1}));return response({ok:true});};
    if(fixture.holdRead){fixture.holdRead=false;return await new Promise(resolve=>fixture.releaseRead=()=>resolve(finish()));}
    return finish();
   }
   if(endpoint==="/notifications"&&method==="GET"){
-   const result=fixture.noticeFailure?response({detail:"Unavailable"},503):response(fixture.notifications);
+   const result=fixture.noticeFailure?response({detail:"Unavailable"},fixture.noticeFailureStatus??503):response(fixture.notifications);
    if(fixture.holdNotice){fixture.holdNotice=false;return await new Promise(resolve=>fixture.releaseNotice=()=>resolve(result));}
    return result;
   }
@@ -1129,6 +1129,16 @@ function assertNoticeBadges(nodes,count){
  }
 }
 const noticeGetCount=h=>h.requests.filter(r=>r.method==="GET"&&r.endpoint==="/notifications").length;
+const noticePostCount=h=>h.requests.filter(r=>r.method==="POST"&&r.endpoint==="/notifications/read").length;
+function assertNoticeUncertain(h){
+ assert.match(h.run("state.noticeMessage"),/could not be confirmed|not confirmed|unconfirmed|uncertain/i);
+ assert.doesNotMatch(h.run("state.noticeMessage"),/Read status updated|All notifications marked read/i);
+}
+async function assertNoticeRetryBlocked(h){
+ const posts=noticePostCount(h);
+ await h.run("markNotificationsRead()");
+ assert.equal(noticePostCount(h),posts,"An unconfirmed write must not be retried without a fresh verified inbox");
+}
 test("shared notification badge renders for every role and uses only a verified unread count",async()=>{
  for(const role of ["farmer","manager","staff","admin"]){
   const h=await harness(role);
@@ -1219,10 +1229,11 @@ test("notification badge reuses the actual inbox snapshot and only reconciles ma
  h.fixture.failRead=true;
  await h.run("markNotificationsRead()");
  assertNoticeBadges(nodes,null);
- assert.equal(h.run("state.notifications[0].read"),0);
- assert.match(h.run("state.noticeMessage"),/could not be confirmed/);
+ assert.ok(h.run("state.notifications?.every(n=>n.read===0)??true"),"A failed write must not fabricate a read status");
+ assertNoticeUncertain(h);
+ await assertNoticeRetryBlocked(h);
  h.fixture.failRead=false;
- await h.run("render()");
+ await h.run('commonAction("notice-refresh")');
  assertNoticeBadges(nodes,2);
  h.fixture.holdRead=true;
  const pending=h.run("markNotificationsRead()");
@@ -1256,9 +1267,12 @@ test("inbox ignores obsolete loads and only confirms mark-read after server resp
  assert.equal(h.run("state.notifications[0].id"),2);
  h.fixture.failRead=true;
  await h.run("markNotificationsRead()");
- assert.equal(h.run("state.notifications[0].read"),0);
- assert.match(h.run("state.noticeMessage"),/could not be confirmed/);
- h.fixture.failRead=false;h.fixture.holdRead=true;
+ assert.ok(h.run("state.notifications?.every(n=>n.read===0)??true"),"A failed write must not fabricate a read status");
+ assertNoticeUncertain(h);
+ await assertNoticeRetryBlocked(h);
+ h.fixture.failRead=false;
+ await h.run('commonAction("notice-refresh")');
+ h.fixture.holdRead=true;
  const read=h.run("markNotificationsRead()");
  await new Promise(setImmediate);
  await h.run("markNotificationsRead()");
@@ -1266,7 +1280,7 @@ test("inbox ignores obsolete loads and only confirms mark-read after server resp
  await h.render("Account");
  h.fixture.releaseRead();await read;
  assert.equal(h.run("page"),"Account");
- assert.equal(h.run("state.notifications[0].read"),0);
+ assert.ok(h.run("state.notifications?.every(n=>n.read===0)??true"),"Do not mutate the old inbox on navigation");
  assert.match(await h.render("Notifications"),/0 unread · 1 total/);
  assert.match(h.run('notificationRows([],"unread")'),/No unread notifications/);
  assert.match(h.run('notificationRows([],"read")'),/No read notifications/);
@@ -1332,12 +1346,17 @@ test("an obsolete malformed notification response cannot erase the latest verifi
 test("mark-read requires explicit acknowledgement and guards pending refresh",async()=>{
  const h=await harness("farmer");
  await h.render("Notifications");
- for(const ack of [{ok:false},{ok:1},{ok:"true"},{}]){
+ for(const ack of [{ok:false},{ok:1},{ok:"true"},{},{ok:true,extra:1},[{ok:true}],null]){
   h.fixture.readAck=ack;
+  const posts=noticePostCount(h), gets=noticeGetCount(h);
   await h.run("markNotificationsRead()");
-  assert.equal(h.run("state.notifications[0].read"),0);
-  assert.match(h.run("state.noticeMessage"),/could not be confirmed/);
-  assert.equal(h.run("state.noticeWrite.inFlight"),false);
+  assert.equal(noticePostCount(h),posts+1,"A fresh verified inbox permits one write attempt");
+  assert.equal(noticeGetCount(h),gets,"A nonexact acknowledgement must not start successful-write reconciliation");
+  assert.ok(h.run("state.notifications?.every(n=>n.read===0)??true"),"A malformed acknowledgement must not fabricate read rows");
+  assertNoticeUncertain(h);
+  assert.ok(!h.run("state.noticeWrite?.inFlight"));
+  await assertNoticeRetryBlocked(h);
+  await h.run('commonAction("notice-refresh")');
  }
  delete h.fixture.readAck;
  h.fixture.holdRead=true;
@@ -1351,8 +1370,237 @@ test("mark-read requires explicit acknowledgement and guards pending refresh",as
  assert.equal(h.requests.filter(r=>r.endpoint==="/notifications/read").length,posts);
  h.fixture.releaseRead();await read;
  assert.equal(h.run("state.notifications[0].read"),1);
- assert.equal(h.run("state.noticeWrite.inFlight"),false);
+ assert.ok(!h.run("state.noticeWrite?.inFlight"));
  assert.match(h.context.lastMarkup,/0 unread · 1 total/);
+});
+test("mark-all-read reconciles the entire earlier inbox for all roles while preserving new unread rows, filter and focus",async()=>{
+ for(const role of ["farmer","manager","staff","admin"]){
+  const h=await harness(role),recipient=h.run("user.id"),nodes=fixtureNoticeBadges(h);
+  const earlier={id:40,user_id:recipient,message:"Earlier notice <unsafe>",created:date,read:0};
+  const priorRead={...earlier,id:41,message:"Already read",read:1};
+  const arrival={...earlier,id:42,message:"Arrived during update"};
+  h.fixture.notifications=[earlier,priorRead];
+  assert.match(await h.render("Notifications"),/1 unread · 2 total/);
+  assertNoticeBadges(nodes,1);
+  h.run('filterNotifications("unread")');
+  // Simulate the focused Unread control being replaced by an inbox render.
+  // The real browser test covers its actual visibility and keyboard interaction.
+  const doc=h.context.document,oldFilter={dataset:{noticeMode:"unread"},isConnected:false};
+  doc.activeElement=oldFilter;
+  let restoredFocus=0;
+  const newFilter={dataset:{noticeMode:"unread"},getClientRects:()=>[{}],focus:()=>{restoredFocus++;}};
+  const selectAll=doc.querySelectorAll;
+  doc.querySelectorAll=selector=>selector==="[data-notice-mode], [data-act]"?[newFilter]:selectAll(selector);
+  h.fixture.holdRead=true;
+  h.fixture.noticeWrite=()=>{
+   // Response order is immaterial; every pre-existing identity must still be
+   // present and read. A concurrent notification can legitimately be unread.
+   h.fixture.notifications=[arrival,priorRead,{...earlier,read:1}];
+   return {ok:true};
+  };
+  const gets=noticeGetCount(h),posts=noticePostCount(h);
+  const pending=h.run("markNotificationsRead()");
+  await new Promise(setImmediate);
+  assert.equal(h.run("state.notifications.find(n=>n.id===40).read"),0,"Do not mark any row optimistically");
+  assertNoticeBadges(nodes,undefined);
+  assert.equal(noticeGetCount(h),gets,"Readback must not race the pending write");
+  h.fixture.releaseRead();await pending;
+  assert.equal(noticeGetCount(h),gets+1);
+  assert.equal(noticePostCount(h),posts+1);
+  assert.match(h.run("state.noticeMessage"),/Read status updated for the earlier inbox/);
+  assert.match(h.context.lastMarkup,/1 unread · 3 total/);
+  assert.match(h.context.lastMarkup,/data-notice-mode="unread" aria-pressed="true"/);
+  assert.match(h.context.lastMarkup,/Arrived during update/);
+  assert.doesNotMatch(h.context.lastMarkup,/Earlier notice|Already read|<unsafe>/);
+  assert.deepEqual(JSON.parse(h.run('JSON.stringify(state.notifications.map(n=>[n.id,n.read]).sort((a,b)=>a[0]-b[0]))')),[[40,1],[41,1],[42,0]]);
+  assertNoticeBadges(nodes,1);
+  assert.equal(restoredFocus,1);
+  assert.deepEqual(h.requests.filter(r=>r.endpoint==="/notifications/read").map(r=>r.headers.Authorization),["Bearer test-only"]);
+ }
+});
+test("mark-all-read treats missing changed old-unread and regressed prior-read identities as uncertain",async()=>{
+ const earlier={id:40,user_id:2,message:"Earlier notice",created:date,read:0};
+ const priorRead={...earlier,id:41,message:"Already read",read:1};
+ const updated={...earlier,read:1},arrival={...earlier,id:42,message:"New unread"};
+ const cases=[
+  ["empty readback",[],true],
+  ["missing earlier unread",[priorRead,arrival],true],
+  ["missing earlier read",[updated,arrival],true],
+  ["changed message",[{...updated,message:"Reassigned identity"},priorRead],true],
+  ["changed timestamp",[updated,{...priorRead,created:"2026-12-18T01:00:00Z"}],true],
+  ["earlier unread still unread",[earlier,priorRead,arrival],false],
+  ["already-read row regressed",[updated,{...priorRead,read:0}],true],
+  ["foreign recipient",[updated,priorRead,{...arrival,user_id:3}],true],
+  ["duplicate id",[updated,priorRead,{...updated}],true],
+  ["malformed flag",[updated,{...priorRead,read:"1"}],true],
+  ["missing collection",null,true]
+ ];
+ for(const [label,snapshot,unavailable] of cases){
+  const h=await harness("farmer"),nodes=fixtureNoticeBadges(h);
+  h.fixture.notifications=[earlier,priorRead];
+  await h.render("Notifications");
+  assertNoticeBadges(nodes,1);
+  h.fixture.noticeWrite=()=>{h.fixture.notifications=snapshot;return {ok:true};};
+  const gets=noticeGetCount(h),posts=noticePostCount(h);
+  await h.run("markNotificationsRead()");
+  assert.equal(noticeGetCount(h),gets+1,label);
+  assert.equal(noticePostCount(h),posts+1,label);
+  assertNoticeUncertain(h);
+  const markControls=h.context.lastMarkup.match(/<button\b[^>]*data-act="read"[^>]*>/g)||[];
+  assert.ok(markControls.every(b=>/\bdisabled\b/.test(b)),label+" must not expose enabled mark-all read");
+  if(unavailable){
+   assert.match(h.context.lastMarkup,/Inbox unavailable/,label);
+   assert.doesNotMatch(h.context.lastMarkup,/Earlier notice|Already read|Reassigned identity|New unread|No notifications/,label);
+   assert.ok(!h.run("state.notifications?.length"),label);
+   assertNoticeBadges(nodes,null);
+  }else{
+   assert.match(h.context.lastMarkup,/2 unread · 3 total/,label);
+   assert.equal(h.run("state.notifications.find(n=>n.id===40).read"),0,label);
+   assertNoticeBadges(nodes,2);
+  }
+  await assertNoticeRetryBlocked(h);
+  // A structurally invalid explicit refresh cannot authorise another broad
+  // update either. Only a verified fresh review of intact prior identities can.
+  h.fixture.notifications=[{...updated,user_id:999}];
+  await h.run('commonAction("notice-refresh")');
+  await assertNoticeRetryBlocked(h);
+  h.fixture.notifications=[earlier,priorRead];
+  delete h.fixture.noticeWrite;
+  await h.run('commonAction("notice-refresh")');
+  assert.match(h.context.lastMarkup,/1 unread · 2 total/,label);
+  assertNoticeBadges(nodes,1);
+  await h.run("markNotificationsRead()");
+  assert.equal(noticePostCount(h),posts+2,label+" should permit a new deliberate attempt after verified refresh");
+  assert.match(h.run("state.noticeMessage"),/Read status updated\./,label);
+  assertNoticeBadges(nodes,0);
+ }
+});
+test("mark-all-read keeps a lost write or lost readback uncertain until independently verified inbox review",async()=>{
+ for(const failure of ["network-write","malformed-ack-after-write","readback-503","readback-404"]){
+  const h=await harness("farmer"),nodes=fixtureNoticeBadges(h),earlier={...h.fixture.notifications[0]};
+  await h.render("Notifications");
+  h.fixture.noticeWrite=()=>{
+   // Mutation may already have happened despite a missing acknowledgement.
+   h.fixture.notifications=[{...earlier,read:1},{...earlier,id:2,message:"Concurrent notice"}];
+   if(failure==="network-write")throw Error("Synthetic lost response");
+   if(failure==="malformed-ack-after-write")return {ok:true,ignored:false};
+   h.fixture.noticeFailure=true;
+   h.fixture.noticeFailureStatus=failure==="readback-404"?404:503;
+   return {ok:true};
+  };
+  const gets=noticeGetCount(h),posts=noticePostCount(h);
+  await h.run("markNotificationsRead()");
+  assert.equal(noticeGetCount(h),gets+(failure.startsWith("readback-")?1:0),failure);
+  assert.equal(noticePostCount(h),posts+1,failure);
+  assertNoticeUncertain(h);
+  assertNoticeBadges(nodes,null);
+  await assertNoticeRetryBlocked(h);
+  delete h.fixture.noticeWrite;
+  h.fixture.noticeFailure=false;
+  await h.run('commonAction("notice-refresh")');
+  assertNoticeBadges(nodes,1);
+  assert.match(h.context.lastMarkup,/1 unread · 2 total/,failure);
+  if(!failure.startsWith("readback-"))assert.doesNotMatch(h.run("state.noticeMessage"),/Read status updated/,failure+" must not infer a lost acknowledgement");
+  await h.run("markNotificationsRead()");
+  assert.equal(noticePostCount(h),posts+2,failure);
+  assertNoticeBadges(nodes,0);
+ }
+});
+test("mark-all-read compares a copied baseline, not mutable rows at acknowledgement time",async()=>{
+ const h=await harness("farmer"),earlier={...h.fixture.notifications[0]};
+ h.fixture.notifications=[earlier,{...earlier,id:2,message:"Old read notification",read:1}];
+ await h.render("Notifications");
+ h.fixture.holdRead=true;
+ h.fixture.noticeWrite=()=>{
+  h.fixture.notifications=[{...earlier,message:"Wrong identity after write",read:1}];
+  return {ok:true};
+ };
+ const pending=h.run("markNotificationsRead()");
+ await new Promise(setImmediate);
+ // Replace the currently rendered cache while the acknowledgement is held.
+ // A reference to that array, instead of a copied baseline, could incorrectly
+ // accept the missing earlier-read row or changed earlier-unread identity.
+ h.run('state.notifications[0].message="Wrong identity after write";state.notifications.pop()');
+ h.fixture.releaseRead();await pending;
+ assertNoticeUncertain(h);
+ assert.match(h.context.lastMarkup,/Inbox unavailable/);
+ await assertNoticeRetryBlocked(h);
+});
+test("mark-all-read ignores obsolete session acknowledgement and reconciliation results",async()=>{
+ for(const pendingPhase of ["post","readback"]){
+  const h=await harness("farmer",{bootstrapOnly:true,session:"fixture-session"});
+  h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+  const nodes=fixtureNoticeBadges(h),earlier={...h.fixture.notifications[0]};
+  await h.run("page='Notifications';render()");
+  h.fixture.noticeWrite=()=>{
+   if(pendingPhase==="readback"){h.fixture.notifications=[{...earlier,read:1}];h.fixture.holdNotice=true;}
+   return {ok:true};
+  };
+  if(pendingPhase==="post")h.fixture.holdRead=true;
+  const old=h.run("markNotificationsRead()");
+  await new Promise(setImmediate);
+  const release=pendingPhase==="post"?h.fixture.releaseRead:h.fixture.releaseNotice;
+  assert.equal(typeof release,"function",pendingPhase);
+  h.run("globalThis.previousIdentity=user;clearSession();user=previousIdentity;token='replacement-session';page='Notifications';state={}");
+  h.fixture.notifications=[{...earlier,id:5,message:"Replacement session notice"}];
+  await h.run("render()");
+  assertNoticeBadges(nodes,1);
+  const gets=noticeGetCount(h);
+  release();await old;await new Promise(setImmediate);
+  assert.equal(noticeGetCount(h),gets,"Obsolete session response may not issue a new GET");
+  assert.equal(h.run("state.notifications[0].id"),5);
+  assert.match(h.run('document.querySelector("#main").innerHTML'),/Replacement session notice/);
+  assert.ok(!h.run("state.noticeMessage"),"No old write status may cross the session boundary");
+  assertNoticeBadges(nodes,1);
+ }
+});
+test("mark-all-read does not settle stale readback after navigation or from a background badge count",async()=>{
+ const h=await harness("farmer",{bootstrapOnly:true,session:"fixture-session"});
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ const nodes=fixtureNoticeBadges(h),earlier={...h.fixture.notifications[0]},arrival={...earlier,id:7,message:"New arrival"};
+ await h.run("page='Notifications';render()");
+ h.fixture.noticeWrite=()=>{
+  h.fixture.notifications=[{...earlier,read:1}];
+  h.fixture.holdNotice=true;
+  return {ok:true};
+ };
+ const old=h.run("markNotificationsRead()");
+ await new Promise(setImmediate);
+ const release=h.fixture.releaseNotice;
+ assert.equal(typeof release,"function");
+ h.fixture.notifications=[arrival];
+ await h.run("page='Account';render()");await new Promise(setImmediate);
+ assertNoticeBadges(nodes,null); // A truncated snapshot isn't a trustworthy count.
+ h.fixture.notifications=[earlier,arrival];
+ await h.run("render()");await new Promise(setImmediate);
+ assertNoticeBadges(nodes,2);
+ release();await old;
+ assert.equal(h.run("page"),"Account");
+ assert.match(h.run('document.querySelector("#main").innerHTML'),/Account settings/);
+ assert.doesNotMatch(h.run("state.noticeMessage"),/Read status updated/);
+ assertNoticeBadges(nodes,2);
+ // A current badge count does not replace the user's review of the inbox.
+ // The first inbox read detects the outstanding earlier unread row and must
+ // not release the guard until the next deliberate, verified refresh.
+ delete h.fixture.noticeWrite;
+ await h.run("page='Notifications';render()");
+ assertNoticeUncertain(h);
+ assert.match(h.run('document.querySelector("#main").innerHTML'),/2 unread · 2 total/);
+ await assertNoticeRetryBlocked(h);
+ await h.run('commonAction("notice-refresh")');
+ await h.run("markNotificationsRead()");
+ assert.equal(noticePostCount(h),2);
+ assertNoticeBadges(nodes,0);
+});
+test("mark-all-read never uses a stale render or another recipient's inbox baseline",async()=>{
+ for(const invalidate of ["++renderId","token='different-session'","user={...user,id:user.id+1}","user={...user}","user.role='manager'","user.store_id=99","state.notifications[0].message='Changed cached identity'","state.notifications[0].created='2026-12-18T01:00:00Z'","state.notifications=[...state.notifications]","state.notifications.push({...state.notifications[0],id:99})"]){
+  const h=await harness("farmer");
+  await h.render("Notifications");
+  h.run(invalidate);
+  const posts=noticePostCount(h);
+  await h.run("markNotificationsRead()");
+  assert.equal(noticePostCount(h),posts,invalidate);
+ }
 });
 test("explicit sign-out clears local session even when server confirmation is lost",async()=>{
  const h=await harness("manager");

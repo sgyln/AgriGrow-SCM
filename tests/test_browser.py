@@ -5250,6 +5250,197 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator(".bi-report-metrics .bi-metric").filter(
             has_text="Net sales").locator("strong")).to_have_text(expected_amount)
 
+    def test_notification_mark_all_requires_verified_recipient_snapshot(self):
+        # Only the disposable browser database is seeded. Every mutation
+        # below runs the genuine recipient-scoped HTTP endpoint; intercepted
+        # replies model transport/contract failures after a real commit.
+        admin = self.start_role("admin", 390)
+        admin_headers = {"Authorization": "Bearer " + admin.evaluate("sessionStorage.getItem('agri_token')")}
+        suffix = secrets.token_hex(6)
+        users = []
+
+        def clean():
+            with sqlite3.connect(self.fixture_db) as db:
+                for uid, _, _ in users:
+                    db.execute("DELETE FROM notifications WHERE user_id=?", (uid,))
+                    db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                    db.execute("DELETE FROM audit WHERE entity='User' AND ref=?", (uid,))
+                    db.execute("DELETE FROM users WHERE id=?", (uid,))
+
+        self.addCleanup(clean)
+        for label in ("own", "other"):
+            email = f"qa-c04-{label}-{suffix}@example.invalid"
+            credential = secrets.token_urlsafe(24)
+            response = admin.request.post(self.url + "/api/v1/admin/users", headers=admin_headers,
+                data={"name": f"QA C04 {label} {suffix}", "email": email,
+                      "password": credential, "role": "farmer", "store_id": None})
+            self.assertEqual(response.status, 200)
+            users.append((response.json()["id"], email, credential))
+        own_id, own_email, own_password = users[0]
+        other_id, other_email, other_password = users[1]
+
+        def add_notice(uid, label, read=0):
+            with sqlite3.connect(self.fixture_db) as db:
+                return db.execute("INSERT INTO notifications(user_id,message,created,read) VALUES(?,?,?,?)",
+                    (uid, f"QA C04 {suffix} {label}", "2026-12-20T09:00:00+00:00", read)).lastrowid
+
+        first = add_notice(own_id, "original unread")
+        second = add_notice(own_id, "second unread")
+        prior_read = add_notice(own_id, "original read", 1)
+        foreign = add_notice(other_id, "other recipient unread")
+        other_signin = admin.request.post(self.url + "/api/v1/auth/sign-in",
+            data={"email": other_email, "password": other_password})
+        self.assertEqual(other_signin.status, 200)
+        other_headers = {"Authorization": "Bearer " + other_signin.json()["token"]}
+
+        farmer = self.browser.new_page(viewport={"width": 390, "height": 900})
+        self.addCleanup(farmer.close)
+        errors = []
+        farmer.on("pageerror", lambda error: errors.append(str(error)))
+        self.addCleanup(lambda: self.assertEqual(errors, [], "Uncaught browser errors"))
+        farmer.goto(self.url + "/#/sign-in")
+        farmer.get_by_label("Email address", exact=True).fill(own_email)
+        farmer.locator('#loginform input[name="password"]').fill(own_password)
+        farmer.get_by_role("button", name="Sign in", exact=True).click()
+        self.ready(farmer, "Browse farm supplies")
+        own_headers = {"Authorization": "Bearer " + farmer.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def actual_rows(headers):
+            response = farmer.request.get(self.url + "/api/v1/notifications", headers=headers)
+            self.assertEqual(response.status, 200)
+            return response.json()
+
+        def badge(count=None):
+            indicators = farmer.locator("[data-notice-badge]")
+            self.expect(indicators).to_have_count(2)
+            for indicator in indicators.all():
+                self.expect(indicator).to_have_attribute("data-state", "unknown" if count is None else "ready")
+                if count is None:
+                    self.assertIsNone(indicator.get_attribute("data-count"))
+                else:
+                    self.expect(indicator).to_have_attribute("data-count", str(count))
+
+        def explicit_refresh():
+            farmer.locator('[data-act="notice-refresh"]').click()
+            self.ready(farmer, "Notifications")
+
+        def unconfirmed():
+            status = farmer.locator("#noticeStatus")
+            self.expect(status).to_contain_text("Read status could not be confirmed")
+            # No broad mutation may be reissued until a deliberate, valid
+            # inbox refresh, regardless of how many rows are displayed.
+            mark = farmer.locator('[data-act="read"]')
+            self.assertTrue(mark.count() == 0 or not mark.is_visible() or mark.is_disabled())
+            refresh = farmer.locator('[data-act="notice-refresh"]')
+            self.expect(refresh).to_be_enabled()
+            self.expect(refresh).to_be_focused()
+
+        self.go(farmer, "Notifications", 390)
+        badge(2)
+        self.expect(farmer.locator("#noticeCount")).to_have_text("2 unread · 3 total")
+        filters = farmer.get_by_role("group", name="Filter notifications")
+        filters.get_by_role("button", name="Unread", exact=True).click()
+        self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(2)
+
+        calls, inserted, served = [], [], []
+        variant = ["bad-receipt"]
+        alter_read = [None]
+        read_pattern = "**/api/v1/notifications/read"
+        inbox_pattern = "**/api/v1/notifications"
+
+        def committed_mark(route):
+            with sqlite3.connect(self.fixture_db) as db:
+                old_unread = db.execute("SELECT id FROM notifications WHERE user_id=? AND read=0 ORDER BY id DESC",
+                                        (own_id,)).fetchone()[0]
+            calls.append(variant[0])
+            self.assertEqual(route.request.method, "POST")
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.json(), {"ok": True})
+            # Arriving after the server transaction: this is genuinely new,
+            # not a forged success or a fake live notification.
+            inserted.append(add_notice(own_id, f"arrived after {variant[0]}"))
+            if variant[0] == "bad-receipt":
+                route.fulfill(response=response, json={"ok": True, "unexpected": True})
+            else:
+                alter_read[0] = (variant[0], old_unread)
+                route.fulfill(response=response)
+
+        def readback(route):
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            rows = response.json()
+            if alter_read[0]:
+                scenario, old_unread = alter_read[0]
+                alter_read[0] = None
+                served.append(scenario)
+                if scenario == "missing":
+                    # Even a previously read row belongs to the baseline.
+                    rows = [n for n in rows if n["id"] != prior_read]
+                elif scenario == "changed":
+                    rows = [{**n, "message": "QA changed immutable identity"} if n["id"] == first else n
+                            for n in rows]
+                elif scenario == "old-unread":
+                    rows = [{**n, "read": 0} if n["id"] == old_unread else n for n in rows]
+                route.fulfill(response=response, json=rows)
+            else:
+                route.fulfill(response=response)
+
+        farmer.route(read_pattern, committed_mark)
+        farmer.route(inbox_pattern, readback)
+        try:
+            for index, scenario in enumerate(("bad-receipt", "missing", "changed", "old-unread", "good"), 1):
+                variant[0] = scenario
+                farmer.get_by_role("button", name="Mark all read", exact=True).click()
+                if scenario != "good":
+                    unconfirmed()
+                    badge(2 if scenario == "old-unread" else None)
+                    if scenario in ("missing", "changed"):
+                        self.expect(farmer.get_by_role("heading", name="Inbox unavailable", exact=True)).to_be_visible()
+                        self.expect(farmer.locator("#noticeList")).to_have_count(0)
+                    elif scenario == "old-unread":
+                        self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(2)
+                    # The action guard must also reject a stale/programmatic
+                    # dispatch even if the original hidden button is re-enabled.
+                    farmer.evaluate('async () => { await action("read"); }')
+                    self.assertEqual(len(calls), index)
+                    # The actual server committed precisely once. The newly
+                    # arriving event must remain unread until a later explicit
+                    # user-selected mark-all operation.
+                    actual = {n["id"]: n["read"] for n in actual_rows(own_headers)}
+                    self.assertEqual(actual[inserted[-1]], 0)
+                    self.assertTrue(all(read == 1 for uid, read in actual.items() if uid != inserted[-1]))
+                    explicit_refresh()
+                    badge(1)
+                    self.expect(farmer.get_by_role("button", name="Mark all read", exact=True)).to_be_enabled()
+                else:
+                    status = farmer.locator("#noticeStatus")
+                    self.expect(status).to_contain_text("unread")
+                    self.expect(status).not_to_contain_text("could not be confirmed")
+                    badge(1)
+                    self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(1)
+                    self.expect(farmer.locator("#noticeList")).to_contain_text("arrived after good")
+                self.expect(filters.get_by_role("button", name="Unread", exact=True)).to_have_attribute("aria-pressed", "true")
+                self.assertEqual(len(calls), index)
+                self.assertEqual([(n["id"], n["read"]) for n in actual_rows(other_headers)], [(foreign, 0)])
+                self.expect(farmer.locator("#main")).not_to_contain_text("other recipient unread")
+        finally:
+            farmer.unroute(inbox_pattern, readback)
+            farmer.unroute(read_pattern, committed_mark)
+
+        self.assertEqual(calls, ["bad-receipt", "missing", "changed", "old-unread", "good"])
+        self.assertEqual(served, ["missing", "changed", "old-unread", "good"])
+        # Independent database reads establish that all existing notifications
+        # were updated by the real endpoint and only the final concurrent
+        # notice (plus the unrelated recipient's) was still unread.
+        with sqlite3.connect(self.fixture_db) as db:
+            own = dict(db.execute("SELECT id,read FROM notifications WHERE user_id=?", (own_id,)).fetchall())
+            self.assertEqual(set(own), {first, second, prior_read, *inserted})
+            self.assertEqual({uid for uid, read in own.items() if read == 0}, {inserted[-1]})
+            self.assertEqual(db.execute("SELECT id,read FROM notifications WHERE user_id=?", (other_id,)).fetchall(),
+                             [(foreign, 0)])
+        self.no_page_overflow(farmer)
+
     def test_shared_account_recovery_and_private_notifications(self):
         admin = self.start_role("admin", 390)
         manager = self.start_role("manager", 1024)
@@ -5511,7 +5702,7 @@ class BrowserAcceptance(unittest.TestCase):
         farmer.set_viewport_size({"width": 360, "height": 900})
 
         # Unavailable service must not fabricate success or remove unread
-        # rows; the same account can retry, and the actual API confirms reads.
+        # rows. A deliberate verified inbox refresh is required before retrying.
         mark_pattern = "**/api/v1/notifications/read"
         mark_calls = []
         def fail_mark_read(route):
@@ -5530,10 +5721,17 @@ class BrowserAcceptance(unittest.TestCase):
         mark.click()
         self.expect(farmer.locator("#noticeStatus")).to_contain_text("Read status could not be confirmed")
         notice_badges(farmer, state="unknown")
-        self.expect(mark).to_be_enabled()
-        self.expect(mark).to_be_focused()
+        self.assertTrue(mark.count() == 0 or not mark.is_visible() or mark.is_disabled())
+        refresh = farmer.get_by_role("button", name="Refresh inbox", exact=True)
+        self.expect(refresh).to_be_focused()
         self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(3)
         self.assertEqual([n["read"] for n in api(farmer, "/notifications")], [0, 0, 0])
+        self.assertEqual(mark_calls, ["POST"])
+        refresh.click()
+        self.ready(farmer, "Notifications")
+        notice_badges(farmer, 3)
+        self.assertEqual(mark_calls, ["POST"])
+        self.expect(mark).to_be_enabled()
         mark.click()
         self.expect(farmer.locator("#noticeList")).to_contain_text("No unread notifications")
         notice_badges(farmer, 0)
