@@ -742,12 +742,28 @@ def movement_report(c,sid,start,end,category):
         for key in ("count","inbound","outbound","net"): row[key]=int(row[key])
     return result
 
+def order_status_report(c,sid,start,end,category):
+    # Count orders (not matching lines), by current status and UTC creation
+    # date. The category match must be within the order's own store. Keep
+    # historical orders even when their store or listing becomes inactive.
+    result=rows(c,"""SELECT o.status,COUNT(*) AS count FROM orders o
+        WHERE (CAST(? AS BIGINT) IS NULL OR o.store_id=?)
+        AND substr(o.created,1,10)>=? AND substr(o.created,1,10)<=?
+        AND (?='' OR EXISTS(
+            SELECT 1 FROM order_lines ol
+            JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id
+            WHERE ol.order_id=o.id AND l.category=?
+        ))
+        GROUP BY o.status ORDER BY o.status""",(sid,sid,start,end,category,category))
+    for row in result: row["count"]=int(row["count"])
+    return result
+
 def report(c,u,start,end,category,store_id=None,include_movements=True):
     sid=report_window(u,start,end,store_id)
     w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
     inv=rows(c,f"SELECT l.id,l.name,l.category,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
     sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
-    os=rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE (CAST(? AS BIGINT) IS NULL OR store_id=?) AND substr(created,1,10)>=? AND substr(created,1,10)<=? AND (?='' OR EXISTS(SELECT 1 FROM order_lines ol JOIN listings l ON l.id=ol.listing_id WHERE ol.order_id=orders.id AND l.store_id=orders.store_id AND l.category=?)) GROUP BY status",(sid,sid,start,end,category,category))
+    os=order_status_report(c,sid,start,end,category)
     procurement=rows(c,f"SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received FROM pos p JOIN listings l ON l.id=p.listing_id AND l.store_id=p.store_id WHERE {w} AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=? GROUP BY p.status",args+(start,end))
     for record in sales:
         record["sales"]=int(record["sales"]); record["units"]=int(record["units"])
@@ -786,3 +802,15 @@ def export_movements(request:Request,start:str="2000-01-01",end:str="2099-12-31"
     for x in result:
         writer.writerow([csv_text(x["category"]),csv_text(x["unit"]),csv_text(x["kind"]),x["count"],x["inbound"],x["outbound"],x["net"]])
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-movements.csv"})
+
+
+@app.get("/api/v1/reports/export/orders")
+def export_orders(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
+    with authorized_db(u) as c:
+        selected=report_store_filter(c,u,request)
+        sid=report_window(u,start,end,selected)
+        result=order_status_report(c,sid,start,end,category)
+    stream=io.StringIO(); writer=csv.writer(stream)
+    writer.writerow(["Current status","Orders"])
+    for x in result: writer.writerow([csv_text(x["status"]),x["count"]])
+    return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-orders.csv"})
