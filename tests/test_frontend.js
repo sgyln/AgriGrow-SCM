@@ -93,7 +93,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return response(result,fixture.accountWriteStatus??200);
   }
   if(["POST","PATCH"].includes(method)&&/^\/admin\/stores(?:\/\d+)?$/.test(endpoint)&&fixture.storeWrite){
-   return response(await fixture.storeWrite({endpoint,method,payload:JSON.parse(opts.body)}));
+   return response(await fixture.storeWrite({endpoint,method,payload:JSON.parse(opts.body)}),fixture.storeWriteStatus??200);
   }
   if(["POST","PATCH"].includes(method)&&/^\/listings(?:\/\d+)?$/.test(endpoint)&&fixture.listingWrite){
    const result=await fixture.listingWrite({endpoint,method,payload:JSON.parse(opts.body)});
@@ -889,13 +889,13 @@ test("administration write recovery is scoped, escaped and deliberately acknowle
  const h=await harness("admin");
  await h.render("Stores");
  assert.match(await h.action("newstore"),/Onboard store/);
- h.run('managementState().adminWrites={store:{id:null,name:"QA Store",location:"Bacolod",inFlight:true}}');
+ h.run('managementState().adminWrites={store:{id:null,name:"QA Store",location:"Bacolod",inFlight:true,actor:user,actorId:user.id,actorRole:user.role,actorStore:user.store_id,session:token}}');
  assert.match(await h.render("Stores"),/Administration request in progress/);
  assert.doesNotMatch(h.context.lastMarkup,/data-act="newstore"|mg-admin-reviewed/);
  await assert.rejects(h.action("mg-admin-reviewed:store"),/Review the current records/);
  h.run("managementState().adminWrites.store.inFlight=false");
  assert.match(await h.render("Stores"),/Administration change not confirmed/);
- assert.match(h.context.lastMarkup,/#1 · QA Store · Active/);
+ assert.match(h.context.lastMarkup,/#1 · QA Store[^<]*Active/);
  await h.action("mg-admin-reviewed:store");
  assert.match(h.context.lastMarkup,/data-act="newstore"/);
  assert.match(await h.action("storestatus:1"),/Deactivate QA Store/);
@@ -3673,7 +3673,7 @@ test("platform store workspace rejects unreliable directory snapshots, including
  h.fixture.storeListFailure=true;
  await assert.rejects(h.render("Stores"),/unavailable/i);
  assert.equal(h.run("state.stores"),null);
- h.run('managementState().adminWrites={store:{id:1,name:"QA Store",active:0,inFlight:false}}');
+ h.run('managementState().adminWrites={store:{id:1,name:"QA Store",location:"Bacolod",active:0,before:{id:1,name:"QA Store",location:"Bacolod",active:1},inFlight:false,actor:user,actorId:user.id,actorRole:user.role,actorStore:user.store_id,session:token}}');
  await assert.rejects(h.action("mg-admin-reviewed:store"),/review|valid/i);
  assert.ok(h.run('mgAdminPending("store")'));
  h.fixture.storeListFailure=false;
@@ -3754,8 +3754,8 @@ function bindStoreAdmin(h,values,id=null){
  const submitted=form(values),events={},error=node(),button=node();
  submitted.isConnected=true;
  submitted.dataset={kind:"store",id:id===null?"":String(id)};
- submitted.elements=[button];
- for(const [k,value] of Object.entries(values)){const control=node();control.value=value;control.name=k;submitted.elements.push(control);submitted.elements[k]=control;}
+ button.disabled=false;submitted.elements=[button];
+ for(const [k,value] of Object.entries(values)){const control=node();control.value=value;control.name=k;control.disabled=false;submitted.elements.push(control);submitted.elements[k]=control;}
  submitted.addEventListener=(type,fn)=>{events[type]=fn};
  submitted.querySelector=selector=>({"[data-mg-error]":error,'button[type="submit"]':button})[selector]||null;
  // Bind only the actual administration submit handler, not a fake click
@@ -6469,4 +6469,216 @@ test("late account write/verification cannot navigate a different selection or p
   release();await pending;assert.deepEqual(Object.keys(old.run("state")),[]);
   assert.doesNotMatch(accountToast(old),accountSuccess);
  }
+});
+
+// A02: platform store administration mutates only the scoped existing API.
+// Exact acknowledgements and independent directory evidence are distinct.
+const storeWrites=h=>h.requests.filter(r=>["POST","PATCH"].includes(r.method)&&/^\/admin\/stores(?:\/\d+)?$/.test(r.endpoint));
+const storePending=h=>h.run('mgAdminPending("store")');
+const storeToast=h=>h.run('document.querySelector("#toast").textContent');
+const storeSuccess=/Administration change saved|Store (?:created|updated|.*acknowledged|.*saved|.*verified)/i;
+const storeCreateValues={name:" \u0085New QA <unsafe> store\u001f ",location:"\u0085Bago <unsafe>\u00a0"};
+const storeCreatePayload={name:"New QA <unsafe> store",location:"Bago <unsafe>"};
+const storeCreated={id:37,...storeCreatePayload,active:1};
+async function storeOpen(h,id=null,rows=[store]){
+ h.fixture.stores=rows;
+ assert.match(await h.action(id===null?"newstore":"storestatus:"+id),/id="mg-admin-form"/);
+}
+function storeMutate(h,ack,rows){h.fixture.storeWrite=()=>{h.fixture.stores=rows;return ack;};}
+async function sendStore(h,values,id=null){
+ const ui=bindStoreAdmin(h,values,id);
+ try{await ui.send();}catch(err){assert.match(err.message,/store|records|unavailable|review|verif/i);}
+ return ui;
+}
+function assertStoreAmbiguous(h){
+ assert.ok(storePending(h));assert.equal(storePending(h).inFlight,false);
+ assert.doesNotMatch(storeToast(h),storeSuccess);
+}
+function assertStoreConfirmed(h,id){
+ assert.ok(!storePending(h));assert.match(storeToast(h),storeSuccess);
+ assert.equal(h.run("page"),"Store detail");assert.equal(h.run("managementState().selected"),id);
+}
+
+test("store onboarding preserves canonical server text and proves a new exact acknowledgement with an independent read",async()=>{
+ const h=await harness("admin");await storeOpen(h);
+ h.fixture.storeWrite=({endpoint,method,payload})=>{
+  assert.equal(endpoint,"/admin/stores");assert.equal(method,"POST");
+  assert.deepEqual(payload,storeCreatePayload);
+  h.fixture.stores=[store,storeCreated];return {id:storeCreated.id};
+ };
+ const start=h.requests.length;await sendStore(h,storeCreateValues);
+ assert.equal(storeWrites(h).length,1);assertStoreConfirmed(h,storeCreated.id);
+ const calls=h.requests.slice(start);
+ assert.equal(calls[0].method,"POST");
+ assert.ok(calls.slice(1).some(r=>r.method==="GET"&&r.endpoint==="/admin/stores"),"independent GET required");
+ assert.match(h.context.lastMarkup,/New QA &lt;unsafe&gt; store/);
+ assert.match(h.context.lastMarkup,/Bago &lt;unsafe&gt;/);
+ // The current API supports non-unique store names. A repeated profile by
+ // itself is NOT acknowledgement; the new ID and its independent row are.
+ const duplicate=await harness("admin");
+ await storeOpen(duplicate,null,[store,{...storeCreated,id:12}]);
+ storeMutate(duplicate,{id:37},[store,{...storeCreated,id:12},storeCreated]);
+ await sendStore(duplicate,storeCreateValues);
+ assertStoreConfirmed(duplicate,37);
+});
+
+test("store onboarding rejects malformed, reused and extra-field acknowledgements despite matching live rows",async()=>{
+ for(const ack of [null,{},[],{id:"37"},{id:0},{id:1},{id:37.5},{id:2147483648},{id:37,active:1},{id:37,name:storeCreated.name}]){
+  const h=await harness("admin");await storeOpen(h);
+  storeMutate(h,ack,[store,storeCreated]);await sendStore(h,storeCreateValues);
+  assert.equal(storeWrites(h).length,1);assertStoreAmbiguous(h);
+  assert.match(h.context.lastMarkup,/Administration change not confirmed/);
+  assert.doesNotMatch(h.context.lastMarkup,/data-act="newstore"/);
+ }
+});
+
+test("store status confirms only the requested transition, exact id and active acknowledgement and preserved fresh store identity",async()=>{
+ for(const before of [store,{...store,id:9,active:0}]){
+  const h=await harness("admin");await storeOpen(h,before.id,[before]);
+  const active=1-before.active;h.fixture.storeWrite=({endpoint,method,payload})=>{
+   assert.equal(endpoint,"/admin/stores/"+before.id);assert.equal(method,"PATCH");assert.deepEqual(payload,{active});
+   h.fixture.stores=[{...before,active}];return {id:before.id,active};
+  };
+  const start=h.requests.length;await sendStore(h,{active:String(active)},before.id);
+  assert.equal(storeWrites(h).length,1);assertStoreConfirmed(h,before.id);
+  const calls=h.requests.slice(start);assert.equal(calls[0].method,"PATCH");
+  assert.ok(calls.slice(1).some(r=>r.method==="GET"&&r.endpoint==="/admin/stores"));
+ }
+ for(const ack of [{id:1,active:0,location:store.location},{id:1,active:0,name:store.name},{id:1,active:false},{id:"1",active:0},{id:1}]){
+  const h=await harness("admin");await storeOpen(h,1);
+  storeMutate(h,ack,[{...store,active:0}]);await sendStore(h,{active:"0"},1);
+  assert.equal(storeWrites(h).length,1);assertStoreAmbiguous(h);
+ }
+});
+
+test("store acknowledgements remain uncertain on missing, duplicate, stale or contradictory independent records",async()=>{
+ for(const [id,rows] of [
+  [null,null],[null,[]],[null,[store]],[null,[store,{...storeCreated,id:38}]],
+  [null,[store,{...storeCreated,name:"Different name"}]],[null,[store,{...storeCreated,location:"Different location"}]],
+  [null,[store,{...storeCreated,active:0}]],[null,[store,storeCreated,storeCreated]],
+  [1,[]],[1,[store]],[1,[{...store,active:0,name:"Different identity"}]],[1,[{...store,active:0,location:"Different identity"}]],
+  [1,[{...store,active:"0"}]],[1,[{...store,active:0},{...store,active:0}]]
+ ]){
+  const h=await harness("admin");await storeOpen(h,id);
+  storeMutate(h,id===null?{id:37}:{id,active:0},rows);
+  await sendStore(h,id===null?storeCreateValues:{active:"0"},id);
+  assert.equal(storeWrites(h).length,1);assertStoreAmbiguous(h);
+ }
+});
+
+test("store change stays pending during independent directory verification and blocks repeated submissions",async()=>{
+ const h=await harness("admin");await storeOpen(h);
+ h.fixture.storeWrite=()=>{h.fixture.stores=[store,storeCreated];h.fixture.holdStores=true;return {id:37};};
+ const ui=bindStoreAdmin(h,storeCreateValues),pending=ui.send();await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseStores,"function");assert.equal(storeWrites(h).length,1);
+ assert.equal(storePending(h).inFlight,true);assert.doesNotMatch(storeToast(h),storeSuccess);
+ assert.equal(ui.button.disabled,true);
+ await ui.send();assert.equal(storeWrites(h).length,1);
+ h.fixture.releaseStores();await pending;assertStoreConfirmed(h,37);
+});
+
+test("failed store verification GET is uncertain on 4xx/5xx; only explicit original mutation rejection permits retry",async()=>{
+ for(const status of [403,404,422,503]){
+  const h=await harness("admin");await storeOpen(h);
+  h.fixture.storeWrite=()=>{h.fixture.stores=[store,storeCreated];h.fixture.storeListFailure=true;h.fixture.storeListFailureStatus=status;return {id:37};};
+  await sendStore(h,storeCreateValues);
+  assert.equal(storeWrites(h).length,1);assertStoreAmbiguous(h);
+  await assert.rejects(h.action("mg-admin-reviewed:store"),/review|verif/i);
+ }
+ for(const status of [400,403,404,409,422,408,429,500]){
+  const h=await harness("admin");await storeOpen(h);
+  h.fixture.storeWrite=()=>({detail:"Synthetic rejected write"});h.fixture.storeWriteStatus=status;
+  const ui=await sendStore(h,storeCreateValues);assert.equal(storeWrites(h).length,1);
+  if([400,403,404,409,422].includes(status)){
+   assert.ok(!storePending(h));assert.equal(ui.button.disabled,false);
+   assert.doesNotMatch(storeToast(h),storeSuccess);
+  }else assertStoreAmbiguous(h);
+ }
+});
+
+test("store uncertain recovery is bound to a freshly verified view; original status identity must still exist",async()=>{
+ const h=await harness("admin");await storeOpen(h,1);
+ storeMutate(h,null,[{...store,active:0}]);
+ const ui=await sendStore(h,{active:"0"},1);
+ assertStoreAmbiguous(h);assert.match(h.context.lastMarkup,/matching record or status is not proof/i);
+ await ui.send();assert.equal(storeWrites(h).length,1);
+ await h.render("Overview");
+ await assert.rejects(h.action("mg-admin-reviewed:store"),/review|verif/i);
+ for(const rows of [[],[{...store,active:0,name:"Renamed identity"}],[{...store,active:0,location:"Different location"}]]){
+  h.fixture.stores=rows;
+  assert.doesNotMatch(await h.render("Stores"),/data-act="mg-admin-reviewed:store"/);
+  await assert.rejects(h.action("mg-admin-reviewed:store"),/review|verif/i);
+  assertStoreAmbiguous(h);
+ }
+ h.fixture.stores=[{...store,active:0}];
+ assert.match(await h.render("Stores"),/data-act="mg-admin-reviewed:store"/);
+ // A copied baseline must prevent in-place or replacement mutation of the
+ // directory between explicit rendered review and the review action.
+ h.run('state.stores[0].name="Unreviewed change"');
+ await assert.rejects(h.action("mg-admin-reviewed:store"),/review|verif/i);
+ assertStoreAmbiguous(h);
+ assert.match(await h.render("Stores"),/data-act="mg-admin-reviewed:store"/);
+ await h.action("mg-admin-reviewed:store");assert.ok(!storePending(h));
+ assert.equal(storeWrites(h).length,1);assert.doesNotMatch(storeToast(h),storeSuccess);
+});
+
+test("store form rejects invalid raw text/status, detached or stale snapshot, selection and role/session drift",async()=>{
+ const h=await harness("admin");
+ for(const values of [
+  {...storeCreateValues,name:"\u0085\u001f"},{...storeCreateValues,location:" "},{...storeCreateValues,name:"x".repeat(501)},
+  {...storeCreateValues,location:"x".repeat(501)},{...storeCreateValues,name:null},{...storeCreateValues,location:undefined}
+ ]){
+  await storeOpen(h);await sendStore(h,values);assert.equal(storeWrites(h).length,0);
+ }
+ for(const active of ["","1","00","0x0","false"]){
+  await storeOpen(h,1);await sendStore(h,{active},1);assert.equal(storeWrites(h).length,0);
+ }
+ await storeOpen(h);
+ const detached=bindStoreAdmin(h,storeCreateValues);detached.submitted.isConnected=false;
+ await detached.send();assert.equal(storeWrites(h).length,0);
+ await storeOpen(h);const stale=bindStoreAdmin(h,storeCreateValues);await h.render("Stores");
+ await stale.send();assert.equal(storeWrites(h).length,0);
+ await storeOpen(h,1);const replaced=bindStoreAdmin(h,{active:"0"},1);h.run("state.stores=state.stores.map(x=>({...x}))");await replaced.send();
+ assert.equal(storeWrites(h).length,0);
+ await storeOpen(h,1);const changed=bindStoreAdmin(h,{active:"0"},1);h.run('state.stores[0].name="Unreviewed change"');await changed.send();
+ assert.equal(storeWrites(h).length,0);
+ await storeOpen(h,1);const selection=bindStoreAdmin(h,{active:"0"},1);h.run("managementState().selected=37");await selection.send();
+ assert.equal(storeWrites(h).length,0);
+ await storeOpen(h);const session=bindStoreAdmin(h,storeCreateValues);h.run('token="replacement fixture"');await session.send();
+ assert.equal(storeWrites(h).length,0);
+ await storeOpen(h);const revoked=bindStoreAdmin(h,storeCreateValues);h.run('user={...user,role:"manager"}');await revoked.send();
+ assert.equal(storeWrites(h).length,0);
+});
+
+test("late store writes cannot navigate away from a different selection or update a replacement session",async()=>{
+ const h=await harness("admin");await storeOpen(h);
+ h.fixture.storeWrite=()=>new Promise(resolve=>{h.fixture.releaseStoreWrite=()=>resolve({id:37});});
+ const ui=bindStoreAdmin(h,storeCreateValues),sending=ui.send();await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseStoreWrite,"function");
+ h.fixture.stores=[store,storeCreated];await h.action("mg-store:1");
+ h.fixture.releaseStoreWrite();await sending;
+ assert.ok(!storePending(h));assert.match(storeToast(h),storeSuccess);
+ assert.equal(h.run("page"),"Store detail");assert.equal(h.run("managementState().selected"),1);
+ for(const held of ["Write","Read"]){
+  const old=await harness("admin");await storeOpen(old);
+  if(held==="Write")old.fixture.storeWrite=()=>new Promise(resolve=>{old.fixture.releaseStoreWrite=()=>resolve({id:37});});
+  else old.fixture.storeWrite=()=>{old.fixture.stores=[store,storeCreated];old.fixture.holdStores=true;return {id:37};};
+  const pending=bindStoreAdmin(old,storeCreateValues).send();await new Promise(setImmediate);
+  const release=held==="Write"?old.fixture.releaseStoreWrite:old.fixture.releaseStores;
+  assert.equal(typeof release,"function");assert.equal(storeWrites(old).length,1);
+  old.run('user={...user,id:999};token="replacement fixture";state={};++renderId;');
+  release();await pending;assert.deepEqual(Object.keys(old.run("state")),[]);
+  assert.doesNotMatch(storeToast(old),storeSuccess);
+ }
+ // Recovery details from an old actor or session cannot be resolved, even
+ // if another platform administrator loads the same store directory.
+ const review=await harness("admin");await storeOpen(review);
+ storeMutate(review,null,[store,storeCreated]);await sendStore(review,storeCreateValues);
+ assertStoreAmbiguous(review);
+ review.run('user={...user,id:999};token="replacement fixture";++renderId;');
+ const markup=await review.render("Stores");
+ assert.match(markup,/different account|different.*session/i);
+ assert.doesNotMatch(markup,/data-act="mg-admin-reviewed:store"/);
+ await assert.rejects(review.action("mg-admin-reviewed:store"),/review|verif/i);
+ assert.equal(storeWrites(review).length,1);
 });

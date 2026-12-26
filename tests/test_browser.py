@@ -6734,6 +6734,181 @@ class BrowserAcceptance(unittest.TestCase):
                 self.assertCountEqual(actions, ["Provisioned", "Disabled", "Enabled"]
                                       if receipt["id"] == first_id else ["Provisioned"])
 
+    def test_store_mutations_require_verified_scoped_acknowledgement(self):
+        """Store success requires both an exact receipt and an independent read."""
+        prefix = "QA-A02-" + secrets.token_hex(5)
+        first_name, second_name = prefix + " North", prefix + " South"
+        first_location, second_location = "Synthetic QA north", "Synthetic QA south"
+        admin = self.start_role("admin", 390)
+        main = admin.locator("#main")
+        warning = main.locator(".mg-write-warning")
+        pattern = "**/api/v1/admin/stores"
+        writes, receipts, reads, patches, patch_receipts = [], [], [], [], []
+        failed_reads, missing_reads = [], []
+        # After the first PATCH, lose the independent read and omit the
+        # target once during review. This must not permit clearing recovery.
+        miss_after_commit = [0]
+
+        def cleanup():
+            # Only this suite's disposable SQLite server, synthetic rows
+            # (no assigned accounts), and their audit events are touched.
+            with sqlite3.connect(self.fixture_db) as db:
+                for (sid,) in db.execute(
+                    "SELECT id FROM stores WHERE name LIKE ?", (prefix + "%",)
+                ).fetchall():
+                    db.execute("DELETE FROM audit WHERE entity='Store' AND ref=?", (sid,))
+                    db.execute("DELETE FROM stores WHERE id=?", (sid,))
+        self.addCleanup(cleanup)
+
+        def open_create(name, location):
+            self.go(admin, "Stores", 390)
+            admin.get_by_role("button", name="Add store", exact=True).click()
+            self.ready(admin, "Onboard store")
+            form = main.locator("#mg-admin-form")
+            form.get_by_label("Store name").fill("  " + name + " ")
+            form.get_by_label("Location", exact=True).fill(" " + location + "  ")
+            return form
+
+        def uncertain(label):
+            self.ready(admin, "Stores")
+            self.expect(warning).to_contain_text("Administration change not confirmed")
+            self.expect(warning).to_contain_text(label)
+            self.expect(admin.locator("#toast")).not_to_have_text("Administration change saved")
+            self.expect(admin.get_by_role("button", name="Add store", exact=True)).to_have_count(0)
+            self.expect(main.locator('[data-act^="storestatus:"]')).to_have_count(0)
+
+        def review(name, location):
+            admin.get_by_role("button", name="View matching record", exact=True).click()
+            self.ready(admin, name)
+            self.expect(warning).to_be_visible()
+            self.expect(main.locator('[data-act^="storestatus:"]')).to_have_count(0)
+            admin.get_by_role("button", name="I reviewed the records", exact=True).click()
+            self.ready(admin, name)
+            self.expect(warning).to_have_count(0)
+            self.expect(main.locator(".mg-details")).to_contain_text(location)
+
+        def stores(route):
+            request = route.request
+            if request.method == "POST":
+                writes.append(request.post_data_json)
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                receipt = response.json()
+                receipts.append(receipt)
+                if len(receipts) == 2:
+                    # The actual store was inserted, but POST's contract is
+                    # ID-only. Extra status is not an authoritative receipt.
+                    route.fulfill(response=response, json={**receipt, "active": 1})
+                else:
+                    route.fulfill(response=response)
+                return
+            self.assertEqual(request.method, "GET")
+            if miss_after_commit[0] == 1:
+                fail = route.fetch()
+                self.assertEqual(fail.status, 200)
+                miss_after_commit[0] = 2
+                failed_reads.append(True)
+                route.fulfill(status=404, content_type="application/json",
+                              body='{"detail":"Synthetic follow-up read failure"}')
+                return
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            rows = response.json()
+            if miss_after_commit[0] == 2:
+                miss_after_commit[0] = 0
+                missing_reads.append(True)
+                rows = [r for r in rows if r["id"] != receipts[0]["id"]]
+                route.fulfill(response=response, json=rows)
+                return
+            reads.append((len(receipts), len(patch_receipts), rows))
+            route.fulfill(response=response)
+
+        admin.route(pattern, stores)
+        try:
+            form = open_create(first_name, first_location)
+            form.get_by_role("button", name="Create store", exact=True).click()
+            self.ready(admin, first_name)
+            first_id = receipts[0]["id"]
+            self.assertEqual(receipts[0], {"id": first_id})
+            first = {"id": first_id, "name": first_name, "location": first_location, "active": 1}
+            self.expect(warning).to_have_count(0)
+            self.expect(main.locator(".mg-details")).to_contain_text(first_location)
+            # One independent verification GET and one detail-screen GET,
+            # both after the successful write, not merely a form snapshot.
+            self.assertGreaterEqual(sum(n == 1 and first in rows for n, _, rows in reads), 2)
+
+            form = open_create(second_name, second_location)
+            form.get_by_role("button", name="Create store", exact=True).click()
+            uncertain(second_name)
+            review(second_name, second_location)
+            self.assertEqual(writes, [
+                {"name": first_name, "location": first_location},
+                {"name": second_name, "location": second_location},
+            ])
+            self.assertNotEqual(receipts[1]["id"], first_id)
+
+            patch_pattern = f"**/api/v1/admin/stores/{first_id}"
+
+            def status(route):
+                self.assertEqual(route.request.method, "PATCH")
+                patches.append(route.request.post_data_json)
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                patch_receipts.append(response.json())
+                if len(patches) == 1:
+                    miss_after_commit[0] = 1
+                route.fulfill(response=response)
+
+            admin.route(patch_pattern, status)
+            try:
+                self.go(admin, "Stores", 390)
+                admin.get_by_role("button", name="Deactivate " + first_name, exact=True).click()
+                self.ready(admin, "Deactivate " + first_name)
+                admin.get_by_role("button", name="Deactivate", exact=True).click()
+                uncertain(first_name)
+                self.assertEqual(failed_reads, [True])
+                self.assertEqual(missing_reads, [True])
+                self.expect(admin.get_by_role("button", name="I reviewed the records", exact=True)).to_have_count(0)
+                self.expect(admin.get_by_role("button", name="View matching record", exact=True)).to_have_count(0)
+                self.assertEqual(patches, [{"active": 0}])
+                self.assertEqual(patch_receipts, [{"id": first_id, "active": 0}])
+
+                # A new verified scope includes the real unchanged target
+                # identity and inactive status. Review never replays PATCH.
+                self.go(admin, "Stores", 390)
+                uncertain(first_name)
+                review(first_name, first_location)
+                self.expect(main.locator(".mg-details")).to_contain_text("Inactive")
+                self.assertEqual(patches, [{"active": 0}])
+                admin.get_by_role("button", name="Activate " + first_name, exact=True).click()
+                self.ready(admin, "Activate " + first_name)
+                admin.get_by_role("button", name="Activate", exact=True).click()
+                self.ready(admin, first_name)
+                self.expect(warning).to_have_count(0)
+                self.expect(main.locator(".mg-details")).to_contain_text("Active")
+                self.assertEqual(patches, [{"active": 0}, {"active": 1}])
+                self.assertEqual(patch_receipts[-1], {"id": first_id, "active": 1})
+                self.assertGreaterEqual(sum(n == 2 and first in rows for _, n, rows in reads), 2)
+            finally:
+                admin.unroute(patch_pattern, status)
+        finally:
+            admin.unroute(pattern, stores)
+
+        # Observe actual committed rows and audit history, not intercepted
+        # responses. Both creations and both transitions executed once.
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertCountEqual(db.execute(
+                "SELECT name,location,active FROM stores WHERE name LIKE ?", (prefix + "%",)
+            ).fetchall(), [
+                (first_name, first_location, 1), (second_name, second_location, 1)
+            ])
+            for receipt in receipts:
+                actions = db.execute(
+                    "SELECT action FROM audit WHERE entity='Store' AND ref=?", (receipt["id"],)
+                ).fetchall()
+                self.assertCountEqual(actions, [("Created",), ("Disabled",), ("Enabled",)]
+                                      if receipt["id"] == first_id else [("Created",)])
+
     def test_admin_store_staff_and_audit_workflow(self):
         admin = self.start_role("admin", 390)
         self.go(admin, "Stores", 390)
