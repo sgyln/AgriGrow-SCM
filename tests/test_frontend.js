@@ -95,6 +95,10 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    const result=await fixture.listingWrite({endpoint,method,payload:JSON.parse(opts.body)});
    return response(result,fixture.listingWriteStatus??200);
   }
+  if(["POST","PATCH"].includes(method)&&/^\/suppliers(?:\/\d+)?$/.test(endpoint)&&fixture.supplierWrite){
+   const result=await fixture.supplierWrite({endpoint,method,payload:JSON.parse(opts.body)});
+   return response(result,fixture.supplierWriteStatus??200);
+  }
   if(method==="POST"&&endpoint==="/purchase-orders"&&fixture.draftWrite){
    const result=await fixture.draftWrite({endpoint,method,payload:JSON.parse(opts.body)});
    return response(result,fixture.draftWriteStatus??200);
@@ -180,7 +184,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return result;
   }
   if(endpoint==="/suppliers"){
-   const result=fixture.supplierFailure?response({detail:fixture.draftSupplierError?"Sensitive synthetic supplier upstream failure":"Supplier directory unavailable"},503):response(fixture.suppliers);
+   const result=fixture.supplierFailure?response({detail:fixture.draftSupplierError?"Sensitive synthetic supplier upstream failure":"Supplier directory unavailable"},fixture.supplierFailureStatus??503):response(fixture.suppliers);
    if(fixture.holdSuppliers){fixture.holdSuppliers=false;return await new Promise(resolve=>fixture.releaseSuppliers=()=>resolve(result));}
    return result;
   }
@@ -1375,7 +1379,7 @@ test("supplier editor preserves snapshot and blocks unauthorized deep links",asy
 });
 test("supplier uncertain or stale change requires current record review; inactive partners excluded from new PO",async()=>{
  const h=await harness("manager");
- h.run('managementState().supplierWrite={id:301,payload:{name:"New <unsafe>",contact:"Contact <unsafe>",lead_days:4,active:0},inFlight:true}');
+ h.run('managementState().supplierWrite={id:301,storeId:1,actor:user,actorId:user.id,session:token,payload:{name:"New <unsafe>",contact:"Contact <unsafe>",lead_days:4,active:0},inFlight:true}');
  assert.match(await h.render("Suppliers"),/Supplier submission in progress/);
  assert.doesNotMatch(h.context.lastMarkup,/data-act="newsupplier"|mg-supplier-reviewed/);
  await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
@@ -5889,4 +5893,315 @@ test("create listing cannot submit a SKU already present in the verified snapsho
  const ui=await sendListing(h,{...listingCreateValues,sku:" "+product.sku+" "});
  assert.equal(listingWrites(h).length,0);assert.ok(!listingPending(h));
  assert.match(ui.error.textContent,/SKU|already/i);
+});
+
+// S11: create currently acknowledges only a newly allocated ID; PATCH returns
+// the complete record. Both require independent matching store-scoped GET
+// evidence, and neither endpoint allows safe automatic retry after ambiguity.
+const supplierWrites=h=>h.requests.filter(r=>["POST","PATCH"].includes(r.method)&&/^\/suppliers(?:\/\d+)?$/.test(r.endpoint));
+const supplierReads=h=>h.requests.filter(r=>r.endpoint==="/suppliers"&&r.method==="GET");
+const supplierPending=h=>h.run("mgSupplierPending()");
+const supplierToast=h=>h.run('document.querySelector("#toast").textContent');
+const supplierSuccess=/Supplier (?:created|updated|.*acknowledged)|Acknowledg(?:ed|ement)/i;
+const supplierCreateValues={name:"  New QA supplier <unsafe> ",contact:"  New synthetic contact  ",lead_days:"5"};
+const supplierCreatePayload={name:"New QA supplier <unsafe>",contact:"New synthetic contact",lead_days:5};
+const supplierCreated={...supplierCreatePayload,id:304,store_id:1,active:1};
+const supplierEditValues={name:"  Revised supplier  ",contact:"  Revised synthetic contact ",lead_days:"7",active:"0"};
+const supplierEditFields={name:"Revised supplier",contact:"Revised synthetic contact",lead_days:7,active:0};
+const supplierSnapshot={name:supplier.name,contact:supplier.contact,lead_days:supplier.lead_days,active:supplier.active};
+const supplierEditPayload={...supplierEditFields,expected:supplierSnapshot};
+const supplierEdited={...supplier,...supplierEditFields};
+async function openSupplierWrite(h,edit){
+ h.fixture.suppliers=[{...supplier}];
+ assert.match(await h.action(edit?"editsupplier:301":"newsupplier"),/id="mg-supplier-form"/);
+}
+function bindSupplierOperation(h,values){
+ const events={},submitted=form({...values}),submit=node(),error=node(),controls=[submit],fieldNodes={};
+ submitted.isConnected=true;submit.disabled=false;submit.textContent="Save supplier";
+ for(const [name,value] of Object.entries(values)){
+  const control=node();control.name=name;control.value=value;
+  control.disabled=false;control.valueAsNumber=Number(value);fieldNodes[name]=control;
+  controls.push(control);controls[name]=control;
+ }
+ controls.namedItem=k=>fieldNodes[k]||null;submitted.elements=controls;
+ submitted.addEventListener=(type,fn)=>{events[type]=fn;};
+ submitted.querySelector=s=>({
+  'button[type="submit"]':submit,'[type="submit"]':submit,'button[type=submit]':submit,
+  "[data-mg-error]":error
+ })[s]||(s.match(/^\[name="([^"]+)"\]$/)?fieldNodes[s.match(/^\[name="([^"]+)"\]$/)[1]]:null);
+ submitted.querySelectorAll=()=>controls;const main={querySelector:s=>s==="#mg-supplier-form"?submitted:null,querySelectorAll:()=>[]};
+ const original=h.context.document.querySelector.bind(h.context.document);
+ h.context.document.querySelector=s=>s==="#main"?main:original(s);
+ h.run("managementBind()");assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){},currentTarget:submitted}),submitted,submit,error,fieldNodes};
+}
+function supplierAck(h,ack,fresh){
+ h.fixture.supplierWrite=()=>{h.fixture.suppliers=fresh;return ack;};
+}
+async function sendSupplier(h,values){
+ const ui=bindSupplierOperation(h,values);
+ try{await ui.send();}catch(err){assert.match(err.message,/supplier|unavailable/i);}
+ return ui;
+}
+
+test("supplier create, edit and deactivation require matching acknowledgement and independent complete directory",async()=>{
+ for(const [edit,values,expected,ack,fresh] of [
+  [false,supplierCreateValues,supplierCreatePayload,{id:supplierCreated.id},[supplier,supplierCreated]],
+  [false,{name:"No contact supplier",contact:"",lead_days:"0"},{name:"No contact supplier",contact:"",lead_days:0},{id:304},
+   [supplier,{...supplierCreated,name:"No contact supplier",contact:"",lead_days:0}]],
+  [true,supplierEditValues,supplierEditPayload,supplierEdited,[supplierEdited]],
+  [true,{...supplierEditValues,active:"1"},{...supplierEditPayload,active:1},{...supplierEdited,active:1},[{...supplierEdited,active:1}]]
+ ]){
+  const h=await harness("manager");await openSupplierWrite(h,edit);
+  assert.ok(supplierReads(h).length>0,"both editors require initial directory snapshot");
+  supplierAck(h,ack,fresh);
+  const start=h.requests.length;
+  await sendSupplier(h,values);
+  const calls=h.requests.slice(start),write=calls.find(r=>r.method!=="GET");
+  assert.equal(write.endpoint,edit?"/suppliers/301":"/suppliers");
+  assert.equal(write.method,edit?"PATCH":"POST");
+  assert.deepEqual(JSON.parse(write.body),expected);
+  assert.ok(calls.slice(calls.indexOf(write)+1).some(r=>r.method==="GET"&&r.endpoint==="/suppliers"),"independent supplier GET mandatory");
+  assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
+  assert.equal(h.run("page"),"Supplier detail");assert.equal(h.run("managementState().selected"),ack.id);
+  assert.doesNotMatch(h.context.lastMarkup,/Supplier change not confirmed/);
+ }
+});
+
+test("supplier PATCH carries the exact prior raw snapshot, not normalized prior values",async()=>{
+ const h=await harness("manager"),previous={...supplier,name:"  Legacy supplier ",contact:"  Raw old contact  "};
+ h.fixture.suppliers=[previous];
+ assert.match(await h.action("editsupplier:301"),/id="mg-supplier-form"/);
+ supplierAck(h,supplierEdited,[supplierEdited]);
+ await sendSupplier(h,supplierEditValues);
+ assert.equal(supplierWrites(h).length,1);
+ const expected=JSON.parse(supplierWrites(h)[0].body).expected;
+ assert.deepEqual(expected,{...supplierSnapshot,name:previous.name,contact:previous.contact});
+ assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
+});
+
+test("supplier acknowledgement rejects malformed IDs, reused create ID, wrong edit identity and mismatched requested fields",async()=>{
+ const cases=[
+  [false,null],[false,{}],[false,{id:301}],[false,{id:"304"}],[false,{id:0}],
+  [false,{id:304.5}],[false,{id:2147483648}],[false,{id:Number.MAX_SAFE_INTEGER+1}],[false,{id:999}],[false,{id:304,store_id:2}],
+  [true,null],[true,{id:301}],[true,{...supplierEdited,id:304}],[true,{...supplierEdited,store_id:2}],
+  [true,{...supplierEdited,name:"Different supplier"}],[true,{...supplierEdited,contact:"Different contact"}],
+  [true,{...supplierEdited,lead_days:8}],[true,{...supplierEdited,active:1}],
+  [true,{...supplierEdited,lead_days:"7"}],[true,{...supplierEdited,active:"0"}]
+ ];
+ for(const [edit,invalid] of cases){
+  const h=await harness("manager");await openSupplierWrite(h,edit);
+  supplierAck(h,invalid,edit?[supplierEdited]:[supplier,supplierCreated]);
+  await sendSupplier(h,edit?supplierEditValues:supplierCreateValues);
+  assert.equal(supplierWrites(h).length,1);
+  assert.ok(supplierPending(h),JSON.stringify(invalid));
+  assert.equal(supplierPending(h).inFlight,false);
+  assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ }
+});
+
+test("supplier acknowledgement remains uncertain when independent directory is missing, foreign, duplicate or contradictory",async()=>{
+ for(const [edit,rows] of [
+  [false,[supplier]],[false,[supplier,{...supplierCreated,store_id:2}]],
+  [false,[supplier,{...supplierCreated,id:305}]],[false,[supplier,{...supplierCreated,name:"Changed name"}]],
+  [false,[supplier,{...supplierCreated,contact:"Different contact"}]],[false,[supplier,{...supplierCreated,active:0}]],
+  [false,[supplier,{...supplierCreated,lead_days:6}]],[false,[supplier,supplierCreated,supplierCreated]],[false,null],
+  [true,[]],[true,[supplier]],[true,[{...supplierEdited,contact:"Different contact"}]],
+  [true,[{...supplierEdited,active:1}]],[true,[{...supplierEdited,lead_days:8}]],
+  [true,[supplierEdited,{...supplierCreated,store_id:2}]],[true,[supplierEdited,supplierEdited]]
+ ]){
+  const h=await harness("manager");await openSupplierWrite(h,edit);
+  supplierAck(h,edit?supplierEdited:{id:304},rows);
+  await sendSupplier(h,edit?supplierEditValues:supplierCreateValues);
+  assert.equal(supplierWrites(h).length,1);
+  assert.ok(supplierPending(h),JSON.stringify(rows));assert.equal(supplierPending(h).inFlight,false);
+  assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ }
+});
+
+test("supplier request remains pending until independent directory verification completes; suppresses duplicate submits",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.fixture.supplierWrite=()=>{h.fixture.suppliers=[supplier,supplierCreated];h.fixture.holdSuppliers=true;return {id:304};};
+ const ui=bindSupplierOperation(h,supplierCreateValues),pending=ui.send();
+ await new Promise(setImmediate);
+ assert.equal(supplierWrites(h).length,1);
+ assert.equal(typeof h.fixture.releaseSuppliers,"function");
+ assert.ok(supplierPending(h));assert.equal(supplierPending(h).inFlight,true);
+ assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ await ui.send();assert.equal(supplierWrites(h).length,1);
+ h.fixture.releaseSuppliers();await pending;
+ assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
+});
+
+test("supplier definitive mutation rejection permits correction, but transport failures and GET errors require review",async()=>{
+ for(const status of [400,403,404,422,408,429,503]){
+  const h=await harness("manager");await openSupplierWrite(h,false);
+  h.fixture.supplierWrite=()=>({detail:"Synthetic request rejected"});h.fixture.supplierWriteStatus=status;
+  const ui=await sendSupplier(h,supplierCreateValues);
+  assert.equal(supplierWrites(h).length,1);
+  if([400,403,404,422].includes(status)){
+   assert.ok(!supplierPending(h),String(status));assert.equal(ui.submit.disabled,false);
+  }else{
+   assert.ok(supplierPending(h),String(status));assert.equal(supplierPending(h).inFlight,false);
+  }
+  assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ }
+ for(const status of [404,409,422,503]){
+  const h=await harness("manager");await openSupplierWrite(h,true);
+  h.fixture.supplierWrite=()=>{h.fixture.supplierFailure=true;h.fixture.supplierFailureStatus=status;return supplierEdited;};
+  await sendSupplier(h,supplierEditValues);
+  assert.equal(supplierWrites(h).length,1);assert.ok(supplierPending(h));assert.equal(supplierPending(h).inFlight,false);
+  assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ }
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.fixture.supplierWrite=()=>{throw Error("Synthetic disconnected transport");};
+ await sendSupplier(h,supplierCreateValues);assert.ok(supplierPending(h));assert.equal(supplierWrites(h).length,1);
+});
+
+test("supplier conflict and ambiguous writes require explicit fresh directory review without automatic retry or inferred success",async()=>{
+ for(const status of [409,200]){
+  const h=await harness("manager");await openSupplierWrite(h,true);
+  const changed={...supplier,name:"Another editor's value"};
+  supplierAck(h,status===409?{detail:"Supplier changed since you opened the form. Review the current supplier before editing again."}:null,[status===409?changed:supplierEdited]);
+  h.fixture.supplierWriteStatus=status;
+  const ui=await sendSupplier(h,supplierEditValues);
+  assert.ok(supplierPending(h));assert.equal(supplierPending(h).inFlight,false);
+  assert.match(h.context.lastMarkup,status===409?/Supplier changed since editing/:/Supplier change not confirmed/);
+  if(status!==409)assert.match(h.context.lastMarkup,/Matching values alone do not prove/i);
+  assert.doesNotMatch(h.context.lastMarkup,/data-act="newsupplier"|data-act="editsupplier:/);
+  await ui.send();assert.equal(supplierWrites(h).length,1);
+  assert.match(await h.action("editsupplier:301"),/Review supplier changes/);
+  assert.equal(supplierWrites(h).length,1);
+  h.fixture.suppliers=[{...supplier,store_id:2}];
+  await assert.rejects(h.render("Suppliers"),/supplier.*unavailable/i);
+  await assert.rejects(h.action("mg-supplier-reviewed"),/review|verif|supplier/i);
+  assert.ok(supplierPending(h));assert.equal(supplierWrites(h).length,1);
+  h.fixture.suppliers=[status===409?changed:supplierEdited];
+  const review=await h.render("Suppliers");assert.match(review,/mg-supplier-reviewed/);
+  await h.action("mg-supplier-reviewed");
+  assert.ok(!supplierPending(h));assert.equal(supplierWrites(h).length,1);
+  assert.match(h.context.lastMarkup,/data-act="newsupplier"/);
+  assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ }
+});
+
+test("supplier forms reject malformed native-bypassed inputs and detached, stale, or revoked form events",async()=>{
+ const h=await harness("manager");
+ for(const values of [
+  {...supplierCreateValues,name:"   "},{...supplierCreateValues,name:"x".repeat(501)},
+  {...supplierCreateValues,contact:"x".repeat(501)},{...supplierCreateValues,lead_days:""},
+  {...supplierCreateValues,lead_days:"1.5"},{...supplierCreateValues,lead_days:"-1"},{...supplierCreateValues,lead_days:"2147483648"},
+  {...supplierCreateValues,lead_days:"2e3"},{...supplierCreateValues,lead_days:"0x5"},{...supplierCreateValues,lead_days:" 5"}
+ ]){
+  await openSupplierWrite(h,false);await sendSupplier(h,values);
+  assert.equal(supplierWrites(h).length,0,JSON.stringify(values).slice(0,160));
+ }
+ await openSupplierWrite(h,true);await sendSupplier(h,{...supplierEditValues,active:""});
+ assert.equal(supplierWrites(h).length,0);
+ await openSupplierWrite(h,false);const detached=bindSupplierOperation(h,supplierCreateValues);detached.submitted.isConnected=false;await detached.send();
+ assert.equal(supplierWrites(h).length,0);
+ await openSupplierWrite(h,false);const stale=bindSupplierOperation(h,supplierCreateValues);await h.action("newsupplier");await stale.send();
+ assert.equal(supplierWrites(h).length,0);
+ await openSupplierWrite(h,true);const revoked=bindSupplierOperation(h,supplierEditValues);h.run('user={...user,role:"staff"};');await revoked.send();
+ assert.equal(supplierWrites(h).length,0);
+});
+
+test("supplier form cannot write after its verified store snapshot is replaced, and failed create snapshot does not expose a form",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,true);
+ const ui=bindSupplierOperation(h,supplierEditValues);
+ h.run('state.suppliers=[{...state.suppliers[0],name:"Newer snapshot"}]');
+ await ui.send();assert.equal(supplierWrites(h).length,0);
+ h.fixture.suppliers=[{...supplier,store_id:2}];
+ await assert.rejects(h.action("newsupplier"),/supplier.*unavailable/i);
+ assert.equal(supplierWrites(h).length,0);
+});
+
+test("supplier late acknowledgement cannot navigate away from another selected supplier",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.fixture.supplierWrite=()=>new Promise(resolve=>{h.fixture.releaseSupplierWrite=()=>resolve({id:304});});
+ const ui=bindSupplierOperation(h,supplierCreateValues),first=ui.send();
+ await new Promise(setImmediate);assert.equal(supplierWrites(h).length,1);
+ assert.equal(supplierPending(h).inFlight,true);
+ await ui.send();assert.equal(supplierWrites(h).length,1);
+ h.fixture.suppliers=[supplier,supplierCreated];await h.action("mg-supplier:301");
+ h.fixture.releaseSupplierWrite();await first;
+ assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
+ assert.equal(h.run("page"),"Supplier detail");assert.equal(h.run("managementState().selected"),301);
+});
+
+test("old-session supplier write or independent-read responses cannot populate replacement session or announce success",async()=>{
+ for(const held of ["Write","Read"]){
+  const h=await harness("manager");await openSupplierWrite(h,true);
+  if(held==="Write")h.fixture.supplierWrite=()=>new Promise(resolve=>{h.fixture.releaseSupplierWrite=()=>resolve(supplierEdited);});
+  else h.fixture.supplierWrite=()=>{h.fixture.suppliers=[supplierEdited];h.fixture.holdSuppliers=true;return supplierEdited;};
+  const sending=bindSupplierOperation(h,supplierEditValues).send();await new Promise(setImmediate);
+  const release=held==="Write"?h.fixture.releaseSupplierWrite:h.fixture.releaseSuppliers;
+  assert.equal(typeof release,"function");assert.equal(supplierWrites(h).length,1);
+  h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+  release();await sending;
+  assert.deepEqual(Object.keys(h.run("state")),[]);
+  assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ }
+});
+
+test("supplier same-name records may coexist; only the fresh newly acknowledged ID proves a matching create",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ const values={...supplierCreateValues,name:supplier.name},created={...supplierCreated,name:supplier.name};
+ supplierAck(h,{id:304},[supplier,created]);
+ await sendSupplier(h,values);
+ assert.equal(supplierWrites(h).length,1);assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
+ assert.equal(h.run("managementState().selected"),304);
+});
+
+test("supplier edit on legacy null contact is unavailable with an honest message and no mutation",async()=>{
+ const h=await harness("manager");h.fixture.suppliers=[{...supplier,contact:null}];
+ let markup;try{markup=await h.action("editsupplier:301");}
+ catch(err){assert.match(err.message,/supplier|contact|unavailable/i);return;}
+ assert.doesNotMatch(markup,/id="mg-supplier-form"/);
+ assert.match(markup,/contact|unavailable|cannot/i);
+ assert.equal(supplierWrites(h).length,0);
+});
+
+test("supplier create cannot claim an existing ID even when the fresh record matches the attempted fields",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ supplierAck(h,{id:301},[{...supplierCreated,id:301}]);
+ await sendSupplier(h,supplierCreateValues);
+ assert.ok(supplierPending(h));assert.equal(supplierPending(h).inFlight,false);
+ assert.equal(supplierWrites(h).length,1);assert.doesNotMatch(supplierToast(h),supplierSuccess);
+});
+
+test("unrecognized supplier PATCH conflict is uncertain, not proof that the attempted change did not write",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,true);
+ supplierAck(h,{detail:"Synthetic unexpected conflict"},[supplierEdited]);h.fixture.supplierWriteStatus=409;
+ await sendSupplier(h,supplierEditValues);
+ assert.ok(supplierPending(h));assert.equal(supplierPending(h).inFlight,false);
+ assert.match(h.context.lastMarkup,/Supplier change not confirmed/i);
+ assert.doesNotMatch(h.context.lastMarkup,/Your attempted change was not applied/i);
+ assert.doesNotMatch(supplierToast(h),supplierSuccess);
+});
+
+test("supplier form applies API-compatible whitespace normalization for editable fields",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ const values={name:"\u0085 New QA supplier <unsafe> \u0085",contact:"\u0085 New synthetic contact \u0085",lead_days:"5"};
+ supplierAck(h,{id:304},[supplier,supplierCreated]);
+ await sendSupplier(h,values);
+ assert.equal(supplierWrites(h).length,1);
+ assert.deepEqual(JSON.parse(supplierWrites(h)[0].body),supplierCreatePayload);
+ assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
+});
+
+test("supplier review cannot resolve a missing original edit target or re-used session state",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,true);
+ supplierAck(h,null,[]);
+ await sendSupplier(h,supplierEditValues);
+ assert.ok(supplierPending(h));assert.match(h.context.lastMarkup,/original supplier reference is missing/i);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="mg-supplier-reviewed"/);
+ await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
+ h.fixture.suppliers=[supplier];assert.match(await h.render("Suppliers"),/data-act="mg-supplier-reviewed"/);
+ h.run('user={...user,id:987};token="replacement-fixture-session";++renderId;');
+ const replaced=await h.render("Suppliers");
+ assert.match(replaced,/different account or store session/);
+ assert.doesNotMatch(replaced,/Submitted contact|data-act="mg-supplier-reviewed"/);
+ await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
+ assert.equal(supplierWrites(h).length,1);
 });

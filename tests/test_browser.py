@@ -4585,6 +4585,219 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(manager, "Create purchase order")
         self.expect(manager.locator(f'#procurementDraft select[name="supplier_id"] option[value="{supplier_id}"]')).to_have_text(updated)
 
+    def test_supplier_mutations_require_verified_scoped_acknowledgement(self):
+        """Real supplier writes require a matching acknowledgement and scoped read."""
+        manager = self.start_role("manager", 1024)
+        prefix = "QA-S11-" + secrets.token_hex(5)
+        name, other_name = prefix + " partner", prefix + " second partner"
+        main = manager.locator("#main")
+        warning = main.locator(".mg-write-warning")
+        headers = {"Authorization": "Bearer " + manager.evaluate("sessionStorage.getItem('agri_token')")}
+        supplier_url = self.url + "/api/v1/suppliers"
+        me = manager.request.get(self.url + "/api/v1/me", headers=headers)
+        self.assertEqual(me.status, 200)
+        store_id = me.json()["store_id"]
+        pattern = "**/api/v1/suppliers"
+        writes, receipts, supplier_reads, patches, patch_receipts = [], [], [], [], []
+        corrupt_create = [False]
+        corrupt_next_read = [False]
+        corrupt_after_patch = [True]
+        mismatched_reads = []
+
+        def clean():
+            # Remove only this test's synthetic records in the isolated DB.
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                for (sid,) in db.execute(
+                        "SELECT id FROM suppliers WHERE name LIKE ?", (prefix + "%",)).fetchall():
+                    for (pid,) in db.execute("SELECT id FROM pos WHERE supplier_id=?", (sid,)).fetchall():
+                        db.execute("DELETE FROM receipts WHERE po_id=?", (pid,))
+                        db.execute("DELETE FROM audit WHERE entity='PO' AND ref=?", (pid,))
+                        db.execute("DELETE FROM pos WHERE id=?", (pid,))
+                    db.execute("DELETE FROM audit WHERE entity='Supplier' AND ref=?", (sid,))
+                    db.execute("DELETE FROM suppliers WHERE id=?", (sid,))
+        self.addCleanup(clean)
+
+        def suppliers(route):
+            request = route.request
+            if request.method == "POST":
+                writes.append(request.post_data_json)
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                receipt = response.json()
+                receipts.append(receipt)
+                if corrupt_create[0]:
+                    # The real second supplier is committed, but the
+                    # acknowledgement identifies a known, existing supplier.
+                    route.fulfill(response=response, json={**receipt, "id": receipts[0]["id"]})
+                else:
+                    route.fulfill(response=response)
+                return
+            self.assertEqual(request.method, "GET")
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            rows = response.json()
+            self.assertTrue(all(row["store_id"] == store_id for row in rows))
+            supplier_reads.append((len(receipts), len(patch_receipts), rows))
+            if corrupt_next_read[0]:
+                corrupt_next_read[0] = False
+                mismatched_reads.append(True)
+                # Fresh scoped list is otherwise valid but the selected row
+                # contradicts the real PATCH acknowledgement.
+                rows = [{**row, "contact": prefix + " stale desk"}
+                        if row["id"] == receipts[0]["id"] else row for row in rows]
+                route.fulfill(response=response, json=rows)
+            else:
+                route.fulfill(response=response)
+
+        def open_create(label, contact):
+            self.go(manager, "Suppliers", 1024)
+            manager.get_by_role("button", name="Add supplier", exact=True).click()
+            self.ready(manager, "New supplier")
+            form = main.locator("#mg-supplier-form")
+            form.get_by_label("Supplier name").fill(label)
+            form.get_by_label("Contact details").fill(contact)
+            form.get_by_label("Lead time (days)").fill("3")
+            return form
+
+        def review(label):
+            self.ready(manager, "Suppliers")
+            self.expect(warning).to_contain_text("Supplier change not confirmed")
+            self.expect(warning).to_contain_text(label)
+            self.expect(manager.locator("#toast")).not_to_have_text(
+                re.compile(r"Supplier (created|updated)"))
+            self.expect(main.get_by_role("button", name="Add supplier", exact=True)).to_have_count(0)
+            main.get_by_role("button", name="Details for " + label, exact=True).click()
+            self.ready(manager, label)
+            self.expect(warning).to_contain_text("Supplier change not confirmed")
+            self.expect(main.get_by_role("button", name="Edit supplier", exact=True)).to_have_count(0)
+            main.get_by_role("button", name="I reviewed supplier records", exact=True).click()
+            self.ready(manager, label)
+            self.expect(warning).to_have_count(0)
+
+        manager.route(pattern, suppliers)
+        try:
+            contact = prefix + " first desk"
+            form = open_create(name, contact)
+            form.get_by_role("button", name="Create supplier", exact=True).click()
+            self.ready(manager, name)
+            self.expect(warning).to_have_count(0)
+            self.expect(main.locator(".mg-details")).to_contain_text(contact)
+            self.assertEqual(writes, [{"name": name, "contact": contact, "lead_days": 3}])
+            supplier_id = receipts[0]["id"]
+            self.assertTrue(any(n == 1 and any(row["id"] == supplier_id and row["name"] == name
+                                              for row in rows) for n, _, rows in supplier_reads))
+
+            corrupt_create[0] = True
+            form = open_create(other_name, prefix + " other desk")
+            form.get_by_role("button", name="Create supplier", exact=True).click()
+            review(other_name)
+            self.assertEqual(len(writes), 2)
+            self.assertEqual(writes[1]["name"], other_name)
+            self.assertNotEqual(receipts[0]["id"], receipts[1]["id"])
+
+            # Set up an actual draft through the scoped local API; the next
+            # two supplier edits must not alter its foreign key or quantities.
+            po_response = manager.request.post(self.url + "/api/v1/purchase-orders", headers=headers,
+                                               data={"supplier_id": supplier_id, "listing_id": 4,
+                                                     "qty": 3, "cost": 12345, "eta": "2027-04-15"})
+            self.assertEqual(po_response.status, 200)
+            po_id = po_response.json()["id"]
+            ref = f"PO-{po_id:04d}"
+
+            patch_pattern = f"**/api/v1/suppliers/{supplier_id}"
+
+            def observe_patch(route):
+                self.assertEqual(route.request.method, "PATCH")
+                patches.append(route.request.post_data_json)
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                patch_receipts.append(response.json())
+                corrupt_next_read[0] = corrupt_after_patch[0]
+                route.fulfill(response=response)
+
+            manager.route(patch_pattern, observe_patch)
+            try:
+                self.go(manager, "Suppliers", 1024)
+                main.get_by_role("button", name="Details for " + name, exact=True).click()
+                self.ready(manager, name)
+                main.get_by_role("button", name="Edit supplier", exact=True).click()
+                self.ready(manager, "Edit supplier")
+                form = main.locator("#mg-supplier-form")
+                first_edit = prefix + " updated desk"
+                form.get_by_label("Contact details").fill(first_edit)
+                form.get_by_label("Lead time (days)").fill("5")
+                form.get_by_role("button", name="Save changes", exact=True).click()
+                review(name)
+                self.assertEqual(mismatched_reads, [True])
+                self.assertEqual(patches, [{"name": name, "contact": first_edit, "lead_days": 5,
+                                            "active": 1, "expected": {"name": name, "contact": contact,
+                                                                       "lead_days": 3, "active": 1}}])
+                self.expect(main.locator(".mg-details")).to_contain_text(first_edit)
+                self.expect(main.locator("tbody tr").filter(has_text=ref)).to_have_count(1)
+
+                # Deliberately start a new edit only after review. Require
+                # both the true PATCH and the matching fresh scoped list.
+                corrupt_after_patch[0] = False
+                main.get_by_role("button", name="Edit supplier", exact=True).click()
+                self.ready(manager, "Edit supplier")
+                form = main.locator("#mg-supplier-form")
+                self.expect(form.get_by_label("Contact details")).to_have_value(first_edit)
+                final_contact = prefix + " final desk"
+                form.get_by_label("Contact details").fill(final_contact)
+                form.get_by_label("Lead time (days)").fill("6")
+                form.get_by_label("Supplier status").select_option(label="Inactive")
+                form.get_by_role("button", name="Save changes", exact=True).click()
+                self.ready(manager, name)
+                self.expect(warning).to_have_count(0)
+                self.expect(main.locator(".mg-details")).to_contain_text(final_contact)
+                self.expect(main.get_by_text("Inactive", exact=True)).to_be_visible()
+                self.expect(main.locator("tbody tr").filter(has_text=ref)).to_have_count(1)
+                self.assertEqual(len(patches), 2)
+                self.assertEqual(patches[1], {"name": name, "contact": final_contact, "lead_days": 6,
+                                              "active": 0, "expected": {"name": name, "contact": first_edit,
+                                                                         "lead_days": 5, "active": 1}})
+                self.assertTrue(any(n == 2 and any(row["id"] == supplier_id
+                                                    and row["contact"] == final_contact and row["active"] == 0
+                                                    for row in rows) for _, n, rows in supplier_reads))
+            finally:
+                manager.unroute(patch_pattern, observe_patch)
+        finally:
+            manager.unroute(pattern, suppliers)
+
+        # Check actual scoped API/DB effects, not the intercepted responses.
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute(
+                "SELECT store_id,name,contact,lead_days,active FROM suppliers WHERE id=?",
+                (supplier_id,)).fetchone(), (store_id, name, final_contact, 6, 0))
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM suppliers WHERE name IN (?,?)", (name, other_name)).fetchone()[0], 2)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM audit WHERE entity='Supplier' AND ref=? AND action='Created'",
+                (supplier_id,)).fetchone()[0], 1)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM audit WHERE entity='Supplier' AND ref=? AND action='Created'",
+                (receipts[1]["id"],)).fetchone()[0], 1)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM audit WHERE entity='Supplier' AND ref=? AND action='Updated'",
+                (supplier_id,)).fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT store_id,supplier_id,qty,cost,status FROM pos WHERE id=?",
+                                        (po_id,)).fetchone(), (store_id, supplier_id, 3, 12345, "Draft"))
+
+        self.go(manager, "Purchase orders", 1024)
+        manager.get_by_role("button", name="Create purchase order", exact=True).click()
+        self.ready(manager, "Create purchase order")
+        self.expect(main.locator(f'#procurementDraft select[name="supplier_id"] option[value="{supplier_id}"]')).to_have_count(0)
+        staff = self.start_role("staff", 768)
+        staff_headers = {"Authorization": "Bearer " + staff.evaluate("sessionStorage.getItem('agri_token')")}
+        self.assertEqual(staff.request.get(supplier_url, headers=staff_headers).status, 403)
+        # Staff can inspect the preserved PO, not supplier contact details.
+        self.go(staff, "Purchase orders", 768)
+        staff.get_by_role("button", name="View " + ref, exact=True).click()
+        self.ready(staff, ref)
+        self.expect(staff.locator(".procurement-summary")).to_contain_text(name)
+        self.expect(staff.locator("#main")).not_to_contain_text("Unit cost")
+
     def test_bi_scoped_report_and_csv_reconciliation(self):
         manager = self.start_role("manager", 1024)
         admin = self.start_role("admin", 390)
