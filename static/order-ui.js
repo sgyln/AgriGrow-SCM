@@ -42,15 +42,14 @@ function orderUIAllowed(o, operation, lineId = null) {
 }
 const orderUIPendingKey=(id,operation,lineId)=>id+":"+operation+":"+(lineId||"");
 function orderUIPendings(o) {
-  return Object.values(orderUIState().pending).filter(p=>p.orderId===Number(o.id) &&
-    orderUIPermitted(o,p.operation,p.lineId));
+  return Object.values(orderUIState().pending).filter(p=>p.orderId===Number(o.id));
 }
 function orderUIRecovery(o) {
   const pending=orderUIPendings(o);
   if(!pending.length)return "";
-  return '<section class="card ou-recovery"><h2>Unconfirmed order request</h2><p role="status">A previous request has no confirmed response. Review the current record, then retry the original request before taking another action. It cannot create a second operation with the same key.</p>'+
+  return '<section class="card ou-recovery"><h2>Unconfirmed order request</h2><p role="status">A previous request has no confirmed response. Review the current record, then retry the original request before taking another action. The same key prevents duplicate operations under the current API. Keep this tab open; recovery is in memory and is lost on reload or sign-out.</p>'+
     pending.map(p=>'<div class="lineitem"><strong>'+e(orderUIActions[p.operation])+'</strong>'+
-      (p.inFlight?'<span class="muted" role="status">Waiting for response…</span>':
+      (!orderUIPermitted(o,p.operation,p.lineId)||!orderUIIdentity(o,p.before)?'<span class="muted" role="status">Recovery unavailable: original order details do not match. Refresh and review the order.</span>':p.inFlight?'<span class="muted" role="status">Waiting for response…</span>':
        btn("Recover "+orderUIActions[p.operation].toLowerCase(),p.operation==="return"?"return:"+o.id+":"+p.lineId:"transition:"+o.id+":"+p.operation,"secondary"))+'</div>').join("")+'</section>';
 }
 function orderUITime(value) {
@@ -102,6 +101,64 @@ function orderUIValid(rows) {
     }
     return total===BigInt(o.total);
   });
+}
+// These are the immutable fields of the current order and order-line contract.
+// Payment, status, notes, timestamps and accepted-return counters may advance.
+function orderUIIdentity(a,b){
+ if(!orderUIValid([a])||!orderUIValid([b])||!["id","store_id","farmer_id","fulfillment","payment_method","contact","address","total","created"].every(k=>a[k]===b[k])||a.lines.length!==b.lines.length)return false;
+ const lines=new Map(a.lines.map(l=>[l.id,l]));
+ return b.lines.every(old=>{const l=lines.get(old.id);return !!l&&["id","order_id","listing_id","name","sku","unit","qty","price"].every(k=>l[k]===old[k]);});
+}
+const orderUINext={
+ Submitted:["Submitted","Confirmed","Ready","Completed","Cancelled"],Confirmed:["Confirmed","Ready","Completed","Cancelled"],
+ Ready:["Ready","Completed","Cancelled"],Completed:["Completed"],Cancelled:["Cancelled"]
+};
+function orderUIConsistent(o){
+ return Date.parse(o.created)<=Date.parse(o.updated)&&(o.status==="Completed"?Date.parse(o.created)<=Date.parse(o.completed_at)&&Date.parse(o.completed_at)<=Date.parse(o.updated):o.lines.every(l=>l.returned===0));
+}
+function orderUIProgress(a,b){
+ if(!orderUIIdentity(a,b)||!orderUIConsistent(a)||!orderUIConsistent(b)||!orderUINext[b.status].includes(a.status)||Date.parse(a.updated)<Date.parse(b.updated))return false;
+ if(b.status==="Completed"&&(a.completed_at!==b.completed_at||a.notes!==b.notes))return false;
+ if(b.status!=="Completed"&&a.status==="Completed"&&Date.parse(a.completed_at)<Date.parse(b.updated))return false;
+ if(a.status!=="Completed"&&a.notes!==b.notes)return false;
+ return b.lines.every(l=>a.lines.find(x=>x.id===l.id).returned>=l.returned);
+}
+// Python str.strip() is the server's nonempty-reason check. Keep the exact
+// original input (not a trimmed body) for server idempotency fingerprints.
+const orderUITrim=v=>v.replace(/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,"");
+const orderUIReasonValid=v=>typeof v==="string"&&v.length<=500&&!!orderUITrim(v);
+function orderUIRequestValid(r){
+ if(!r||!orderUIValid([r.before])||!orderUIConsistent(r.before)||r.orderId!==r.before.id||!orderUIAllowed(r.before,r.operation,r.lineId)||!r.payload||typeof r.key!=="string"||!r.key)return false;
+ if(r.operation!=="return"&&r.lineId!=null)return false;
+ const p=r.payload,keys=(...expected)=>Object.keys(p).length===expected.length&&expected.every(k=>Object.hasOwn(p,k));
+ if(r.operation==="cancel")return keys("reason")&&orderUIReasonValid(p.reason);
+ if(r.operation==="handover")return keys("notes")&&typeof p.notes==="string"&&p.notes.length<=500;
+ if(r.operation==="payment")return keys("payment_status")&&p.payment_status==="Paid";
+ if(r.operation==="return"){
+  const l=r.before.lines.find(x=>x.id===r.lineId);
+  return keys("line_id","qty","reason")&&p.line_id===r.lineId&&Number.isSafeInteger(p.qty)&&p.qty>=1&&p.qty<=2147483647&&p.qty<=l.qty-l.returned&&orderUIReasonValid(p.reason);
+ }
+ return ["confirm","prepare"].includes(r.operation)&&keys();
+}
+function orderUIAcknowledged(ack,r){
+ if(!orderUIRequestValid(r)||!orderUIProgress(ack,r.before))return false;
+ const target={confirm:"Confirmed",prepare:"Ready",handover:"Completed",cancel:"Cancelled",return:"Completed"}[r.operation];
+ if(target&&ack.status!==target)return false;
+ if(r.operation==="handover"&&(ack.notes!==r.payload.notes||Date.parse(ack.completed_at)<Date.parse(r.before.updated)||ack.lines.some(l=>l.returned!==0)))return false;
+ if(r.operation==="payment"&&ack.payment_status!=="Paid")return false;
+ if(r.operation==="return"){
+  const before=r.before.lines.find(l=>l.id===r.lineId),line=ack.lines.find(l=>l.id===r.lineId);
+  // Concurrent returns can legitimately increase the cumulative total. This
+  // API exposes no unique movement/request identifier, so the counter is
+  // corroboration of a matching acknowledgement, not standalone proof.
+  if(line.returned<before.returned+r.payload.qty)return false;
+ }
+ return true;
+}
+function orderUIVerified(ack,rows,r){
+ if(!orderUIAcknowledged(ack,r)||!orderUIValid(rows))return false;
+ const fresh=rows.find(o=>o.id===r.orderId);
+ return orderUIProgress(fresh,ack)&&(r.operation!=="payment"||fresh.payment_status==="Paid");
 }
 const orderUIMoney=price=>{
   const cents=BigInt(price);
@@ -361,11 +418,11 @@ function orderUITextarea(label, name, required = false) {
 }
 function orderUIActionScreen(o, op, lineId) {
   const p=orderUIState().pending[orderUIPendingKey(o.id,op,lineId)];
-  if(p && orderUIPermitted(o,op,lineId)){
+  if(p && orderUIPermitted(o,op,lineId)&&orderUIIdentity(o,p.before)){
     const line=o.lines.find(l=>l.id===lineId), fields=Object.entries(p.payload).filter(([name])=>name!=="line_id")
       .map(([name,value])=>'<div><dt>'+e(({qty:"Accepted quantity",reason:"Reason",notes:"Notes",payment_status:"Payment status"})[name]||name)+'</dt><dd>'+e(value||"—")+'</dd></div>').join("");
     return title("Recover "+orderUIActions[op].toLowerCase(),orderRef(o.id),btn("Back to order","order:"+o.id,"secondary"))+
-      '<section class="card ou-recovery"><h2>Original request</h2><p role="status">The earlier response was not confirmed. The status shown is the current server record, not proof of that request. Retry the exact original request with the same key.</p><dl class="ou-dl"><div><dt>Current status</dt><dd>'+pill(o.status)+'</dd></div>'+
+      '<section class="card ou-recovery"><h2>Original request</h2><p role="status">The earlier response was not confirmed. The status shown is the current server record, not proof of that request. Retry the exact original request with the same key. A rejected retry does not establish that the original request failed.</p><dl class="ou-dl"><div><dt>Current status</dt><dd>'+pill(o.status)+'</dd></div>'+
       (line?'<div><dt>Product</dt><dd>'+e(line.name)+'</dd></div>':"")+fields+'</dl><form id="ou-operation-form" class="fields"><p id="ou-operation-error" class="error" role="alert"></p><div class="actions">'+btn("Go back","order:"+o.id,"secondary")+
       '<button type="submit" '+(p.inFlight?'disabled':'')+'>'+(p.inFlight?"Waiting for response…":"Retry same request")+'</button></div></form></section>';
   }
@@ -401,10 +458,10 @@ function orderUIActionScreen(o, op, lineId) {
   } else if (op === "return") {
     const line = o.lines.find(l => Number(l.id) === lineId);
     const max = line.qty - line.returned;
-    intro = "Inspect returned items and record only the quantity accepted back into stock. Refunds and rejected-return processing are not captured.";
-    fields = field("Accepted quantity", "qty", "number", "1", "required step=1 min=1 max=" + e(max)) +
+    intro = "Inspect returned items and record only the quantity accepted back into stock. Refunds and rejected-return processing are not captured. The response contains cumulative returned quantities, not a unique return or movement reference.";
+    fields = field("Accepted quantity", "qty", "number", "1", "required step=1 min=1 max=" + e(Math.min(max,2147483647))) +
       orderUITextarea("Inspection result / reason", "reason", true) +
-      '<div class="banner" id="ou-return-preview" role="status" data-max="' + e(max) + '" data-unit="' + e(line.unit) + '"></div>';
+      '<div class="banner" id="ou-return-preview" role="status" data-max="' + e(Math.min(max,2147483647)) + '" data-unit="' + e(line.unit) + '"></div>';
     summary = `<section class="card"><h2>Return eligibility</h2><dl class="ou-dl"><div><dt>Product</dt><dd>${e(line.name)} · ${e(line.unit)}</dd></div><div><dt>Originally issued</dt><dd>${fmt(line.qty)}</dd></div><div><dt>Previously returned</dt><dd>${fmt(line.returned)}</dd></div><div><dt>Eligible quantity</dt><dd>${fmt(max)}</dd></div></dl></section>`;
   }
   return title(orderUIActions[op], orderRef(o.id), btn("Back to order","order:"+o.id,"secondary")) +
@@ -535,14 +592,19 @@ function orderBind() {
   }
   const form = document.querySelector("#ou-operation-form");
   if (!form) return;
-  const view = orderUIState();
+  const view=orderUIState(),operation=view.action,orderId=view.orderId,lineId=view.lineId;
+  const before=Array.isArray(state.orders)?state.orders.find(x=>x.id===orderId):null;
+  const boundRender=renderId,boundUser=user,boundState=state;
+  const sameSession=()=>user===boundUser&&state===boundState&&state.orderWorkspace===view;
+  const formCurrent=()=>sameSession()&&form.isConnected&&page==="Order action"&&renderId===boundRender&&view.orderId===orderId&&view.action===operation&&view.lineId===lineId&&Array.isArray(state.orders)&&state.orders.find(x=>x.id===orderId)===before;
   // Pending payloads are immutable and recovery uses a separate read-only form.
   const preview = form.querySelector("#ou-return-preview");
   if (preview) {
     const updateReturn = () => {
+      if(!formCurrent())return;
       const qty = form.elements.qty.valueAsNumber;
       const max = Number(preview.dataset.max);
-      preview.textContent = Number.isInteger(qty) && qty >= 1 && qty <= max ?
+      preview.textContent = Number.isSafeInteger(qty) && qty >= 1 && qty <= max ?
         "Stock increase: " + fmt(qty) + " " + preview.dataset.unit + " · Remaining eligible: " + fmt(max-qty) :
         "Enter a whole quantity from 1 to " + fmt(max) + ".";
     };
@@ -550,19 +612,17 @@ function orderBind() {
   }
   form.addEventListener("submit",async event => {
     event.preventDefault();
-    const operation = view.action, orderId = view.orderId, lineId = view.lineId;
-    const current = (state.orders || []).find(x => Number(x.id) === orderId);
-    const error = form.querySelector("#ou-operation-error");
-    error.textContent = "";
-    const pendingKey=orderUIPendingKey(orderId,operation,lineId);
-    const saved=view.pending[pendingKey];
+    const error=form.querySelector("#ou-operation-error"),submit=form.querySelector('[type="submit"]');
+    if(!formCurrent()||submit.disabled)return;
+    error.textContent="";
+    const pendingKey=orderUIPendingKey(orderId,operation,lineId),saved=view.pending[pendingKey];
     if(saved?.inFlight)return;
-    if(!orderUIPermitted(current,operation,lineId) ||
-       (!saved && (!orderUIAllowed(current,operation,lineId) || orderUIPendings(current).length))){
+    if(!orderUIValid(state.orders)||!orderUIPermitted(before,operation,lineId)||
+       (!saved&&(!orderUIAllowed(before,operation,lineId)||orderUIPendings(before).length))){
       error.textContent="This action is no longer available. Review the order.";return;
     }
     const values=Object.fromEntries(new FormData(form));
-    if(!saved&&operation==="handover"&&current.fulfillment==="Delivery"&&values.confirm_handover!=="yes"){
+    if(!saved&&operation==="handover"&&before.fulfillment==="Delivery"&&values.confirm_handover!=="yes"){
       error.textContent="Confirm the manual delivery handover before posting stock issue.";return;
     }
     let payload={};
@@ -570,43 +630,46 @@ function orderBind() {
     if(operation==="handover")payload={notes:values.notes||""};
     if(operation==="payment")payload={payment_status:"Paid"};
     if(operation==="return")payload={line_id:lineId,qty:Number(values.qty),reason:values.reason};
-    const request=saved||{orderId,operation,lineId,key:key(),payload};
+    const request=saved||{orderId,operation,lineId,key:key(),payload,before:{...before,lines:before.lines.map(l=>({...l}))}};
+    if(request.orderId!==orderId||request.operation!==operation||request.lineId!==lineId||!orderUIRequestValid(request)||!orderUIIdentity(before,request.before)){
+      error.textContent=saved?"The original request could not be verified. Review the current order before retrying.":"Check the action, required reason and supported quantities before submitting.";return;
+    }
     view.pending[pendingKey]=request;request.inFlight=true;
-    const requestUser=user,requestState=state;
-    const sameSession=()=>user===requestUser&&state===requestState;
-    const sameDetail=()=>sameSession()&&page==="Order detail"&&view.orderId===orderId;
-    const submit=form.querySelector('[type="submit"]'),controls=[...form.elements],label=submit.textContent;
+    const controls=[...form.elements],label=submit.textContent;
     controls.forEach(c=>c.disabled=true);submit.textContent="Saving…";
-    try {
-      await api("/orders/"+orderId+"/"+operation,"POST",request.payload,request.key);
-      delete view.pending[pendingKey];
+    const refresh=async()=>{
       if(!sameSession())return;
-      if(form.isConnected||sameDetail()){
-        page="Order detail";view.orderId=orderId;view.action=null;view.lineId=null;
-        toast(orderUIActions[operation]+" · saved");await render(true);
-      }else toast(orderUIActions[operation]+" · saved");
-    } catch(err) {
-      request.inFlight=false;
+      if(["Order detail","Order action"].includes(page)&&view.orderId===orderId){
+        page="Order detail";view.orderId=orderId;view.action=null;view.lineId=null;await render(true);
+      }else if(page==="Orders")await render(true);
+    };
+    const uncertain=async(rejected=false)=>{
+      if(!sameSession())return;
+      request.inFlight=false;request.retryRejected=rejected;
+      toast(rejected?"Order retry rejected. Original request remains unconfirmed.":"Order request not confirmed. Recover the same request.");
+      await refresh();
+    };
+    let ack;
+    try{ack=await api("/orders/"+orderId+"/"+operation,"POST",request.payload,request.key);}
+    catch(err){
       if(!sameSession())return;
       const definitive=Number.isInteger(err.status)&&err.status>=400&&err.status<500&&![408,429].includes(err.status);
-      if(definitive){
+      if(!saved&&definitive){
         delete view.pending[pendingKey];
-        if(form.isConnected && !saved && err.status===422){
-          error.textContent=err.message;controls.forEach(c=>c.disabled=false);submit.textContent=label;return;
+        if(formCurrent()&&err.status===422){
+          error.textContent="Request rejected. Check the inputs and try again.";controls.forEach(c=>c.disabled=false);submit.textContent=label;return;
         }
-        if(form.isConnected||sameDetail()){
-          page="Order detail";view.orderId=orderId;view.action=null;view.lineId=null;
-          toast("Request rejected. Review the refreshed order: "+err.message);await render(true);
-        }
-        return;
+        toast("Request rejected. Review the refreshed order.");await refresh();return;
       }
-      // A network/proxy failure or 5xx does not establish whether the write
-      // happened. Keep exactly the original request; do not enable a fresh action.
-      if(form.isConnected||sameDetail()){
-        toast("Order request not confirmed. Recover the same request.");
-        page="Order detail";view.orderId=orderId;view.action=null;view.lineId=null;
-        await render(true);
-      }
+      await uncertain(!!saved&&definitive);return;
     }
+    if(!sameSession())return;
+    if(!orderUIAcknowledged(ack,request)){await uncertain();return;}
+    let rows;
+    try{rows=await api("/orders");}catch{await uncertain();return;}
+    if(!sameSession())return;
+    if(!orderUIVerified(ack,rows,request)){await uncertain();return;}
+    delete view.pending[pendingKey];
+    toast(orderUIActions[operation]+" · acknowledged");await refresh();
   });
 }
