@@ -41,17 +41,65 @@ function mgAdjustmentAction(x,detail=false){
  const p=mgAdjustmentPending(x.id);
  return p?.inFlight?'<span class="muted" role="status">Waiting for adjustment response…</span>':btn(p?"Recover adjustment":detail?"Adjust stock":"Adjust","adjust:"+x.id,p?"secondary":"");
 }
+// The listing editor uses a complete scoped snapshot. The database makes SKU
+// unique within a store. Reject ambiguous snapshots before binding or reviewing.
+function mgListingSnapshotValid(rows){
+ return mgInventoryValid(rows)&&new Set(rows.map(x=>x.sku)).size===rows.length;
+}
+function mgListingIdentity(x,before){
+ return !!x&&!!before&&mgInventoryValid([x])&&mgInventoryValid([before])&&["id","store_id","sku","name","category","unit"].every(k=>x[k]===before[k]);
+}
+const mgListingText=v=>typeof v==="string"&&v.length<=500&&!!mgAdjustmentTrim(v);
+function mgListingPayload(values,before,rows){
+ const p=mgCatalogPrice(values.price),t=values.threshold;
+ if(p===null||!Number.isSafeInteger(p)||p<0||p>mgAdjustmentLimit||typeof t!=="string"||!/^\d{1,10}$/.test(t)||Number(t)>mgAdjustmentLimit)return null;
+ const threshold=Number(t);
+ if(before){
+  if(!["0","1"].includes(values.active)||!["sku","name","category","unit"].every(k=>values[k]===before[k]))return null;
+  return {price:p,threshold,active:Number(values.active)};
+ }
+ const fields=["name","sku","category","unit"];
+ if(!fields.every(k=>mgListingText(values[k])))return null;
+ const metadata=Object.fromEntries(fields.map(k=>[k,mgAdjustmentTrim(values[k])]));
+ if(rows.some(x=>x.sku===metadata.sku))return null;
+ return {...metadata,price:p,threshold};
+}
+function mgListingAcknowledged(ack,r){
+ if(!r||!mgInventoryValid([ack])||ack.id>mgAdjustmentLimit||ack.store_id!==r.storeId||
+   !["price","threshold"].every(k=>ack[k]===r.payload[k]))return false;
+ if(r.id!==null)return mgListingIdentity(ack,r.before)&&ack.id===r.id&&ack.active===r.payload.active;
+ // New listings start active with zero inventory. A prior ID or SKU cannot
+ // acknowledge a creation, even when its editable values happen to agree.
+ return !r.existingIds.includes(ack.id)&&!r.existingSKUs.includes(ack.sku)&&ack.active===1&&
+   ack.on_hand===0&&ack.reserved===0&&ack.available===0&&
+   ["name","sku","category","unit"].every(k=>ack[k]===r.payload[k]);
+}
+function mgListingVerified(ack,rows,r){
+ if(!mgListingAcknowledged(ack,r)||!mgListingSnapshotValid(rows))return false;
+ const fresh=rows.find(x=>x.id===ack.id);
+ // Stock can legitimately change between the write and independent read.
+ // Editable fields must still agree; a later competing edit is uncertain.
+ return mgListingIdentity(fresh,ack)&&["price","threshold","active"].every(k=>fresh[k]===ack[k]);
+}
+function mgListingReviewCurrent(r){
+ const m=managementState(),v=m.listingReviewView;
+ return manager()&&!!r&&!r.inFlight&&v?.request===r&&v.ready&&v.version===renderId&&v.page===page&&
+  v.rows===state.inventory&&(page!=="Listing detail"||v.selected===m.selected)&&mgListingSnapshotValid(v.rows);
+}
 function mgListingAction(x,detail=false){
  if(!manager())return "";
  return mgListingPending()?btn("Review listing changes","nav:Catalog","secondary"):btn(detail?"Edit listing":"Edit","edit:"+x.id);
 }
 function mgListingWarning(rows){
- const r=mgListingPending();if(!r)return "";
+ const m=managementState(),r=mgListingPending();m.listingReviewView=null;if(!r)return "";
  const match=rows.find(x=>r.id===null?x.sku===r.sku:x.id===r.id);
+ const identityMismatch=!!(r.before&&match&&!mgListingIdentity(match,r.before));
+ const ready=!r.inFlight&&!identityMismatch&&mgListingSnapshotValid(rows);
+ if(ready)m.listingReviewView={request:r,ready,version:renderId,page,selected:m.selected,rows};
  return `<section class="card fields mg-write-warning"><h2>${r.inFlight?"Listing submission in progress":"Listing change not confirmed"}</h2>
- <p role="status">${r.inFlight?"Wait for the server response before making another listing change.":"Review the current catalog before another listing change. A matching SKU or values does not prove which request changed it. Do not resubmit automatically."}</p>
- ${mgDetails([["SKU",e(r.sku)],["Submitted selling price",money(r.payload.price)],["Submitted threshold",fmt(r.payload.threshold)],["Current listing",match?e(match.name)+" · "+money(match.price)+" · "+e(match.active?"Active":"Inactive"):"No matching listing found"]])}
- <div class="actions">${match?btn("View current listing","mg-listing:"+match.id,"secondary"):""}${r.inFlight?"":btn("I reviewed the catalog","mg-listing-reviewed","secondary")}</div></section>`;
+ <p role="status">${r.inFlight?"Wait for the server response before making another listing change.":"Review the current catalog before another listing change. A matching SKU or values does not prove which request changed it. Do not resubmit automatically. Review is available only in this tab and is lost on reload or sign-out."}</p>
+ ${mgDetails([["SKU",e(r.sku)],["Submitted product",e(r.before?.name||r.payload.name||"—")],["Submitted category / unit",e((r.before?.category||r.payload.category||"—")+" / "+(r.before?.unit||r.payload.unit||"—"))],["Submitted selling price",mgCatalogMoney(r.payload.price)],["Submitted threshold",fmt(r.payload.threshold)],["Submitted status",e(r.id===null||r.payload.active===1?"Active":"Inactive")],["Current listing",match?e(match.name)+" · "+mgCatalogMoney(match.price)+" · "+e(match.active?"Active":"Inactive"):"No matching listing found"],["Current category / unit",match?e(match.category+" / "+match.unit):"—"],["Current threshold",match?fmt(match.threshold):"—"]])}
+ <div class="actions">${match?btn("View current listing","mg-listing:"+match.id,"secondary"):""}${identityMismatch?'<p class="error" role="alert">The current listing identity differs from the original. Refresh the catalog before resolving this review.</p>':""}${ready?btn("I reviewed the catalog","mg-listing-reviewed","secondary"):""}</div></section>`;
 }
 
 const mgRole=r=>({manager:"Store manager",staff:"Store staff",farmer:"Farmer",admin:"Platform admin"}[r]||r);
@@ -145,7 +193,7 @@ function mgCatalogFilters(rows,f){
 }
 async function mgInventory(){
  const current=mgReadCurrent();state.inventory=null;const rows=await api("/inventory");if(!current())return null;
- if(!mgInventoryValid(rows))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
+ if(!(page==="Catalog"?mgListingSnapshotValid(rows):mgInventoryValid(rows)))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
  state.inventory=rows;
  const catalog=page==="Catalog",alerts=page==="Stock alerts",kind=catalog?"catalog":alerts?"alerts":"inventory",f=mgFilter(kind),{visible,html,countLabel}=mgStockResults(rows,f,kind);
  if(catalog){
@@ -193,7 +241,7 @@ function mgMovementControls(f){
 }
 async function mgStockDetail(catalog=false){
  const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;m.movements=null;m.stockDetailView=null;m.ledgerView=null;const rows=await api("/inventory");if(!current())return null;
- if(!mgInventoryValid(rows))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
+ if(!(catalog?mgListingSnapshotValid(rows):mgInventoryValid(rows)))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
  state.inventory=rows;const x=mgId(rows,selected);
  if(!x)throw Error("This listing is not available in your store.");
  const actions=`<div class="actions">${catalog?mgListingAction(x,true):mgAdjustmentAction(x,true)}${btn(catalog?"View inventory":"View listing",(catalog?"mg-stock:":"mg-listing:")+x.id,"secondary")}${catalog?"":btn("Refresh inventory","reload","secondary")}</div>`;
@@ -222,11 +270,12 @@ async function mgStockDetail(catalog=false){
 }
 async function mgListingForm(){
  if(!manager())throw Error("Only a store manager can maintain listings.");
+ managementState().listingFormView=null;
  if(mgListingPending())return title("Review listing changes","Review the catalog before another listing submission.",btn("View catalog","nav:Catalog","secondary"))+'<section class="card"><p>The previous listing change is pending review.</p></section>';
- const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;m.listingOriginalActive=null;const rows=await api("/inventory");if(!current())return null;
- if(!mgInventoryValid(rows))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
- state.inventory=rows;const edit=selected!==null,x=edit?mgId(rows,selected):null;if(edit&&!x)throw Error("Listing not found.");
- m.listingOriginalActive=x?.active??null;
+ const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;const rows=await api("/inventory");if(!current())return null;
+ if(!mgListingSnapshotValid(rows))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
+ state.inventory=rows;const edit=selected!==null,x=edit?mgId(rows,selected):null;if(edit&&(!x||x.id>mgAdjustmentLimit))throw Error("Listing not found.");
+ m.listingFormView={version:renderId,id:selected,rows,before:x};
  const attr="required maxlength=500",number="required min=0 max=2147483647 step=1",locked="readonly";
  const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...rows.map(x=>x.category)])];
  return mgBack("Catalog","Catalog")+title(edit?"Edit listing":"New product listing",edit?"Update the selling price, low-stock threshold and status.":"Create an active listing for your store.")+
@@ -862,8 +911,8 @@ async function managementAction(op,val,other){
   delete managementState().supplierWrite;await render(true);return true;
  }
  if(op==="mg-listing-reviewed"){
-  if(!manager()||!["Catalog","Listing detail"].includes(page)||!mgListingPending()||mgListingPending().inFlight)throw Error("Review the catalog first.");
-  delete managementState().listingWrite;await render(true);return true;
+  if(!manager()||!["Catalog","Listing detail"].includes(page)||!mgListingReviewCurrent(mgListingPending()))throw Error("Review the catalog first.");
+  delete managementState().listingWrite;managementState().listingReviewView=null;await render(true);return true;
  }
  if(op==="mg-store-filter"){
   if(page!=="Stores"||!mgStoreCurrent()||!["all","0","1"].includes(val))return false;
@@ -951,37 +1000,59 @@ function managementBind(){
  });
  const listingForm=main.querySelector("#mg-listing-form");
  if(listingForm){
-  const m=managementState(),id=m.selected,edit=id!==null,originalActive=m.listingOriginalActive,captured=state,actor=user;
-  const same=()=>state===captured&&user===actor&&manager();
-  const activeSelect=edit?listingForm.querySelector('[name="active"]'):null,confirmation=edit&&originalActive===1?listingForm.querySelector("#mg-inactive-confirmation"):null;
+  const m=managementState(),view=m.listingFormView,id=m.selected,edit=id!==null,before=view?.before,captured=state,actor=user,storeId=user.store_id,actorId=user.id;
+  const same=()=>state===captured&&user===actor&&manager()&&user.store_id===storeId&&user.id===actorId&&state.management===m;
+  const onForm=()=>same()&&page==="Listing form"&&m.selected===id&&listingForm.isConnected&&view?.version===renderId&&m.listingFormView===view&&state.inventory===view.rows;
+  const activeSelect=edit?listingForm.querySelector('[name="active"]'):null,confirmation=edit&&before?.active===1?listingForm.querySelector("#mg-inactive-confirmation"):null;
   if(activeSelect&&confirmation){
    const box=confirmation.querySelector('[name="confirm_inactive"]');
    const sync=()=>{const needed=activeSelect.value==="0";confirmation.hidden=!needed;box.disabled=!needed;box.required=needed;if(!needed)box.checked=false;};
    activeSelect.addEventListener("change",sync);sync();
   }
   listingForm.addEventListener("submit",async ev=>{
-  ev.preventDefault();const b=listingForm.querySelector('button[type="submit"]'),err=listingForm.querySelector("[data-mg-error]");
-  if(!same()||!listingForm.isConnected||page!=="Listing form"||m.selected!==id||b.disabled||mgListingPending()||!listingForm.reportValidity()||(edit&&![0,1].includes(originalActive)))return;
-  const v=Object.fromEntries(new FormData(listingForm)),price=Math.round(Number(v.price)*100),threshold=Number(v.threshold),active=Number(v.active);
-  if(!Number.isSafeInteger(price)||price<0||price>2147483647||!Number.isSafeInteger(threshold)||threshold<0||threshold>2147483647||(edit&&!["0","1"].includes(v.active))){err.textContent="Enter valid price, threshold and listing status values.";return;}
-  if(edit&&originalActive===1&&active===0&&v.confirm_inactive!=="yes"){err.textContent="Confirm the deactivation impact before saving.";return;}
-  const payload=edit?{price,threshold,active}:{name:v.name,sku:v.sku,category:v.category,unit:v.unit,price,threshold};
-  const r={id,sku:v.sku.trim(),payload,inFlight:true};m.listingWrite=r;
-  const controls=[...listingForm.elements];controls.forEach(c=>c.disabled=true);err.textContent="";
-  try{
-   const result=await api(edit?"/listings/"+id:"/listings",edit?"PATCH":"POST",payload);if(!same())return;
+   ev.preventDefault();const b=listingForm.querySelector('button[type="submit"]'),err=listingForm.querySelector("[data-mg-error]");
+   if(!onForm()||view.id!==id||b.disabled||mgListingPending()||!mgListingSnapshotValid(view.rows)||!listingForm.reportValidity()||
+      (edit&&(!before||before.id!==id||!mgListingIdentity(mgId(view.rows,id),before))))return;
+   const v=Object.fromEntries(new FormData(listingForm)),payload=mgListingPayload(v,before,view.rows);
+   if(!payload){err.textContent="Enter valid listing details, a unique SKU for new listings, an exact PHP price and whole threshold.";return;}
+   if(edit&&before.active===1&&payload.active===0&&v.confirm_inactive!=="yes"){err.textContent="Confirm the deactivation impact before saving.";return;}
+   const r={id,storeId,sku:edit?before.sku:payload.sku,payload,before:before?{...before}:null,
+     existingIds:view.rows.map(x=>x.id),existingSKUs:view.rows.map(x=>x.sku),inFlight:true};
+   m.listingWrite=r;m.listingReviewView=null;
+   const controls=[...listingForm.elements],disabled=controls.map(c=>c.disabled);controls.forEach(c=>c.disabled=true);err.textContent="";
+   const refresh=async(uncertain=false)=>{
+    if(!same())return;
+    if(uncertain&&onForm())page="Catalog";
+    if(["Catalog","Listing detail","Listing form"].includes(page))await render(true);
+   };
+   const unconfirmed=async()=>{
+    if(!same())return;
+    r.inFlight=false;toast("Listing change not confirmed. Review the current catalog.");await refresh(true);
+   };
+   let ack;
+   try{ack=await api(edit?"/listings/"+id:"/listings",edit?"PATCH":"POST",payload);}
+   catch(ex){
+    if(!same())return;
+    if(mgWriteDefinitive(ex)){
+     delete m.listingWrite;
+     if(onForm()){err.textContent="Request rejected. Check the listing details and try again.";controls.forEach((c,i)=>c.disabled=disabled[i]);}
+     else await refresh();
+    }else await unconfirmed();
+    return;
+   }
+   if(!same())return;
+   if(!mgListingAcknowledged(ack,r)){await unconfirmed();return;}
+   let rows;
+   try{rows=await api("/inventory");}
+   catch{await unconfirmed();return;}
+   if(!same())return;
+   if(!mgListingVerified(ack,rows,r)){await unconfirmed();return;}
    delete m.listingWrite;toast(edit?"Listing updated":"Listing created");
-   if(listingForm.isConnected||page==="Listing form"){m.selected=result.id;page="Listing detail";await render(true);}
-   else if(["Catalog","Listing detail"].includes(page))await render(true);
-  }catch(ex){
-   if(!same())return;r.inFlight=false;
-   if(mgWriteDefinitive(ex)){delete m.listingWrite;if(listingForm.isConnected){err.textContent=ex.message;controls.forEach(c=>c.disabled=false);if(confirmation&&confirmation.hidden)confirmation.querySelector('[name="confirm_inactive"]').disabled=true;}else if(["Catalog","Listing form","Listing detail"].includes(page))await render(true);return;}
-   toast("Listing change not confirmed. Review the current catalog.");
-   if(listingForm.isConnected||page==="Listing form"){page="Catalog";await render(true);}
-   else if(["Catalog","Listing detail"].includes(page))await render(true);
-  }
+   if(onForm()){m.selected=ack.id;page="Listing detail";}
+   await refresh();
   });
  }
+
  const supplierForm=main.querySelector("#mg-supplier-form");
  if(supplierForm){
   const m=managementState(),id=m.selected,edit=id!==null,expected=m.supplierExpected,captured=state,actor=user;
