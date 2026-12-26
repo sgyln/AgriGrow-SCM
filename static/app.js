@@ -154,6 +154,7 @@ async function screen(ver=renderId){
 
 function poActions(p){
  if(state.procurementApprovals?.[p.id])return '<span class="muted" role="status">Waiting for approval response…</span>';
+ if(manager()&&p.status==="Draft"&&state.procurementApprovalNotices?.[p.id])return btn("Review approval","po:"+p.id,"secondary");
  if(state.procurementPendings?.[p.id])return state.procurementPendings[p.id].inFlight?'<span class="muted" role="status">Waiting for receipt response…</span>':btn("Recover receipt","receive:"+p.id,"secondary");
  return (p.status==="Draft"&&manager()?btn("Approve","approve:"+p.id):["Approved","Partial"].includes(p.status)?btn("Receive","receive:"+p.id):"");
 }

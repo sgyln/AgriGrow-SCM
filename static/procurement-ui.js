@@ -19,10 +19,14 @@ function procurementDraftWarning(rows){
  ${r.inFlight?"":btn("I reviewed the purchase orders","po-draft-reviewed","secondary")}</section>`;
 }
 function procurementSameSession(captured,userAtStart){return state===captured&&user===userAtStart&&procurementAllowed()}
+function procurementApprovalNotice(p){
+ if(!manager()||!state.procurementApprovalNotices?.[p.id])return "";
+ return `<div class="banner procurement-approval-notice" role="alert"><strong>Approval response not confirmed.</strong><p>Review the current verified status: ${e(p.status)}. It does not prove which request changed the order. ${p.status==="Draft"?"Review this order before making another approval request.":"No further approval is needed."}</p>${p.history_reconciled&&!state.procurementApprovals?.[p.id]?btn("I reviewed this order","po-approval-reviewed:"+p.id,"secondary"):""}</div>`;
+}
 function procurementReceiptNotice(p){
  const pending=state.procurementPendings?.[p.id];
  if(!pending)return "";
- return `<div class="banner" role="status">${pending.inFlight?"The receipt request is in progress. Wait for its response.":p.history_reconciled===false?"The previous receipt has no confirmed response. Its original request is retained; refresh after reconciliation to recover it.":"The previous receipt has no confirmed response. Review the current history, then recover the original request to avoid duplicate stock."}</div>`;
+ return `<div class="banner" role="status">${pending.inFlight?"The receipt request is in progress. Wait for its response.":p.history_reconciled===false?"The previous receipt has no confirmed response. Its original request is retained; refresh after reconciliation to recover it.":pending.retryRejected?"The previous receipt has no confirmed response. The retry was rejected; the original request is retained. Review the current history and contact your manager before recovering it.":"The previous receipt has no confirmed response. Review the current history, then recover the original request to avoid duplicate stock."}</div>`;
 }
 
 function procurementSummary(p,items=true){
@@ -113,6 +117,44 @@ function procurementValidDetail(p,id){
  }
  return true;
 }
+// The POST contracts return a PO snapshot, not full receipt history. Require
+// the immutable order identity and independently re-read reconciled detail.
+function procurementPOIdentity(p,before){
+ return !!p&&!!before&&procurementValidList([p])&&procurementTimestampValid(p.created)&&
+ ["id","store_id","supplier_id","listing_id","qty","eta","created"].every(k=>p[k]===before[k])&&
+ (manager()?p.cost===before.cost:!Object.hasOwn(p,"cost"));
+}
+function procurementApprovalAcknowledged(ack,before){
+ return manager()&&procurementValidDetail(before,before?.id)&&before.history_reconciled&&before.status==="Draft"&&procurementPOIdentity(ack,before)&&ack.status==="Approved"&&ack.received===0;
+}
+// Python str.strip() recognizes these whitespace characters; preserve the exact
+// submitted body for idempotency, compare metadata against server normalization.
+const procurementServerTrim=v=>v.replace(/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,"");
+function procurementReceiptPayloadValid(payload,outstanding){
+ if(!payload||!Number.isSafeInteger(outstanding)||outstanding<1||![payload.accepted,payload.rejected].every(v=>Number.isSafeInteger(v)&&v>=0&&v<=procurementDraftLimit)||
+  payload.accepted+payload.rejected<1||payload.accepted+payload.rejected>outstanding||
+  !["lot","expiry","reason"].every(k=>typeof payload[k]==="string"&&payload[k].length<=500))return false;
+ const expiry=procurementServerTrim(payload.expiry);
+ return (!expiry||procurementDateValid(expiry))&&(!payload.rejected||!!procurementServerTrim(payload.reason));
+}
+function procurementReceiptAcknowledged(ack,request){
+ const before=request?.before;
+ return !!before&&request.id===before.id&&procurementValidDetail(before,request.id)&&before.history_reconciled&&procurementOpen(before)&&
+ procurementReceiptPayloadValid(request.payload,before.outstanding)&&procurementPOIdentity(ack,before)&&["Partial","Received"].includes(ack.status)&&
+ Number.isSafeInteger(ack.receipt_id)&&ack.receipt_id>0&&ack.receipt_id>(before.receipt_history[0]?.id||0)&&
+ ack.received>=before.received+request.payload.accepted&&ack.outstanding===ack.qty-ack.received;
+}
+function procurementReceiptVerified(detail,ack,request){
+ if(!procurementReceiptAcknowledged(ack,request)||!procurementValidDetail(detail,request.id)||!detail.history_reconciled||
+  !procurementPOIdentity(detail,request.before)||!["Partial","Received"].includes(detail.status))return false;
+ const history=detail.receipt_history,byId=new Map(history.map(r=>[r.id,r])),row=byId.get(ack.receipt_id),payload=request.payload;
+ if(!row||row.accepted!==payload.accepted||row.rejected!==payload.rejected||
+  !["lot","expiry","reason"].every(k=>row[k]===procurementServerTrim(payload[k])))return false;
+ // The idempotent replay can contain an older POST snapshot. Reconcile accepted
+ // units at that receipt ID, not against today's potentially newer PO balance.
+ if(history.filter(r=>r.id<=row.id).reduce((n,r)=>n+r.accepted,0)!==ack.received)return false;
+ return request.before.receipt_history.every(old=>{const current=byId.get(old.id);return !!current&&["accepted","rejected","lot","expiry","reason","created"].every(k=>current[k]===old[k]);});
+}
 function procurementDetailUnavailable(){
  return title("Purchase order unavailable","The selected purchase order could not be verified.",btn("Back to purchase orders","nav:Purchase orders","secondary"))+
   '<section class="card fields"><div class="procurement-detail-error error" role="alert"><strong>Purchase order unavailable</strong><p>The current purchase order or receipt history could not be loaded or verified. Retry before taking any action.</p></div><div class="actions">'+btn("Retry detail","po-detail-refresh","secondary")+'</div></section>';
@@ -120,7 +162,7 @@ function procurementDetailUnavailable(){
 function procurementDetailContent(p){
  const id=p.id,reconciled=p.history_reconciled;
  return title(poRef(id),"Purchase order details and receipt history.",`<div class="actions">${btn("Refresh detail","po-detail-refresh","secondary")}${btn("Back to purchase orders","nav:Purchase orders","secondary")}</div>`)+
-  `<div class="procurement-layout">${procurementSummary(p)}<aside class="card fields"><h2>Next steps</h2><p class="muted">${!reconciled?"Review the recorded history before taking any action.":p.status==="Draft"?"Approve this purchase order before goods can be received.":p.status==="Received"?"All ordered units have been accepted.":"Accepted goods increase on-hand stock. Rejected goods remain outstanding."}</p>${procurementReceiptNotice(p)}${!reconciled?'<div class="banner" role="alert">Receipt history does not reconcile with accepted units. Contact your manager before approving or entering receipts. Any pending receipt is retained until the history can be verified.</div>':""}<div class="actions">${reconciled?poActions(p):""}${btn("View stock ledger","ledger:"+p.listing_id,"secondary")}</div></aside></div>
+  `<div class="procurement-layout">${procurementSummary(p)}<aside class="card fields"><h2>Next steps</h2><p class="muted">${!reconciled?"Review the recorded history before taking any action.":p.status==="Draft"?"Approve this purchase order before goods can be received.":p.status==="Received"?"All ordered units have been accepted.":"Accepted goods increase on-hand stock. Rejected goods remain outstanding."}</p>${procurementApprovalNotice(p)}${procurementReceiptNotice(p)}${!reconciled?'<div class="banner" role="alert">Receipt history does not reconcile with accepted units. Contact your manager before approving or entering receipts. Any pending receipt is retained until the history can be verified.</div>':""}<div class="actions">${reconciled?poActions(p):""}${btn("View stock ledger","ledger:"+p.listing_id,"secondary")}</div></aside></div>
   <section class="card fields procurement-history"><div class="sectionhead"><div><h2>Goods receipts</h2><p>Posted records from the purchase order.</p></div><div class="actions">${pill(reconciled?"Reconciled":"Unreconciled")}<span class="pill">${fmt(p.receipt_history.length)} receipts</span></div></div>${p.receipt_history.length?table(["Receipt","Posted (PHT)","Accepted","Rejected","Lot","Expiry","Notes"],p.receipt_history.map(r=>[e(procurementRef(r.id)),e(mgTime(r.created)),fmt(r.accepted),fmt(r.rejected),e(r.lot||"—"),e(r.expiry||"—"),e(r.reason||"—")])):'<div class="empty">No recorded receipts.</div>'}<p class="muted">Lot and expiry are recorded metadata; lot-level stock balances and allocation are not available.</p></section>`;
 }
 const procurementMetric=(label,count,note,filter,tone="")=>`<button type="button" class="card mg-stat procurement-shortcut ${tone}" data-act="po-list-filter:${e(filter)}" data-po-filter="${e(filter)}" aria-pressed="false"><span>${e(label)}</span><strong>${fmt(count)}</strong><small>${e(note)}</small></button>`;
@@ -181,9 +223,10 @@ async function procurementScreen(){
  try{p=await api("/purchase-orders/"+id);}catch(err){return selectedCurrent()?procurementDetailUnavailable():null;}
  if(!selectedCurrent())return null;
  if(!procurementValidDetail(p,id))return procurementDetailUnavailable();
- state.procurementRecord=p;
+ state.procurementRecord=p;state.procurementRecordVersion=requestedRender;
  if(page==="Purchase order detail"||!p.history_reconciled)return procurementDetailContent(p);
  if(page==="Purchase order approval"){
+  if(manager()&&state.procurementApprovalNotices?.[id])return procurementDetailContent(p);
   if(!manager()||p.status!=="Draft")return title(poRef(id),"This purchase order is not awaiting manager approval.",poBack(id))+procurementSummary(p);
   if(state.procurementApprovals?.[id])return title(poRef(id),"Approval request is in progress.",poBack(id))+procurementSummary(p);
   return title("Approve "+poRef(id),"Review this order before opening it for receiving.",poBack(id))+`<div class="procurement-layout">${procurementSummary(p)}<form id="procurementApprove" class="card fields"><h2>Approval</h2><p>Approving the purchase order enables authorized staff to receive goods. Approval does not change stock.</p><div class="error" role="alert" id="procurementApproveError"></div><button type="submit">Approve purchase order</button>${poBack(id)}</form></div>`;
@@ -197,7 +240,7 @@ async function procurementScreen(){
  }
  if(page==="Receipt confirmation"){
   const result=state.procurementReceiptResult;
-  if(!result||result.id!==id||!Number.isSafeInteger(result.receipt_id)||!p.receipt_history.some(r=>r.id===result.receipt_id)) return '<div class="banner" role="alert">Receipt confirmation unavailable. Review the current posted history before taking further action.</div>'+procurementDetailContent(p);
+  if(!result||result.id!==id||result.receipt_id!==result.ack?.receipt_id||!procurementReceiptVerified(p,result.ack,result)) return '<div class="banner" role="alert">Receipt confirmation unavailable. Review the current posted history before taking further action.</div>'+procurementDetailContent(p);
   return title("Goods receipt recorded","The receipt was confirmed by the server.",poBack(id))+`<section class="card fields procurement-success"><div class="procurement-success-mark" aria-hidden="true">✓</div><h2>${result.receipt_id?e(procurementRef(result.receipt_id)):"Receipt posted"}</h2><p>${e(poRef(id))} · ${e(p.product)}</p><div class="actions procurement-center">${btn("View purchase order","po:"+id)}${btn("Stock ledger","ledger:"+p.listing_id,"secondary")}</div></section>`+procurementSummary(p);
  }
  return null;
@@ -207,6 +250,12 @@ async function procurementAction(op,val){
  const id=Number(val);
  if(op==="po-detail-refresh"){if(!["Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page)||!Number.isSafeInteger(procurementId())||procurementId()<=0)throw Error("Open a purchase order to refresh.");await render(true);return true;}
  if(op==="po-draft-refresh"){if(!manager()||page!=="Purchase order draft")return false;await render(true);return true;}
+ if(op==="po-approval-reviewed"){
+  const p=state.procurementRecord;
+  if(!manager()||!["Purchase order detail","Purchase order approval"].includes(page)||procurementId()!==id||
+   state.procurementRecordVersion!==renderId||!procurementValidDetail(p,id)||!p.history_reconciled||!state.procurementApprovalNotices?.[id]||state.procurementApprovals?.[id])throw Error("Review the current purchase order first.");
+  delete state.procurementApprovalNotices[id];await procurementNav("Purchase order detail",id);return true;
+ }
  if(op==="po-draft-reviewed"){
   if(!manager()||page!=="Purchase orders"||state.procurementListVersion!==renderId||!procurementValidList(state.pos)||!state.procurementDraftNotice||state.procurementDraftNotice.inFlight)throw Error("Review the purchase order list first.");
   delete state.procurementDraftNotice;await render(true);return true;
@@ -274,43 +323,66 @@ function procurementBind(){
  const formCurrent=(form,expected)=>form.isConnected&&page===expected&&renderId===boundRender&&procurementSameSession(boundState,boundActor)&&procurementId()===boundId&&state.procurementRecord===boundRecord&&boundRecord?.history_reconciled===true;
  if(approve)approve.addEventListener("submit",async ev=>{
   ev.preventDefault();const b=approve.querySelector("button[type=submit]"),id=boundId;
-  if(!formCurrent(approve,"Purchase order approval")||b.disabled||!manager()||boundRecord.status!=="Draft"||state.procurementApprovals?.[id])return;b.disabled=true;
+  if(!formCurrent(approve,"Purchase order approval")||b.disabled||!manager()||boundRecord.status!=="Draft"||state.procurementApprovals?.[id]||state.procurementApprovalNotices?.[id])return;b.disabled=true;
   const captured=state, requestedUser=user, same=()=>procurementSameSession(captured,requestedUser);
   (captured.procurementApprovals||={})[id]=true;
   const refresh=async()=>{if(approve.isConnected||procurementPages.includes(page)&&procurementId()===id&&page!=="Purchase orders"&&page!=="Purchase order draft")await procurementNav("Purchase order detail",id);else if(page==="Purchase orders")await render(true)};
-  try{await api("/purchase-orders/"+id+"/approve","POST");if(!same())return;delete captured.procurementApprovals[id];toast("Purchase order approved");await refresh();}
-  catch(ex){if(!same())return;delete captured.procurementApprovals[id];toast(procurementDefinitive(ex)?"Approval rejected: "+ex.message:"Approval response not confirmed. Review the current purchase order status.");await refresh();}
+  const uncertain=async()=>{if(!same())return;delete captured.procurementApprovals[id];(captured.procurementApprovalNotices||={})[id]=true;toast("Approval response not confirmed. Review the current purchase order status.");await refresh();};
+  let ack;
+  try{ack=await api("/purchase-orders/"+id+"/approve","POST");}
+  catch(ex){if(!same())return;if(!procurementDefinitive(ex)){await uncertain();return;}delete captured.procurementApprovals[id];toast("Approval rejected. Review the current purchase order.");await refresh();return;}
+  if(!same())return;
+  if(!procurementApprovalAcknowledged(ack,boundRecord)){await uncertain();return;}
+  let detail;
+  try{detail=await api("/purchase-orders/"+id);}
+  catch{await uncertain();return;}
+  if(!same())return;
+  if(!procurementValidDetail(detail,id)||!detail.history_reconciled||!procurementPOIdentity(detail,boundRecord)||detail.status==="Draft"){await uncertain();return;}
+  delete captured.procurementApprovals[id];toast("Purchase order approved");await refresh();
  });
+
  const receipt=document.querySelector("#procurementReceipt");
  if(receipt){
   const id=procurementId(),p=state.procurementRecord;
   const accepted=receipt.elements.accepted,rejected=receipt.elements.rejected,reason=receipt.elements.reason;
-  const update=()=>{const a=accepted.valueAsNumber,r=rejected.valueAsNumber;reason.required=r>0;const valid=Number.isInteger(a)&&Number.isInteger(r)&&a>=0&&r>=0&&a+r>0&&a+r<=p.outstanding;
-   accepted.setCustomValidity(state.procurementPendings?.[id]||valid||!accepted.value||!rejected.value?"":"Enter a nonempty receipt within the outstanding quantity.");
-   document.querySelector("#procurementReceiptPreview").textContent=state.procurementPendings?.[id]?"Retrying the saved request. The original response may already be recorded.":valid?"Stock increase: "+fmt(a)+" · Outstanding after receipt: "+fmt(p.outstanding-a):"Enter quantities within the outstanding balance.";};
+  const values=()=>({accepted:accepted.valueAsNumber,rejected:rejected.valueAsNumber,lot:receipt.elements.lot.value,expiry:receipt.elements.expiry.value,reason:reason.value});
+  const update=()=>{const payload=values(),a=payload.accepted,r=payload.rejected;reason.required=r>0;
+   const valid=procurementReceiptPayloadValid(payload,p.outstanding);
+   accepted.setCustomValidity(state.procurementPendings?.[id]||valid||!accepted.value||!rejected.value?"":"Enter a valid nonempty receipt within the outstanding quantity, with a rejection reason when needed.");
+   document.querySelector("#procurementReceiptPreview").textContent=state.procurementPendings?.[id]?"Retrying the saved request. The original response may already be recorded.":valid?"Stock increase: "+fmt(a)+" · Outstanding after receipt: "+fmt(p.outstanding-a):Number.isSafeInteger(a)&&Number.isSafeInteger(r)&&a>=0&&r>=0&&a+r>0&&a+r<=p.outstanding?"Stock increase: "+fmt(a)+" · Outstanding after receipt: "+fmt(p.outstanding-a)+" · Complete required receipt metadata.":"Enter quantities within the outstanding balance.";};
   receipt.addEventListener("input",update);update();
   receipt.addEventListener("submit",async ev=>{
    ev.preventDefault();const b=receipt.querySelector("button[type=submit]"),err=receipt.querySelector("#procurementReceiptError");
    const captured=state, requestedUser=user, same=()=>procurementSameSession(captured,requestedUser);
    const currentPending=captured.procurementPendings?.[id];
    if(!formCurrent(receipt,"Goods receipt")||b.disabled||currentPending?.inFlight||!procurementAllowed()||(!currentPending&&!procurementOpen(p)))return;
-   const payload=currentPending?.payload||{accepted:accepted.valueAsNumber,rejected:rejected.valueAsNumber,lot:receipt.elements.lot.value,expiry:receipt.elements.expiry.value,reason:reason.value};
-   const request=currentPending||{id,payload,idem:key()};request.inFlight=true;
+   const payload=currentPending?.payload||values(),before=currentPending?.before||(!currentPending?p:null);
+   if(!before||!procurementValidDetail(before,id)||!before.history_reconciled||!procurementOpen(before)||!procurementPOIdentity(p,before)||!procurementReceiptPayloadValid(payload,before.outstanding)){err.textContent="The receipt request could not be verified. Review the current purchase order.";return;}
+   const request=currentPending||{id,payload,idem:key(),before};request.inFlight=true;delete request.retryRejected;
+   delete captured.procurementReceiptResult;
    (captured.procurementPendings||={})[id]=request;b.disabled=true;receipt.querySelector("fieldset").disabled=true;err.textContent="";
    const refresh=async()=>{if(receipt.isConnected||procurementPages.includes(page)&&procurementId()===id&&page!=="Purchase orders"&&page!=="Purchase order draft")await procurementNav("Purchase order detail",id);else if(page==="Purchase orders")await render(true)};
-   try{
-    const r=await api("/purchase-orders/"+id+"/receipts","POST",request.payload,request.idem);if(!same())return;
-    delete captured.procurementPendings[id];captured.procurementReceiptResult={...r,id};toast("Receipt recorded");
-    if(receipt.isConnected)await procurementNav("Receipt confirmation",id);else await refresh();
-   }catch(ex){
-    if(!same())return;request.inFlight=false;
-    if(procurementDefinitive(ex)){
+   const uncertain=async(rejectedRetry=false)=>{if(!same())return;request.inFlight=false;request.retryRejected=rejectedRetry;toast(rejectedRetry?"Receipt retry rejected. Original request remains unconfirmed.":"Receipt request not confirmed. Recover the same receipt.");await refresh();};
+   let ack;
+   try{ack=await api("/purchase-orders/"+id+"/receipts","POST",request.payload,request.idem);}
+   catch(ex){
+    if(!same())return;
+    if(!currentPending&&procurementDefinitive(ex)){
      delete captured.procurementPendings[id];
-     if(!currentPending&&ex.status===422&&receipt.isConnected){receipt.querySelector("fieldset").disabled=false;err.textContent=ex.message;b.textContent="Post receipt";b.disabled=false;update();return;}
-     toast("Receipt rejected: "+ex.message);
-    }else toast("Receipt request not confirmed. Recover the same receipt.");
-    await refresh();
+     if(ex.status===422&&formCurrent(receipt,"Goods receipt")){receipt.querySelector("fieldset").disabled=false;err.textContent="Receipt rejected. Correct the inputs and try again.";b.textContent="Post receipt";b.disabled=false;update();return;}
+     toast("Receipt rejected. Review the current purchase order.");await refresh();return;
+    }
+    await uncertain(!!currentPending&&procurementDefinitive(ex));return;
    }
+   if(!same())return;
+   if(!procurementReceiptAcknowledged(ack,request)){await uncertain();return;}
+   let detail;
+   try{detail=await api("/purchase-orders/"+id);}
+   catch{await uncertain();return;}
+   if(!same())return;
+   if(!procurementReceiptVerified(detail,ack,request)){await uncertain();return;}
+   delete captured.procurementPendings[id];captured.procurementReceiptResult={id,receipt_id:ack.receipt_id,payload:request.payload,before:request.before,ack};toast("Receipt recorded");
+   if(formCurrent(receipt,"Goods receipt"))await procurementNav("Receipt confirmation",id);else await refresh();
   });
  }
 }
