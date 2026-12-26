@@ -563,7 +563,7 @@ async function mgSupplierForm(){
 // A02 store directory, profile and status review share one validated snapshot.
 // Never turn malformed or stale records into activation actions or counts.
 function mgStoreSnapshotValid(rows){
- const seen=new Set(),text=x=>typeof x==="string"&&x.trim().length>0&&x.length<=500;
+ const seen=new Set(),text=x=>typeof x==="string"&&!!mgAdjustmentTrim(x)&&[...x].length<=500&&!x.includes("\0");
  return Array.isArray(rows)&&rows.every(x=>{
   if(!x||!Number.isSafeInteger(x.id)||x.id<=0||seen.has(x.id)||!text(x.name)||!text(x.location)||![0,1].includes(x.active))return false;
   seen.add(x.id);return true;
@@ -571,13 +571,14 @@ function mgStoreSnapshotValid(rows){
 }
 async function mgReadStores(current){
  if(user?.role!=="admin")throw Error("Platform administrator access is required.");
- state.stores=null;state.storeSnapshotVersion=null;
- const rows=await api("/admin/stores");if(!current())return null;
+ const scope=mgStoreScope();
+ state.stores=null;state.storeSnapshotVersion=null;state.storeDirectoryView=null;managementState().storeFormView=null;managementState().storeReviewView=null;
+ const rows=await api("/admin/stores");if(!current()||!mgStoreScopeCurrent(scope))return null;
  if(!mgStoreSnapshotValid(rows))throw Error("Store records could not be verified. Refresh to load a valid store snapshot.");
- state.stores=rows.map(({id,name,location,active})=>({id,name,location,active}));state.storeSnapshotVersion=renderId;
+ state.stores=rows.map(({id,name,location,active})=>({id,name,location,active}));state.storeSnapshotVersion=renderId;state.storeDirectoryView=mgStoreView(state.stores);
  return state.stores;
 }
-const mgStoreCurrent=()=>user?.role==="admin"&&state.storeSnapshotVersion===renderId&&mgStoreSnapshotValid(state.stores);
+const mgStoreCurrent=()=>state.storeSnapshotVersion===renderId&&mgStoreViewCurrent(state.storeDirectoryView);
 const mgStoreRows=(rows,f)=>rows.filter(x=>(mgFind(x,f.q,["name","location","id"])||String(x.id)===(f.q||"").trim().replace(/^#\s*/,""))&&(!f.status||String(x.active)===f.status)).sort((a,b)=>a.name.localeCompare(b.name)||a.id-b.id);
 const mgStoreStatus=x=>mgAdminPending("store")?btn("Review earlier change","nav:Stores","secondary"):btn(x.active===1?"Deactivate":"Activate","storestatus:"+x.id,x.active===1?"danger":"secondary",(x.active===1?"Deactivate ":"Activate ")+x.name);
 const mgStoreTable=rows=>table(["Store","Location","Status","Action"],rows.map(x=>[`<strong>${e(x.name)}</strong><div class="muted">Store #${e(x.id)}</div>`,e(x.location),mgAccountPill(x.active),`<div class="actions">${btn("Details","mg-store:"+x.id,"secondary","Details for "+x.name)}${mgStoreStatus(x)}</div>`]));
@@ -591,21 +592,21 @@ function mgStoreOverview(rows,f){
  return `<div class="mg-account-overview mg-store-overview"><div class="mg-stats" role="group" aria-label="Store summary">${mgStoreShortcut("Total stores",rows.length,"Registered workspaces","",f)}${mgStoreShortcut("Active stores",active,"Store enabled","1",f)}${mgStoreShortcut("Inactive stores",rows.length-active,"Store access disabled","0",f)}</div><p class="muted mg-account-scope">Platform-wide current snapshot · select a status card to filter stores.</p></div>`;
 }
 async function mgStores(){
- const current=mgReadCurrent(),rows=await mgReadStores(current);if(!current())return null;const f=mgFilter("stores"),{visible,html}=mgStoreResults(rows,f);
+ const current=mgReadCurrent(),rows=await mgReadStores(current);if(!current()||!rows)return null;const f=mgFilter("stores"),{visible,html}=mgStoreResults(rows,f);
  return title("Stores","Onboard and manage agricultural store workspaces.",mgAdminPending("store")?"":btn("Add store","newstore"))+mgAdminWarning("store",rows)+mgStoreOverview(rows,f)+
  `<section class="card mg-page">${mgFilterBox("stores",mgSearch("Store name or location","q",f.q)+select("Status","status",[["","All statuses"],["1","Active"],["0","Inactive"]],f.status))}${mgTableBox("stores",html,visible.length)}</section>`;
 }
 async function mgStoreDetail(){
  if(user?.role!=="admin")throw Error("Platform administrator access is required.");
  const current=mgReadCurrent(),selected=managementState().selected;state.accounts=null;
- const rows=await mgReadStores(current);if(!current())return null;const x=mgId(rows,selected);
+ const rows=await mgReadStores(current);if(!current()||!rows)return null;const x=mgId(rows,selected);
  if(!x)throw Error("Store not found.");
  let accounts=null;
  try{
   const users=await api("/admin/users");if(!current())return null;
   if(mgAccountsValid(users,rows))accounts=users.filter(a=>a.store_id===x.id);
  }catch(err){if(!current())return null;}
- if(!current())return null;
+ if(!current()||!mgStoreCurrent())return null;
  const assigned=accounts===null?`<div class="empty" role="status"><strong>Assigned accounts unavailable</strong><p>Account records could not be verified. The store profile is still available.</p>${btn("Retry assigned accounts","mg-store-accounts-retry","secondary")}</div>`:accounts.length?table(["Name","Role","Status"],accounts.map(a=>[e(a.name),e(mgRole(a.role)),mgAccountPill(a.active)])):'<div class="empty">No accounts assigned to this store.</div>';
  return mgBack("Stores","Stores")+title(x.name,"Store #"+x.id,mgStoreStatus(x))+mgAdminWarning("store",rows)+
  `<section class="card mg-page"><h2>Store profile</h2>${mgDetails([["Location",e(x.location)],["Status",mgAccountPill(x.active)],["Assigned accounts",accounts===null?"Unavailable":fmt(accounts.length)]])}</section>
@@ -690,6 +691,29 @@ const mgAdminList=kind=>kind==="store"?"Stores":user.role==="admin"?"Users":"Sta
 const mgAdminBase=kind=>kind==="store"?"/admin/stores":user.role==="admin"?"/admin/users":"/staff";
 const mgAdminDetail=kind=>kind==="store"?"Store detail":"Account detail";
 const mgAdminPending=kind=>mgAdminAllowed(kind)?managementState().adminWrites?.[kind]:null;
+// Store creation/status requests have no idempotency key. Bind verified
+// records, submitted intent and review to the current administrator/session.
+const mgStoreScope=()=>({actor:user,actorId:user.id,actorRole:user.role,actorStore:user.store_id,session:token});
+const mgStoreScopeCurrent=v=>!!v&&user?.role==="admin"&&v.actor===user&&v.actorId===user.id&&v.actorRole===user.role&&v.actorStore===user.store_id&&v.session===token;
+const mgStoreIdentity=(a,b)=>!!a&&!!b&&["id","name","location"].every(k=>a[k]===b[k]);
+const mgStoreSameRows=(a,b)=>a.length===b.length&&a.every(x=>{const old=b.find(t=>t.id===x.id);return mgStoreIdentity(x,old)&&x.active===old.active;});
+function mgStoreView(rows){
+ return {...mgStoreScope(),version:renderId,page,selected:managementState().selected,rows,baseline:rows.map(x=>({...x}))};
+}
+function mgStoreViewCurrent(v){
+ return mgStoreScopeCurrent(v)&&v.version===renderId&&v.page===page&&v.selected===managementState().selected&&v.rows===state.stores&&
+ mgStoreSnapshotValid(v.rows)&&mgStoreSnapshotValid(v.baseline)&&mgStoreSameRows(v.rows,v.baseline);
+}
+function mgStoreReviewCurrent(r){
+ const v=managementState().storeReviewView;
+ return mgStoreScopeCurrent(r)&&!r.inFlight&&v?.request===r&&mgStoreCurrent()&&mgStoreViewCurrent(v)&&
+ (page!=="Store detail"||!!mgId(v.rows,v.selected))&&(r.id===null||mgStoreIdentity(mgId(v.rows,r.id),r.before));
+}
+function mgStorePayload(values,id,before){
+ if(id!==null)return before&&before.id===id&&["0","1"].includes(values.active)&&Number(values.active)===1-before.active?{active:Number(values.active)}:null;
+ if(![values.name,values.location].every(x=>typeof x==="string"&&[...x].length<=500&&!x.includes("\0")&&!!mgAdjustmentTrim(x)))return null;
+ return {name:mgAdjustmentTrim(values.name),location:mgAdjustmentTrim(values.location)};
+}
 // Account writes are non-idempotent. Bind the form and recovery to a verified
 // account/store snapshot in this session, not to an ID from the DOM alone.
 const mgAccountScope=()=>({actor:user,actorId:user.id,actorRole:user.role,actorStore:user.store_id,session:token});
@@ -749,25 +773,33 @@ function mgAccountWarning(rows){
 }
 function mgAdminWarning(kind,rows){
  if(kind==="account")return mgAccountWarning(rows);
- const r=mgAdminPending(kind);if(!r)return "";
- const matches=r.id!==null?rows.filter(x=>x.id===r.id):kind==="store"?rows.filter(x=>x.name===r.name&&x.location===r.location):rows.filter(x=>x.email.toLowerCase()===r.email);
- const current=matches.length?matches.map(x=>"#"+e(x.id)+" · "+e(x.name)+" · "+e(x.active?"Active":"Inactive")).join("; "):"No matching record found";
- const submitted=r.id!==null?e(r.name)+" (#"+e(r.id)+") · "+(r.active?"Activate":"Deactivate"):kind==="store"?e(r.name)+" · "+e(r.location):e(r.email)+" · "+e(mgRole(r.role))+(r.store_id?" · Store #"+e(r.store_id):"");
- return '<section class="card fields mg-write-warning"><h2>'+(r.inFlight?"Administration request in progress":"Administration change not confirmed")+'</h2><p role="status">'+(r.inFlight?"Wait for the server response before making another change.":"Review the refreshed records before another change. A matching record or status is not proof that the earlier request succeeded. Do not submit it again automatically.")+'</p>'+mgDetails([["Submitted change",submitted],["Current records",current]])+
- '<div class="actions">'+(matches.length===1?btn("View matching record",(kind==="store"?"mg-store:":"mg-account:")+matches[0].id,"secondary"):"")+(r.inFlight?"":btn("I reviewed the records","mg-admin-reviewed:"+kind,"secondary"))+'</div></section>';
+ if(kind!=="store")return "";
+ const m=managementState(),r=mgAdminPending("store");m.storeReviewView=null;if(!r)return "";
+ if(!mgStoreScopeCurrent(r))return mgNotice("Store recovery belongs to a different administrator session. Sign in again before editing.");
+ const matches=rows.filter(x=>r.id!==null?x.id===r.id:x.id===r.ackId||x.name===r.name&&x.location===r.location);
+ const ready=!r.inFlight&&rows===state.stores&&mgStoreCurrent()&&(r.id===null||mgStoreIdentity(matches[0],r.before));
+ if(ready)m.storeReviewView={...mgStoreView(rows),request:r};
+ const current=matches.length?matches.map(x=>"#"+e(x.id)+" · "+e(x.name)+" · "+e(x.active?"Active":"Inactive")+" · "+e(x.location)).join("; "):"No matching record found";
+ const submitted=r.id!==null?e(r.name)+" (#"+e(r.id)+") · "+(r.active?"Activate":"Deactivate"):e(r.name)+" · "+e(r.location);
+ return '<section class="card fields mg-write-warning"><h2>'+(r.inFlight?"Administration request in progress":"Administration change not confirmed")+'</h2><p role="status">'+(r.inFlight?"Wait for the server response before making another change.":"Review the refreshed records before another change. A matching record or status is not proof that the earlier request succeeded. Do not submit it again automatically. Review is available in this tab only and is lost on reload or sign-out.")+'</p>'+mgDetails([["Submitted change",submitted],["Current records",current]])+
+ (r.id!==null&&!r.inFlight&&!ready?'<p class="error" role="alert">The original store identity is missing from the verified scope. Refresh before resolving this review.</p>':r.id===null&&!r.inFlight?'<p class="muted">Store names and locations need not be unique. Matching records alone do not prove a new store was created.</p>':"")+'<div class="actions">'+(matches.length===1?btn("View matching record","mg-store:"+matches[0].id,"secondary"):"")+(ready?btn("I reviewed the records","mg-admin-reviewed:store","secondary"):"")+'</div></section>';
 }
 async function mgAdminForm(kind,status=false){
  if(!mgAdminAllowed(kind))throw Error("Administration access is required.");
  if(kind==="account"){managementState().accountFormView=null;managementState().accountReviewView=null;}
+ else{managementState().storeFormView=null;managementState().storeReviewView=null;}
  if(mgAdminPending(kind))return title("Review earlier change","Review current records before another administration request.",btn("View records","nav:"+mgAdminList(kind),"secondary"));
  const current=mgReadCurrent(),id=managementState().selected,isAdmin=user.role==="admin",base=mgAdminBase(kind);
  const snapshot=kind==="account"?await mgReadAccounts(current):null;if(!current())return null;
- const rows=kind==="account"?snapshot.rows:await mgReadStores(current);if(!current())return null;
+ const rows=kind==="account"?snapshot.rows:await mgReadStores(current);if(!current()||!rows)return null;
  const x=status?mgId(rows,id):null;if(status&&(!x||kind==="account"&&!mgAccountCanManage(x)))throw Error("This record cannot be managed by your account.");
  const storeOptions=kind==="account"&&!status&&isAdmin?snapshot.stores.filter(s=>s.active===1):[];if(!current())return null;
  if(kind==="account"){
   if(status&&(!mgAccountId(x.id)||x.id>mgAdjustmentLimit))throw Error("This account reference cannot be managed.");
   managementState().accountFormView={...mgAccountView(rows,snapshot.stores),id:status?x.id:null,before:x?{...x}:null};
+ }else{
+  if(status&&(!Number.isSafeInteger(x.id)||x.id>mgAdjustmentLimit||x.id!==id))throw Error("This store reference cannot be managed.");
+  managementState().storeFormView={...mgStoreView(rows),id:status?x.id:null,before:x?{...x}:null};
  }
  let fields,heading,description,submit;
  if(status){
@@ -790,22 +822,69 @@ async function mgAdminAction(op,val){
  if(!kind)return false;
  if(!mgAdminAllowed(kind))throw Error("Administration access is required.");
  if(op==="mg-admin-reviewed"){
-  const r=mgAdminPending(kind);if(!r||r.inFlight||![mgAdminList(kind),mgAdminDetail(kind)].includes(page)||(kind==="account"&&!mgAccountReviewCurrent(r))||(kind==="store"&&(!mgStoreCurrent()||page==="Store detail"&&!mgId(state.stores,managementState().selected))))throw Error("Review the current records first.");
-  delete managementState().adminWrites[kind];if(kind==="account")managementState().accountReviewView=null;await render(true);return true;
+  const r=mgAdminPending(kind);if(!r||r.inFlight||![mgAdminList(kind),mgAdminDetail(kind)].includes(page)||(kind==="account"&&!mgAccountReviewCurrent(r))||(kind==="store"&&!mgStoreReviewCurrent(r)))throw Error("Review the current records first.");
+  delete managementState().adminWrites[kind];if(kind==="account")managementState().accountReviewView=null;else managementState().storeReviewView=null;await render(true);return true;
  }
  if(mgAdminPending(kind)){page=mgAdminList(kind);await render(true);return true;}
  const status=op.endsWith("status"),id=status?Number(val):null;
  if(status&&(!Number.isSafeInteger(id)||id<=0))throw Error("Record not found.");
  managementState().selected=id;page=(kind==="store"?"Store":"Account")+(status?" status":" form");if(dialog.open)dialog.close();await render(true);return true;
 }
-function mgStoreWriteResultValid(result,id,payload,previousRows){
- if(!result||!Number.isSafeInteger(result.id)||result.id<=0||!payload||!mgStoreSnapshotValid(previousRows))return false;
- return id===null?!previousRows.some(x=>x.id===result.id):previousRows.some(x=>x.id===id)&&[0,1].includes(payload.active)&&result.id===id&&result.active===payload.active;
+function mgStoreWriteResultValid(result,r){
+ if(!result||typeof result!=="object"||Array.isArray(result)||!Number.isSafeInteger(result.id)||result.id<=0||result.id>mgAdjustmentLimit)return false;
+ return r.id===null?Object.keys(result).length===1&&!r.existingIds.includes(result.id):
+ Object.keys(result).length===2&&result.id===r.id&&result.active===r.active;
 }
-function mgStoreWriteReconciled(rows,result,id,payload,previous){
- if(!mgStoreSnapshotValid(rows))return false;
+function mgStoreWriteReconciled(rows,result,r){
+ if(!mgStoreWriteResultValid(result,r)||!mgStoreSnapshotValid(rows))return false;
  const x=rows.find(x=>x.id===result.id);
- return !!x&&(id===null?x.name===payload.name&&x.location===payload.location&&x.active===1:x.id===id&&x.name===previous.name&&x.location===previous.location&&x.active===payload.active);
+ return !!x&&(r.id===null?x.name===r.name&&x.location===r.location&&x.active===1:mgStoreIdentity(x,r.before)&&x.active===r.active);
+}
+function mgBindStoreForm(f,id,currentForm){
+ const m=managementState(),view=m.storeFormView;
+ f.addEventListener("submit",async ev=>{
+  ev.preventDefault();const b=f.querySelector('button[type="submit"]'),err=f.querySelector("[data-mg-error]");
+  if(!currentForm()||!f.isConnected||!mgAdminAllowed("store")||b.disabled||mgAdminPending("store")||!f.reportValidity())return;
+  if(m.storeFormView!==view||!mgStoreCurrent()||!mgStoreViewCurrent(view)||view.id!==id||view.selected!==id||page!==(id===null?"Store form":"Store status")){
+   err.textContent="Refresh the store records before continuing.";return;
+  }
+  const payload=mgStorePayload(Object.fromEntries(new FormData(f)),id,view.before);
+  if(!payload){err.textContent="Enter valid store details or review the requested status.";return;}
+  const captured=state,scope=mgStoreScope(),r={...scope,id,inFlight:true,existingIds:view.baseline.map(x=>x.id),...(id===null?payload:{name:view.before.name,location:view.before.location,before:{...view.before},active:payload.active})};
+  const controls=[...f.elements],original=controls.map(c=>c.disabled);
+  const same=()=>state===captured&&mgStoreScopeCurrent(r)&&mgAdminPending("store")===r;
+  const onForm=()=>currentForm()&&f.isConnected&&m.selected===id,related=()=>["Stores","Store detail"].includes(page);
+  (m.adminWrites||={}).store=r;controls.forEach(c=>c.disabled=true);err.textContent="";
+  let result,writeFailure;
+  try{result=await api("/admin/stores"+(id===null?"":"/"+id),id===null?"POST":"PATCH",payload);}
+  catch(ex){writeFailure=ex;}
+  if(!same())return;
+  // Only a known rejection of the original write releases the lock. A fresh
+  // directory read error, including 4xx, cannot establish non-commit.
+  if(writeFailure&&[400,403,404,409,422].includes(writeFailure.status)){
+   r.inFlight=false;delete m.adminWrites.store;
+   if(onForm()){err.textContent="The server rejected this store change. Check the current details and try again.";controls.forEach((c,i)=>c.disabled=original[i]);}
+   else if(related())await render(true);
+   return;
+  }
+  let verified=false;
+  if(!writeFailure&&mgStoreWriteResultValid(result,r)){
+   r.ackId=result.id;
+   try{
+    const rows=await api("/admin/stores");if(!same())return;
+    verified=mgStoreWriteReconciled(rows,result,r);
+   }catch{if(!same())return;}
+  }
+  if(!same())return;
+  r.inFlight=false;
+  if(verified){
+   delete m.adminWrites.store;toast("Administration change saved");
+   if(onForm()){m.selected=result.id;page="Store detail";await render(true);}else if(related())await render(true);
+  }else{
+   toast("Administration change not confirmed. Review the current records.");
+   if(onForm()){page="Stores";await render(true);}else if(related())await render(true);
+  }
+ });
 }
 function mgBindAccountForm(f,id,currentForm){
  const m=managementState(),view=m.accountFormView;
@@ -865,42 +944,8 @@ function mgAdminBind(main){
   const update=()=>{const needs=["manager","staff"].includes(role.value);store.disabled=!needs;store.required=needs;store.closest("label").hidden=!needs;if(!needs)store.value="";};
   role.addEventListener("change",update);update();
  }
- if(kind==="account"){mgBindAccountForm(f,id,currentForm);return;}
- f.addEventListener("submit",async ev=>{
-  ev.preventDefault();const b=f.querySelector('button[type="submit"]'),err=f.querySelector("[data-mg-error]");
-  if(!currentForm()||!f.isConnected||!mgAdminAllowed(kind)||b.disabled||mgAdminPending(kind)||!f.reportValidity())return;
-  if(kind==="store"&&(!mgStoreCurrent()||managementState().selected!==id)){err.textContent="Refresh the store records before continuing.";return;}
-  const v=Object.fromEntries(new FormData(f)),base=mgAdminBase(kind),x=id===null?null:mgId(kind==="store"?state.stores:state.accounts,id);
-  if(id!==null&&(!x||kind==="account"&&!mgAccountCanManage(x))){err.textContent="This record cannot be managed by your account.";return;}
-  const payload=id!==null?{active:Number(v.active)}:kind==="store"?{name:v.name.trim(),location:v.location.trim()}:user.role==="admin"?{name:v.name.trim(),email:v.email.trim().toLowerCase(),password:v.password,role:v.role,store_id:v.store_id?Number(v.store_id):null}:{name:v.name.trim(),email:v.email.trim().toLowerCase(),password:v.password};
-  if(kind==="store"&&(id!==null?(!["0","1"].includes(v.active)||payload.active!==1-x.active):![payload.name,payload.location].every(t=>t.length>0&&t.length<=500))){err.textContent="Enter valid store details or review the requested status.";return;}
-  const previousRows=kind==="store"?state.stores:null;
-  const r=id!==null?{id,name:x.name,active:payload.active,inFlight:true}:kind==="store"?{id,name:payload.name,location:payload.location,inFlight:true}:{id,email:payload.email,role:payload.role||"staff",store_id:payload.store_id||user.store_id,inFlight:true};
-  const captured=state,actor=user,m=managementState(),same=()=>state===captured&&user===actor&&mgAdminAllowed(kind),controls=[...f.elements],original=controls.map(c=>c.disabled);
-  (m.adminWrites||={})[kind]=r;controls.forEach(c=>c.disabled=true);err.textContent="";
-  // Credentials are required only by the request; do not retain them in
-  // the form or in any current-tab recovery object.
-  if(f.elements.password){f.elements.password.value="";delete v.password;}
-  const onForm=()=>f.isConnected,related=()=>[mgAdminList(kind),mgAdminDetail(kind)].includes(page);
-  try{
-   const result=await api(base+(id===null?"":"/"+id),id===null?"POST":"PATCH",payload);if(!same())return;
-   if(kind==="store"){
-    if(!mgStoreWriteResultValid(result,id,payload,previousRows))throw Error("Store change acknowledgment could not be verified.");
-    // A successful POST/PATCH may already have committed. Any follow-up read
-    // failure (including 4xx) must preserve uncertain-write review.
-    let verified;try{verified=await api("/admin/stores");}catch(ex){throw Error("Store change could not be reconciled.");}
-    if(!same())return;
-    if(!mgStoreWriteReconciled(verified,result,id,payload,x))throw Error("Store change could not be reconciled.");
-   }
-   delete m.adminWrites[kind];toast("Administration change saved");
-   if(onForm()){m.selected=result.id;page=mgAdminDetail(kind);await render(true);}else if(related())await render(true);
-  }catch(ex){
-   if(!same())return;r.inFlight=false;
-   if(mgWriteDefinitive(ex)){delete m.adminWrites[kind];if(onForm()){err.textContent=ex.message;controls.forEach((c,i)=>c.disabled=original[i]);}else if(related())await render(true);return;}
-   toast("Administration change not confirmed. Review the current records.");
-   if(onForm()){page=mgAdminList(kind);await render(true);}else if(related())await render(true);
-  }finally{if("password" in payload)delete payload.password;}
- });
+ if(kind==="account")mgBindAccountForm(f,id,currentForm);
+ else if(kind==="store")mgBindStoreForm(f,id,currentForm);
 }
 const mgAuditKeys=["q","entity","action","store_id","start","end"];
 const mgAuditDefault=()=>Object.fromEntries(mgAuditKeys.map(k=>[k,""]));
