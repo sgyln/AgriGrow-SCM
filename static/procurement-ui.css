@@ -55,3 +55,10 @@
 .procurement-history .tablebox{border:1px solid var(--border);border-radius:9px}
 .procurement-history .tablebox table{min-width:760px}
 .procurement-history td{overflow-wrap:anywhere}
+
+/* Draft options and exact large totals must fit narrow workspaces. */
+#procurementDraft,.procurement-preview,.procurement-draft-error,.procurement-draft-empty{min-width:0;overflow-wrap:anywhere}
+#procurementDraft select{min-width:0;width:100%}
+#procurementDraftPreview .lineitem{min-width:0;flex-wrap:wrap;gap:8px}
+#procurementDraftPreview .lineitem>*{min-width:0;max-width:100%;overflow-wrap:anywhere}
+#procurementDraftPreview .lineitem h2{font-variant-numeric:tabular-nums}
