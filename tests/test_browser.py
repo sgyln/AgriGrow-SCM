@@ -4969,7 +4969,7 @@ class BrowserAcceptance(unittest.TestCase):
         # explicit click may retry the same verified applied report.
         pattern = "**/api/v1/reports/export/orders?*"
         downloads = []
-        manager.on("download", downloads.append)
+        manager.on("download", lambda download: downloads.append(download))
 
         def failed(route):
             route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic export failure"}')
