@@ -49,7 +49,7 @@ const biReportReady=()=>page==="Reports"&&["manager","admin"].includes(user?.rol
 const biExportBusy=()=>!!state.biExportRequest;
 const biExportNote="CSV exports use applied filters, not unsubmitted edits, and fetch current server data.";
 function biSetExportBusy(busy){
- for(const op of ["export","bi-movements-export"]){
+ for(const op of ["export","bi-movements-export","bi-orders-export"]){
   const button=document.querySelector('[data-act="'+op+'"]');
   if(button)button.disabled=busy;
  }
@@ -138,12 +138,24 @@ function biSalesPanel(r){
   <p class="bi-note">Returns reduce the original completion-date total; this is not cash collected or an accounting statement. Export sales CSV requests the latest daily source rows using the applied filters. Refresh the report before comparing if transactions have changed.</p>
  </section>`;
 }
+// The CSV is fetched freshly from the existing authorized report scope, not
+// synthesized from the chart rows. Keep its action tied to a verified view.
+const biReportIdentity=()=>({actor:user,id:user?.id,role:user?.role,store:user?.store_id,session:token});
+const biReportIdentityCurrent=v=>!!v&&v.actor===user&&v.id===user?.id&&v.role===user?.role&&v.store===user?.store_id&&v.session===token;
+function biOrderExportReady(r=state.report){
+ const view=state.biOrderExportView;
+ return biReportReady()&&biSections()==="orders"&&!!view&&biReportIdentityCurrent(view)&&view.version===renderId&&view.report===r&&r===state.report&&biSameFilters(view.filters,state.filters)&&biReportCore(r,state.filters);
+}
 function biOrderPanel(r,compact=false){
  const orders=biArray(r.orders), total=biSum(orders,"count");
+ const queue=!compact&&biActions()?btn("Open order queue","nav:Orders","secondary"):"";
+ const exportButton=!compact&&biOrderExportReady(r)?'<button type="button" class="secondary" data-act="bi-orders-export" '+(biExportBusy()?"disabled":"")+'>Export orders CSV</button>':"";
+ const actions=queue||exportButton?'<div class="actions">'+queue+exportButton+'</div>':"";
  const list=orders.map(x=>`<div class="bi-status-row"><div>${pill(x.status)}<strong>${fmt(x.count)} <small>· ${biPercent(x.count,total)}</small></strong></div><div class="bi-bar-track"><div class="bi-bar-fill" style="--bi-size:${biPct(x.count,total)}%"></div></div></div>`).join("");
  return `<section class="card">
-  ${biHead("Orders by current status","Orders created within selected UTC dates.",compact?"":biActions()?btn("Open order queue","nav:Orders","secondary"):"")}
+  ${biHead("Orders by current status","Orders created within selected UTC dates.",actions)}
   ${orders.length?`<div class="bi-status-list">${list}</div><p class="bi-note">Denominator: ${fmt(total)} matching orders. A category filter includes an order once if any order line matches.</p>`:biEmpty("No matching orders","No order records match the selected dates and category.")}
+  ${exportButton?'<p class="bi-note">CSV contains current status and matching order counts only, using applied filters and freshly fetched server data.</p>':""}
   ${!compact&&orders.length?`<details class="bi-details"><summary>Order status source totals</summary>${table(["Current status","Order count","Share of matching orders"],orders.map(x=>[pill(x.status),fmt(x.count),biPercent(x.count,total)]))}</details>`:""}
  </section>`;
 }
@@ -356,8 +368,8 @@ function biAdminOverview(r,f,stores,health){
 }
 async function biScreen(){
  if(!user||!["manager","admin","staff"].includes(user.role)||!["Reports","Overview"].includes(page))return null;
- const currentPage=page,currentState=state,currentUser=user,version=renderId;
- const current=()=>currentState===state&&currentUser===user&&page===currentPage&&renderId===version;
+ const currentPage=page,currentState=state,currentUser=user,version=renderId,identity=biReportIdentity();
+ const current=()=>currentState===state&&biReportIdentityCurrent(identity)&&page===currentPage&&renderId===version;
  if(currentUser.role==="staff"){
   if(currentPage!=="Overview")return null;
   // Staff receive only existing store-scoped operational endpoints, never
@@ -387,10 +399,12 @@ async function biScreen(){
  if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
  if(!biReportCore(report,filters))throw Error("The report response contains invalid or unreconciled totals. Refresh to try again.");
  state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
+ state.biOrderExportView={...identity,report,version,filters:{...filters}};
  return biReportView(report,filters,stores);
 }
 function biSwitchTab(val){
  if(!biReportReady())return false;
+ if(biSections()!==val)state.biSectionVersion=(state.biSectionVersion||0)+1;
  state.biTab=val;
  const panel=document.querySelector("#biBreakdown");
  if(!panel)return false;
@@ -400,20 +414,23 @@ function biSwitchTab(val){
 }
 async function biExport(kind="sales"){
  if(!biReportReady())throw Error("Open a current authorized report before exporting.");
- if(!["sales","movements"].includes(kind))throw Error("Unknown CSV export.");
+ if(!["sales","movements","orders"].includes(kind))throw Error("Unknown CSV export.");
  if(biExportBusy())return;
  if(kind==="movements"&&biMovementRows(state.report)===null)throw Error("Refresh a report with valid movement data before exporting.");
- const label=kind==="movements"?"Movements":"Sales",path=kind==="movements"?"/api/v1/reports/export/movements":"/api/v1/reports/export";
+ if(kind==="orders"&&!biOrderExportReady())throw Error("Open the current verified Orders report before exporting.");
+ const label={sales:"Sales",movements:"Movements",orders:"Orders"}[kind],path="/api/v1/reports/export"+(kind==="sales"?"":"/"+kind);
  const filename="agrigrow-"+kind+".csv";
- const captured=state,actor=user,requestToken=token,report=state.report,version=renderId,filters={...state.filters};
+ const captured=state,requestToken=token,report=state.report,version=renderId,filters={...state.filters};
+ const identity=biReportIdentity(),sectionVersion=state.biSectionVersion;
  const req={version,kind};state.biExportRequest=req;
- const current=()=>state===captured&&user===actor&&token===requestToken&&biReportReady()&&renderId===version&&state.report===report&&biSameFilters(state.filters,filters);
+ const sameSession=()=>state===captured&&biReportIdentityCurrent(identity);
+ const current=()=>sameSession()&&biReportReady()&&renderId===version&&state.report===report&&biSameFilters(state.filters,filters)&&(kind!=="orders"||(biOrderExportReady(report)&&sectionVersion===state.biSectionVersion));
  const message=msg=>{if(current()){const n=document.querySelector("#biExportStatus");if(n)n.textContent=msg;}};
  biSetExportBusy(true);
  message("Preparing "+label.toLowerCase()+" CSV for the applied filters…");
  try{
   const res=await fetch(path+"?"+new URLSearchParams(filters),{headers:{Authorization:"Bearer "+requestToken}});
-  if(state!==captured||user!==actor||token!==requestToken)return;
+  if(!sameSession())return;
   if(res.status===401){clearSession();if(dialog.open)dialog.close();login();return;}
   if(!current())return;
   if(!res.ok)throw Error("CSV export failed. Try again after refreshing the report.");
@@ -434,9 +451,9 @@ async function biExport(kind="sales"){
  }
 }
 async function biAction(op,val,other){
- if(!["bi-open","bi-tab","bi-range","export","bi-movements-export"].includes(op))return false;
+ if(!["bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
- if(op==="export"||op==="bi-movements-export"){await biExport(op==="bi-movements-export"?"movements":"sales");return true;}
+ if(["export","bi-movements-export","bi-orders-export"].includes(op)){await biExport(op==="export"?"sales":op==="bi-orders-export"?"orders":"movements");return true;}
  if(op==="bi-open"||op==="bi-tab"){
   if(!biTabs.some(([id])=>id===val))throw Error("Unknown report section.");
   if(page==="Reports"&&biSwitchTab(val))return true;
