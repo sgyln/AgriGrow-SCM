@@ -1327,6 +1327,226 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(staff.get_by_role("button", name="Edit listing", exact=True)).to_have_count(0)
         self.expect(staff.get_by_role("button", name="Adjust stock", exact=True)).to_have_count(0)
 
+    def test_listing_mutations_require_verified_scoped_acknowledgement(self):
+        # Real requests hit only the disposable loopback app. Interception
+        # changes responses, not the backend transaction, so false success,
+        # duplicate submissions and preservation of stock are observable.
+        prefix = "QA-S03-" + secrets.token_hex(4)
+        sku, other_sku = prefix + "-A", prefix + "-B"
+        name, other_name = prefix + " product", prefix + " second product"
+        manager = self.start_role("manager", 1024)
+        main = manager.locator("#main")
+        warning = manager.locator(".mg-write-warning")
+        inventory_pattern, create_pattern = "**/api/v1/inventory", "**/api/v1/listings"
+        writes, receipts, fresh_reads = [], [], []
+        alter_create = [False]
+
+        def clean():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                for (listing_id,) in db.execute(
+                        "SELECT id FROM listings WHERE sku LIKE ?", (prefix + "-%",)).fetchall():
+                    db.execute("DELETE FROM movements WHERE listing_id=?", (listing_id,))
+                    db.execute("DELETE FROM audit WHERE entity='Listing' AND ref=?", (listing_id,))
+                    db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+        self.addCleanup(clean)
+
+        def observe_create(route):
+            request = route.request
+            self.assertEqual(request.method, "POST")
+            writes.append((request.method, request.post_data_json))
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            actual = response.json()
+            receipts.append(actual)
+            if alter_create[0]:
+                # The write really succeeded, but this acknowledgement does
+                # not match the requested selling price.
+                route.fulfill(response=response, json={**actual, "price": actual["price"] + 1})
+            else:
+                route.fulfill(response=response)
+
+        def observe_inventory(route):
+            self.assertEqual(route.request.method, "GET")
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            fresh_reads.append((len(receipts), response.json()))
+            route.fulfill(response=response)
+
+        def fill_form(product_name, product_sku, price, threshold):
+            form = manager.locator("#mg-listing-form")
+            form.get_by_label("Product name").fill(product_name)
+            form.get_by_label("SKU", exact=True).fill(product_sku)
+            form.locator('select[name="category"]').select_option(label="Tools")
+            form.get_by_label("Unit / pack").fill("piece")
+            form.get_by_label("Selling price (PHP)").fill(price)
+            form.get_by_label("Low-stock threshold").fill(threshold)
+            return form
+
+        def open_create(product_name, product_sku):
+            self.go(manager, "Catalog", 1024)
+            manager.get_by_role("button", name="Add listing", exact=True).click()
+            self.ready(manager, "New product listing")
+            return fill_form(product_name, product_sku, "123.45", "4")
+
+        def deliberate_review(product_name):
+            self.ready(manager, "Product catalog")
+            self.expect(warning).to_contain_text("Listing change not confirmed")
+            self.expect(manager.get_by_role("button", name="Add listing", exact=True)).to_have_count(0)
+            manager.get_by_role("button", name="View current listing", exact=True).click()
+            self.ready(manager, product_name)
+            self.expect(warning).to_contain_text("Listing change not confirmed")
+            self.expect(manager.get_by_role("button", name="Edit listing", exact=True)).to_have_count(0)
+            manager.get_by_role("button", name="I reviewed the catalog", exact=True).click()
+            self.ready(manager, product_name)
+            self.expect(warning).to_have_count(0)
+
+        manager.route(create_pattern, observe_create)
+        manager.route(inventory_pattern, observe_inventory)
+        try:
+            form = open_create(name, sku)
+            form.get_by_role("button", name="Create listing", exact=True).click()
+            self.ready(manager, name)
+            self.expect(warning).to_have_count(0)
+            self.expect(manager.locator(".mg-details")).to_contain_text("123.45")
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(writes[0], ("POST", {"name": name, "sku": sku,
+                                                 "category": "Tools", "unit": "piece",
+                                                 "price": 12345, "threshold": 4}))
+            listing_id = receipts[0]["id"]
+            self.assertTrue(any(n == 1 and any(r["id"] == listing_id for r in rows)
+                                for n, rows in fresh_reads))
+
+            # A successful POST with a contradictory acknowledgement is not
+            # a confirmed creation even when the subsequent catalog matches.
+            alter_create[0] = True
+            form = open_create(other_name, other_sku)
+            form.get_by_role("button", name="Create listing", exact=True).click()
+            deliberate_review(other_name)
+            self.assertEqual(len(writes), 2)
+            self.assertEqual(len(receipts), 2)
+            self.assertEqual(writes[1][1]["sku"], other_sku)
+            self.assertEqual(len([r for r in receipts if r["sku"] == other_sku]), 1)
+        finally:
+            manager.unroute(create_pattern, observe_create)
+            manager.unroute(inventory_pattern, observe_inventory)
+
+        # Add an isolated stock baseline after the genuine creation. The
+        # accepted edit/deactivation must not replace balances or history.
+        reason = prefix + " opening"
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("UPDATE listings SET on_hand=8,reserved=3 WHERE id=?", (listing_id,))
+            db.execute(
+                "INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (listing_id, 8, "Opening", "QA fixture", "System", reason, "2026-06-19T16:05:00+00:00"),
+            )
+            baseline = db.execute("SELECT * FROM movements WHERE listing_id=?", (listing_id,)).fetchall()
+
+        patch_pattern = f"**/api/v1/listings/{listing_id}"
+        patches, patch_receipts = [], []
+        stale_next = [False]
+        suppress_fresh = [True]
+        mismatched_reads = []
+        verified_reads = []
+
+        def observe_patch(route):
+            request = route.request
+            self.assertEqual(request.method, "PATCH")
+            patches.append(request.post_data_json)
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            patch_receipts.append(response.json())
+            stale_next[0] = suppress_fresh[0]
+            route.fulfill(response=response)
+
+        def intercept_refresh(route):
+            self.assertEqual(route.request.method, "GET")
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            rows = response.json()
+            if stale_next[0]:
+                stale_next[0] = False
+                mismatched_reads.append(True)
+                # A full and correctly scoped inventory snapshot, but the
+                # selected listing contradicts the requested edit.
+                rows = [{**r, "price": r["price"] - 1} if r["id"] == listing_id else r for r in rows]
+                route.fulfill(response=response, json=rows)
+            else:
+                if patch_receipts:
+                    verified_reads.append((len(patch_receipts), rows))
+                route.fulfill(response=response)
+
+        manager.route(patch_pattern, observe_patch)
+        manager.route(inventory_pattern, intercept_refresh)
+        try:
+            self.go(manager, "Catalog", 1024)
+            manager.locator(f'[data-act="mg-listing:{listing_id}"]').click()
+            self.ready(manager, name)
+            manager.get_by_role("button", name="Edit listing", exact=True).click()
+            self.ready(manager, "Edit listing")
+            form = manager.locator("#mg-listing-form")
+            self.expect(form.get_by_label("SKU", exact=True)).to_have_value(sku)
+            form.get_by_label("Selling price (PHP)").fill("200.01")
+            form.get_by_label("Low-stock threshold").fill("2")
+            form.get_by_role("button", name="Save changes", exact=True).click()
+            deliberate_review(name)
+            self.assertEqual(mismatched_reads, [True])
+            self.assertEqual(patches, [{"price": 20001, "threshold": 2, "active": 1}])
+            self.expect(manager.locator(".mg-details")).to_contain_text("200.01")
+
+            # The operator explicitly reviews, then initiates a new
+            # separately verified edit (not an automatic retry).
+            suppress_fresh[0] = False
+            manager.get_by_role("button", name="Edit listing", exact=True).click()
+            self.ready(manager, "Edit listing")
+            form = manager.locator("#mg-listing-form")
+            self.expect(form.get_by_label("Selling price (PHP)")).to_have_value("200.01")
+            form.get_by_label("Selling price (PHP)").fill("210.02")
+            form.get_by_label("Low-stock threshold").fill("5")
+            form.locator('select[name="active"]').select_option(value="0")
+            form.locator('input[name="confirm_inactive"]').check()
+            form.get_by_role("button", name="Save changes", exact=True).click()
+            self.ready(manager, name)
+            self.expect(warning).to_have_count(0)
+            self.expect(manager.locator(".mg-details")).to_contain_text("210.02")
+            self.expect(manager.locator(".mg-details")).to_contain_text("Inactive")
+            self.assertEqual(patches, [{"price": 20001, "threshold": 2, "active": 1},
+                                       {"price": 21002, "threshold": 5, "active": 0}])
+            self.assertTrue(any(n == 2 and any(r["id"] == listing_id and r["price"] == 21002
+                                              for r in rows) for n, rows in verified_reads))
+        finally:
+            manager.unroute(patch_pattern, observe_patch)
+            manager.unroute(inventory_pattern, intercept_refresh)
+
+        # Check actual database and manager/staff presentation, not forged
+        # response data. Each product was created exactly once; PATCH
+        # preserved immutable listing identity, stock, and opening ledger.
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute(
+                "SELECT sku,name,unit,category,price,threshold,active,on_hand,reserved"
+                " FROM listings WHERE id=?", (listing_id,)).fetchone(),
+                (sku, name, "piece", "Tools", 21002, 5, 0, 8, 3))
+            self.assertEqual(db.execute("SELECT * FROM movements WHERE listing_id=?",
+                                        (listing_id,)).fetchall(), baseline)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM audit WHERE entity='Listing' AND ref=? AND action='Created'",
+                (listing_id,)).fetchone()[0], 1)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM audit WHERE entity='Listing' AND ref=? AND action='Updated'",
+                (listing_id,)).fetchone()[0], 2)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM listings WHERE sku IN (?,?)", (sku, other_sku)).fetchone()[0], 2)
+        self.expect(main.locator(".mg-stat").filter(has_text="Reserved").locator("strong")).to_have_text("3")
+        staff = self.start_role("staff", 768)
+        self.go(staff, "Inventory", 768)
+        staff.locator(f'[data-act="mg-stock:{listing_id}"]').click()
+        self.ready(staff, name)
+        self.expect(staff.locator("#main .mg-stat").filter(has_text="Available").locator("strong")).to_have_text("5")
+        self.expect(staff.locator("#main tbody tr").filter(has_text=reason)).to_have_count(1)
+        self.expect(staff.get_by_role("button", name="Edit listing", exact=True)).to_have_count(0)
+        self.expect(staff.get_by_role("button", name="Adjust stock", exact=True)).to_have_count(0)
+
     def test_inventory_detail_validated_ledger_independent_recovery(self):
         # Keep these fixtures entirely within the suite's disposable SQLite
         # store; browser interactions below must only read actual API records.

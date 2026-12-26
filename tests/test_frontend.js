@@ -85,6 +85,10 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   if(["POST","PATCH"].includes(method)&&/^\/admin\/stores(?:\/\d+)?$/.test(endpoint)&&fixture.storeWrite){
    return response(await fixture.storeWrite({endpoint,method,payload:JSON.parse(opts.body)}));
   }
+  if(["POST","PATCH"].includes(method)&&/^\/listings(?:\/\d+)?$/.test(endpoint)&&fixture.listingWrite){
+   const result=await fixture.listingWrite({endpoint,method,payload:JSON.parse(opts.body)});
+   return response(result,fixture.listingWriteStatus??200);
+  }
   if(method==="POST"&&endpoint==="/purchase-orders"&&fixture.draftWrite){
    const result=await fixture.draftWrite({endpoint,method,payload:JSON.parse(opts.body)});
    return response(result,fixture.draftWriteStatus??200);
@@ -5412,4 +5416,242 @@ test("unresolved return blocks all new actions when the refreshed line identity 
  assert.doesNotMatch(await h.action("return:"+returnedBefore.id+":999"),/id="ou-operation-form"/);
  assert.equal(orderPending(h).length,1);
  assert.equal(orderPosts(h).length,1);
+});
+
+// S02/S03: a listing write has no idempotency endpoint. A matching 2xx
+// acknowledgement is necessary but insufficient: only a fresh scoped
+// inventory read with the intended listing establishes a confirmed outcome.
+const listingWrites=h=>h.requests.filter(r=>["POST","PATCH"].includes(r.method)&&/^\/listings(?:\/\d+)?$/.test(r.endpoint));
+const listingPending=h=>h.run("mgListingPending()");
+const listingToast=h=>h.run('document.querySelector("#toast").textContent');
+const listingCreateValues={name:"  New QA product <unsafe> ",sku:"  NEW-QA-1  ",category:"Seeds",unit:" bag ",price:"12.34",threshold:"5"};
+const listingCreatePayload={name:"New QA product <unsafe>",sku:"NEW-QA-1",category:"Seeds",unit:"bag",price:1234,threshold:5};
+const listingCreated={...listingCreatePayload,id:106,store_id:1,active:1,on_hand:0,reserved:0,available:0};
+const listingEditValues={name:product.name,sku:product.sku,category:product.category,unit:product.unit,price:"126.01",threshold:"7",active:"0",confirm_inactive:"yes"};
+const listingEditPayload={price:12601,threshold:7,active:0};
+const listingEdited={...product,...listingEditPayload};
+const listingSuccess=/Listing (?:created|updated|.*acknowledged)|Acknowledg(?:ed|ement)/i;
+async function openListingWrite(h,edit){
+ h.fixture.dashboardInventory=[{...product}];
+ assert.match(await h.action(edit?"edit:101":"newlisting"),/id="mg-listing-form"/);
+}
+function bindListingOperation(h,values){
+ const events={},selectionEvents={},submitted=form({...values}),submit=node(),error=node(),selection=node(),confirmation=node(),checkbox=node();
+ submitted.isConnected=true;submit.disabled=false;submit.textContent="Save listing";
+ selection.value=String(values.active??"");selection.name="active";selection.addEventListener=(type,fn)=>{selectionEvents[type]=fn;};
+ checkbox.checked=values.confirm_inactive==="yes";checkbox.value="yes";checkbox.name="confirm_inactive";checkbox.disabled=true;
+ confirmation.hidden=true;confirmation.querySelector=s=>s==='[name="confirm_inactive"]'?checkbox:null;
+ const controls=[submit],fieldNodes={active:selection,confirm_inactive:checkbox};
+ for(const [name,value] of Object.entries(values)){
+  const control=fieldNodes[name]||node();control.name=name;control.value=String(value);
+  control.valueAsNumber=Number(value);fieldNodes[name]=control;controls.push(control);controls[name]=control;
+ }
+ controls.namedItem=k=>fieldNodes[k]||null;submitted.elements=controls;
+ submitted.addEventListener=(type,fn)=>{events[type]=fn;};
+ submitted.querySelector=s=>({
+  "#mg-inactive-confirmation":Object.hasOwn(values,"active")?confirmation:null,
+  'button[type="submit"]':submit,'[type="submit"]':submit,'button[type=submit]':submit,
+  "[data-mg-error]":error
+ })[s]||(s.match(/^\[name="([^"]+)"\]$/)?fieldNodes[s.match(/^\[name="([^"]+)"\]$/)[1]]:null);
+ const main={querySelector:s=>s==="#mg-listing-form"?submitted:null,querySelectorAll:()=>[]};
+ const original=h.context.document.querySelector.bind(h.context.document);
+ h.context.document.querySelector=s=>s==="#main"?main:original(s);
+ h.run("managementBind()");
+ assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){}}),submitted,submit,error,checkbox};
+}
+function listingAck(h,ack,fresh){
+ h.fixture.listingWrite=()=>{h.fixture.dashboardInventory=fresh;return ack;};
+}
+async function sendListing(h,values){
+ const ui=bindListingOperation(h,values);
+ try{await ui.send();}catch(err){assert.match(err.message,/inventory|unavailable|listing/i);}
+ return ui;
+}
+test("listing create, edit and deactivation confirm only exact acknowledgement and independent scoped inventory",async()=>{
+ for(const [edit,values,expected,ack,fresh] of [
+  [false,listingCreateValues,listingCreatePayload,listingCreated,[product,{...listingCreated,on_hand:10,reserved:1,available:9}]],
+  [true,listingEditValues,listingEditPayload,listingEdited,[{...listingEdited,on_hand:6,reserved:3,available:3}]],
+  [true,{...listingEditValues,active:"1",confirm_inactive:undefined},{...listingEditPayload,active:1},{...listingEdited,active:1},[{...listingEdited,active:1}]]
+ ]){
+  const h=await harness("manager");await openListingWrite(h,edit);
+  listingAck(h,ack,fresh);
+  const start=h.requests.length;
+  await sendListing(h,values);
+  const calls=h.requests.slice(start),write=calls.find(r=>r.method!=="GET");
+  assert.equal(write.endpoint,edit?"/listings/101":"/listings");
+  assert.equal(write.method,edit?"PATCH":"POST");
+  assert.deepEqual(JSON.parse(write.body),expected);
+  assert.ok(calls.slice(calls.indexOf(write)+1).some(r=>r.method==="GET"&&r.endpoint==="/inventory"),"an independent inventory GET is mandatory");
+  assert.ok(!listingPending(h));assert.match(listingToast(h),listingSuccess);
+  assert.equal(h.run("page"),"Listing detail");assert.equal(h.run("managementState().selected"),ack.id);
+  assert.doesNotMatch(h.context.lastMarkup,/Listing change not confirmed/);
+ }
+});
+
+test("listing acknowledgement rejects malformed, foreign, reused identity, immutable metadata and requested values",async()=>{
+ const cases=[
+  [false,null],[false,{id:106}],[false,{...listingCreated,id:101}],[false,{...listingCreated,id:"106"}],
+  [false,{...listingCreated,store_id:2}],[false,{...listingCreated,sku:"WRONG"}],[false,{...listingCreated,name:"Other product"}],
+  [false,{...listingCreated,category:"Tools"}],[false,{...listingCreated,unit:"kg"}],
+  [false,{...listingCreated,price:1235}],[false,{...listingCreated,threshold:6}],[false,{...listingCreated,active:0}],
+  [false,{...listingCreated,on_hand:1,available:1}],[false,{...listingCreated,available:1}],
+  [true,null],[true,{...listingEdited,id:106}],[true,{...listingEdited,store_id:2}],[true,{...listingEdited,sku:"DIFFERENT"}],
+  [true,{...listingEdited,name:"Different name"}],[true,{...listingEdited,category:"Other"}],[true,{...listingEdited,unit:"piece"}],
+  [true,{...listingEdited,price:12600}],[true,{...listingEdited,threshold:8}],[true,{...listingEdited,active:1}],
+  [true,{...listingEdited,on_hand:1,reserved:2,available:-1}]
+ ];
+ for(const [edit,invalid] of cases){
+  const h=await harness("manager");await openListingWrite(h,edit);
+  listingAck(h,invalid,edit?[listingEdited]:[product,listingCreated]);
+  await sendListing(h,edit?listingEditValues:listingCreateValues);
+  assert.equal(listingWrites(h).length,1);
+  assert.ok(listingPending(h),JSON.stringify(invalid));
+  assert.equal(listingPending(h).inFlight,false);
+  assert.doesNotMatch(listingToast(h),listingSuccess);
+ }
+});
+
+test("listing success acknowledgement stays uncertain when fresh inventory omits or contradicts the acknowledged record",async()=>{
+ for(const [edit,rows] of [
+  [false,[product]],[false,[product,{...listingCreated,store_id:2}]],
+  [false,[product,{...listingCreated,id:107}]],[false,[product,{...listingCreated,active:0}]],
+  [false,[product,{...listingCreated,price:1000}]],[false,[product,listingCreated,listingCreated]],
+  [false,[product,listingCreated,{...listingCreated,id:107}]],[false,null],
+  [true,[]],[true,[product]],[true,[{...listingEdited,sku:"REPLACED"}]],
+  [true,[{...listingEdited,price:13000}]],[true,[{...listingEdited,active:1}]],
+  [true,[listingEdited,{...listingCreated,store_id:2}]]
+ ]){
+  const h=await harness("manager");await openListingWrite(h,edit);
+  listingAck(h,edit?listingEdited:listingCreated,rows);
+  await sendListing(h,edit?listingEditValues:listingCreateValues);
+  assert.equal(listingWrites(h).length,1);
+  assert.ok(listingPending(h),JSON.stringify(rows));assert.equal(listingPending(h).inFlight,false);
+  assert.doesNotMatch(listingToast(h),listingSuccess);
+ }
+});
+
+test("listing initial definitive rejection releases the form, but 408/429/5xx and independent GET failures require review",async()=>{
+ for(const status of [400,403,409,422,408,429,503]){
+  const h=await harness("manager");await openListingWrite(h,false);
+  h.fixture.listingWrite=()=>({detail:"Synthetic listing rejection"});h.fixture.listingWriteStatus=status;
+  const ui=await sendListing(h,listingCreateValues);
+  assert.equal(listingWrites(h).length,1);
+  if([400,403,409,422].includes(status)){
+   assert.ok(!listingPending(h),String(status));
+   assert.equal(ui.submit.disabled,false);
+  }else{
+   assert.ok(listingPending(h),String(status));assert.equal(listingPending(h).inFlight,false);
+  }
+  assert.doesNotMatch(listingToast(h),listingSuccess);
+ }
+ for(const status of [404,503]){
+  const h=await harness("manager");await openListingWrite(h,false);
+  h.fixture.listingWrite=()=>{h.fixture.inventoryFailure=true;h.fixture.inventoryFailureStatus=status;return listingCreated;};
+  await sendListing(h,listingCreateValues);
+  assert.equal(listingWrites(h).length,1);assert.ok(listingPending(h));
+  assert.equal(listingPending(h).inFlight,false);
+  assert.doesNotMatch(listingToast(h),listingSuccess);
+ }
+});
+
+test("non-idempotent unconfirmed listing requires explicit catalog review and never retries on matching current SKU",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ listingAck(h,null,[product,listingCreated]);
+ const ui=await sendListing(h,listingCreateValues);
+ assert.ok(listingPending(h));assert.match(h.context.lastMarkup,/Listing change not confirmed/);
+ assert.match(h.context.lastMarkup,/matching SKU or values does not prove|does not prove/i);
+ assert.match(h.context.lastMarkup,/Do not resubmit automatically/i);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="newlisting"/);
+ assert.doesNotMatch(h.context.lastMarkup,/retry (?:same|original) request/i);
+ await ui.send();assert.equal(listingWrites(h).length,1);
+ assert.match(await h.action("newlisting"),/Review listing changes/);
+ assert.equal(listingWrites(h).length,1);
+ const review=await h.render("Catalog");assert.match(review,/mg-listing-reviewed/);
+ await h.action("mg-listing-reviewed");
+ assert.ok(!listingPending(h));assert.equal(listingWrites(h).length,1);
+ assert.match(h.context.lastMarkup,/data-act="newlisting"/);
+ assert.doesNotMatch(listingToast(h),listingSuccess);
+});
+
+test("listing form rejects invalid native-bypassed values, forged readonly identity and detached or stale form",async()=>{
+ const h=await harness("manager");
+ for(const values of [
+  {...listingCreateValues,name:"   "},{...listingCreateValues,sku:""},{...listingCreateValues,name:"x".repeat(501)},
+  {...listingCreateValues,unit:" "},{...listingCreateValues,category:""},
+  {...listingCreateValues,price:""},{...listingCreateValues,price:"12.345"},{...listingCreateValues,price:"-1"},
+  {...listingCreateValues,price:"21474836.48"},{...listingCreateValues,threshold:""},
+  {...listingCreateValues,threshold:"1.5"},{...listingCreateValues,threshold:"-1"},{...listingCreateValues,threshold:"2147483648"}
+ ]){
+  await openListingWrite(h,false);await sendListing(h,values);
+  assert.equal(listingWrites(h).length,0,JSON.stringify(values).slice(0,160));
+ }
+ await openListingWrite(h,true);await sendListing(h,{...listingEditValues,sku:"ATTEMPTED-REPLACEMENT"});
+ assert.equal(listingWrites(h).length,0);
+ await openListingWrite(h,false);const detached=bindListingOperation(h,listingCreateValues);detached.submitted.isConnected=false;await detached.send();
+ assert.equal(listingWrites(h).length,0);
+ await openListingWrite(h,false);const stale=bindListingOperation(h,listingCreateValues);await h.action("newlisting");await stale.send();
+ assert.equal(listingWrites(h).length,0);
+ await openListingWrite(h,true);const revoked=bindListingOperation(h,listingEditValues);h.run('user={...user,role:"staff"};');await revoked.send();
+ assert.equal(listingWrites(h).length,0);
+});
+
+test("listing duplicate submits are blocked and late acknowledgement does not hijack a different workspace",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ h.fixture.listingWrite=()=>new Promise(resolve=>{h.fixture.releaseListing=()=>resolve(listingCreated);});
+ const ui=bindListingOperation(h,listingCreateValues),first=ui.send();
+ await new Promise(setImmediate);assert.equal(listingWrites(h).length,1);
+ assert.equal(listingPending(h).inFlight,true);
+ await ui.send();assert.equal(listingWrites(h).length,1);
+ h.fixture.dashboardInventory=[product,listingCreated];
+ await h.action("mg-listing:101");
+ h.fixture.releaseListing();await first;
+ assert.ok(!listingPending(h));assert.match(listingToast(h),listingSuccess);
+ assert.equal(h.run("page"),"Listing detail");assert.equal(h.run("managementState().selected"),101);
+});
+
+test("old-session listing acknowledgement cannot populate the replacement session or show success",async()=>{
+ const h=await harness("manager");await openListingWrite(h,true);
+ h.fixture.listingWrite=()=>new Promise(resolve=>{h.fixture.releaseListing=()=>resolve(listingEdited);});
+ const sending=bindListingOperation(h,listingEditValues).send();
+ await new Promise(setImmediate);assert.equal(listingWrites(h).length,1);
+ h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+ h.fixture.releaseListing();await sending;
+ assert.deepEqual(Object.keys(h.run("state")),[]);
+ assert.doesNotMatch(listingToast(h),listingSuccess);
+});
+
+test("listing acknowledgement cannot clear pending or report success while the independent read is in flight",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ h.fixture.listingWrite=()=>{h.fixture.dashboardInventory=[product,listingCreated];h.fixture.holdInventory=true;return listingCreated;};
+ const ui=bindListingOperation(h,listingCreateValues),pending=ui.send();
+ await new Promise(setImmediate);
+ assert.equal(listingWrites(h).length,1);
+ assert.equal(typeof h.fixture.releaseInventory,"function");
+ assert.ok(listingPending(h));assert.equal(listingPending(h).inFlight,true);
+ assert.doesNotMatch(listingToast(h),listingSuccess);
+ await ui.send();assert.equal(listingWrites(h).length,1);
+ h.fixture.releaseInventory();await pending;
+ assert.ok(!listingPending(h));assert.match(listingToast(h),listingSuccess);
+});
+
+test("listing recovery cannot be cleared against an unavailable or unverified catalog",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ listingAck(h,null,[product,listingCreated]);
+ await sendListing(h,listingCreateValues);
+ assert.ok(listingPending(h));
+ h.fixture.dashboardInventory=[{...product,store_id:2}];
+ await assert.rejects(h.render("Catalog"),/inventory.*unavailable/i);
+ await assert.rejects(h.action("mg-listing-reviewed"),/review|verif|catalog/i);
+ assert.ok(listingPending(h));assert.equal(listingWrites(h).length,1);
+ h.fixture.dashboardInventory=[product,listingCreated];
+ await h.render("Catalog");await h.action("mg-listing-reviewed");
+ assert.ok(!listingPending(h));assert.equal(listingWrites(h).length,1);
+});
+
+test("create listing cannot submit a SKU already present in the verified snapshot",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ const ui=await sendListing(h,{...listingCreateValues,sku:" "+product.sku+" "});
+ assert.equal(listingWrites(h).length,0);assert.ok(!listingPending(h));
+ assert.match(ui.error.textContent,/SKU|already/i);
 });
