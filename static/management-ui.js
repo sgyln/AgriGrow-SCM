@@ -4,6 +4,31 @@
 const managementPages = new Set(["Inventory","Catalog","Stock alerts","Inventory detail","Listing detail","Listing form","Stock adjustment","Adjustment review","Store settings","Suppliers","Supplier detail","Supplier form","Stores","Store detail","Store form","Store status","Users","Staff","Account detail","Account form","Account status","Audit","Audit detail"]);
 const managementState=()=>state.management||(state.management={filters:{},selected:null,origin:"Inventory"});
 const mgAdjustmentPending=id=>user?.role==="manager"?managementState().adjustments?.[id]:null;
+const mgAdjustmentLimit=2147483647;
+// Match Python str.strip() while preserving the original request body for replays.
+const mgAdjustmentTrim=v=>v.replace(/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,"");
+const mgAdjustmentListingValid=x=>mgInventoryValid([x])&&x.id<=mgAdjustmentLimit;
+function mgAdjustmentIdentity(x,before){
+ return !!before&&mgAdjustmentListingValid(x)&&mgAdjustmentListingValid(before)&&["id","store_id","sku","name","category","unit"].every(k=>x[k]===before[k]);
+}
+function mgAdjustmentRequestValid(payload,before){
+ return !!payload&&mgAdjustmentListingValid(before)&&Number.isSafeInteger(payload.delta)&&payload.delta!==0&&Math.abs(payload.delta)<=mgAdjustmentLimit&&
+ before.available+payload.delta>=0&&before.on_hand+payload.delta<=mgAdjustmentLimit&&typeof payload.reason==="string"&&payload.reason.length<=500&&!!mgAdjustmentTrim(payload.reason);
+}
+function mgAdjustmentVerified(ack,rows,history,request){
+ if(!request||request.id!==request.before?.id||!mgAdjustmentRequestValid(request.payload,request.before)||!mgAdjustmentIdentity(ack,request.before)||
+  !mgInventoryValid(rows)||!mgAdjustmentIdentity(mgId(rows,request.id),request.before)||!mgMovementLedgerValid(request.history,request.id)||!mgMovementLedgerValid(history,request.id))return false;
+ const existing=new Map(history.map(x=>[x.id,x]));
+ if(!request.history.every(old=>{const row=existing.get(old.id);return row&&["listing_id","delta","kind","source","actor","reason","created"].every(k=>row[k]===old[k]);}))return false;
+ // The POST acknowledges this request but provides no movement ID. Verify new
+ // matching history; a balance delta or matching row alone is not causal proof.
+ const highest=request.history[0]?.id||0;
+ return history.some(x=>x.id>highest&&x.kind==="Adjustment"&&x.source==="Manual"&&x.delta===request.payload.delta&&x.reason===mgAdjustmentTrim(request.payload.reason)&&x.actor===request.actor);
+}
+function mgAdjustmentNotice(id){
+ const p=mgAdjustmentPending(id);
+ return p?'<div class="banner" role="status">'+(p.inFlight?"An adjustment is in progress. Wait for the server response.":p.retryRejected?"An earlier adjustment has no confirmed response. The retry was rejected; the original request is retained. Review the stock ledger before recovering it.":"An earlier adjustment has no confirmed response. Review the stock ledger and retry the original request.")+'</div>':"";
+}
 const mgListingPending=()=>user?.role==="manager"?managementState().listingWrite:null;
 const mgSupplierPending=()=>user?.role==="manager"?managementState().supplierWrite:null;
 const mgWriteDefinitive=err=>Number.isInteger(err.status)&&err.status>=400&&err.status<500&&![408,429].includes(err.status);
@@ -190,7 +215,7 @@ async function mgStockDetail(catalog=false){
   }
  }
  return mgBack(catalog?"Catalog":["Stock alerts","Adjustment review"].includes(m.origin)?m.origin:"Inventory",catalog?"Catalog":["Stock alerts","Adjustment review"].includes(m.origin)?m.origin:"Inventory")+
- title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+(catalog?mgListingWarning(rows):mgAdjustmentPending(x.id)?'<div class="banner" role="status">'+(mgAdjustmentPending(x.id).inFlight?"An adjustment is in progress. Wait for the server response.":"An earlier adjustment has no confirmed response. Review the stock ledger and retry the original request.")+'</div>':"")+
+ title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+(catalog?mgListingWarning(rows):mgAdjustmentNotice(x.id))+
  `<section class="card mg-page"><div class="sectionhead"><h2>Listing information</h2>${pill(mgStatus(x))}</div>${mgDetails([["SKU",e(x.sku)],["Category",e(x.category)],["Unit / pack",e(x.unit)],["Selling price",money(x.price)],["Listing status",e(x.active?"Active":"Inactive")],["Low-stock threshold",fmt(x.threshold)]])}</section>
  <div class="mg-stats">${mgStat("On hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}${mgStat("Low-stock threshold",fmt(x.threshold),x.unit)}</div>${catalog?"":mgNotice("Current balances are from the inventory read. The ledger is a separate read; the two are not an atomic report.")}${ledger}`+
  (!catalog?mgPending("Batch and lot inventory","The current API reports listing-level balances and movements only. Lot-specific stock, expiry and allocation details will appear here when supported."):mgNotice("Stock is maintained through receiving, fulfillment and authorized stock adjustments. The current listing model uses one base unit."));
@@ -211,17 +236,34 @@ async function mgListingForm(){
  ${edit&&x.active===1?'<div class="mg-listing-confirm" id="mg-inactive-confirmation" hidden><label><input type="checkbox" name="confirm_inactive" value="yes" disabled> I understand that deactivating this listing prevents new orders and keeps existing order and stock history.</label></div>':""}
  <div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">${edit?"Save changes":"Create listing"}</button>${mgBack("Cancel","Catalog")}</div></form>`;
 }
+function mgAdjustmentUnavailable(id,message){
+ return mgBack("Inventory detail","Inventory detail")+title("Adjust stock","Current adjustment data unavailable.")+mgAdjustmentNotice(id)+
+ '<section class="card fields"><div class="error" role="alert">'+e(message)+'</div><div class="actions">'+btn("Retry adjustment","reload","secondary")+'</div></section>';
+}
 async function mgAdjustment(){
  if(!manager())throw Error("Only a store manager can post stock adjustments.");
- const current=mgReadCurrent(),m=managementState(),selected=m.selected,rows=await api("/inventory");if(!current())return null;state.inventory=rows;const x=mgId(rows,selected);
- if(!x)throw Error("Listing not found.");
+ const current=mgReadCurrent(),m=managementState(),selected=m.selected;
+ state.inventory=null;m.adjustmentView=null;
+ let rows;
+ try{rows=await api("/inventory");}catch{if(!current())return null;return mgAdjustmentUnavailable(selected,"Inventory could not be loaded. Retry before adjusting stock.");}
+ if(!current())return null;
+ if(!mgInventoryValid(rows))return mgAdjustmentUnavailable(selected,"Inventory could not be verified. Retry before adjusting stock.");
+ const x=mgId(rows,selected);
+ if(!mgAdjustmentListingValid(x))return mgAdjustmentUnavailable(selected,"This listing is not available or its balances could not be verified.");
+ state.inventory=rows;
+ let history;
+ try{history=await api("/inventory/"+x.id+"/movements");}catch{if(!current())return null;return mgAdjustmentUnavailable(selected,"Movement history unavailable. Retry before posting or recovering an adjustment.");}
+ if(!current())return null;
+ if(!mgMovementLedgerValid(history,x.id))return mgAdjustmentUnavailable(selected,"Movement history could not be verified. Retry before posting or recovering an adjustment.");
  const pending=mgAdjustmentPending(x.id),draft=pending?.payload;
+ if(pending?.before&&!mgAdjustmentIdentity(x,pending.before))return mgAdjustmentUnavailable(selected,"The listing identity no longer matches the original adjustment. Review the listing before recovery.");
+ m.adjustmentView={version:renderId,listing:x,history};
  return mgBack("Inventory detail","Inventory detail")+title("Adjust stock",x.name+" · "+x.sku)+
  `<div class="mg-stats">${mgStat("Current on hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}</div>
  <form class="card mg-page mg-editor" id="mg-adjust-form">
  <h2>Adjustment details</h2>${pending?'<div class="banner" role="status">The original adjustment is saved in this tab. Review its values and retry the identical request.</div>':""}<fieldset ${pending?"disabled":""} class="procurement-fieldset"><div class="mg-form-grid">${select("Adjustment type","direction",[["1","Increase stock"],["-1","Decrease stock"]],draft?.delta<0?"-1":"1")}${field("Quantity","qty","number",draft?Math.abs(draft.delta):1,"required min=1 max=2147483647 step=1")}</div>
  ${field("Adjustment reason","reason","text",draft?.reason||"","required maxlength=500")}</fieldset>
- <div class="banner" id="mg-adjust-preview" role="status"></div><p class="muted">This authorized manager adjustment posts immediately to the stock ledger. Reserved units cannot be adjusted away.</p>
+ <div class="banner" id="mg-adjust-preview" role="status"></div><p class="muted">This authorized manager adjustment posts immediately to the stock ledger. Reserved units cannot be adjusted away. Current balances and movement history are separate reads; other transactions may change them. The adjustment response does not identify a unique ledger entry.</p>
  <div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit" ${pending?.inFlight?"disabled":""}>${pending?.inFlight?"Waiting for response…":pending?"Retry same adjustment":"Post adjustment"}</button>${mgBack("Cancel","Inventory detail")}</div></form>`;
 }
 // Posted adjustments are an audit-history lens, not an approval queue.
@@ -968,33 +1010,51 @@ function managementBind(){
   });
  }
  const f=main.querySelector("#mg-adjust-form");if(!f)return;
- const m=managementState(),x=mgId(state.inventory,m.selected);
- const preview=f.querySelector("#mg-adjust-preview");
- const update=()=>{const q=f.elements.qty.valueAsNumber,d=Number(f.elements.direction.value)*q,valid=Number.isInteger(q)&&q>0&&q<=2147483647&&x.available+d>=0&&x.on_hand+d<=2147483647;
-  f.elements.qty.setCustomValidity(valid||!f.elements.qty.value?"":"Quantity cannot consume reserved stock or exceed supported stock limits.");
-  preview.textContent=mgAdjustmentPending(x.id)?"The original adjustment may already be recorded; retrying does not create a new request.":valid?"On hand: "+fmt(x.on_hand)+" → "+fmt(x.on_hand+d)+" · Reserved: "+fmt(x.reserved)+" · Available: "+fmt(x.available)+" → "+fmt(x.available+d):"Enter a valid whole quantity within the available balance.";
+ const m=managementState(),view=m.adjustmentView,x=view?.listing;
+ if(!view||!x)return;
+ const current=mgReadCurrent(),formCurrent=()=>current()&&f.isConnected&&page==="Stock adjustment"&&user?.role==="manager"&&m.selected===x.id&&m.adjustmentView===view&&view.version===renderId;
+ const preview=f.querySelector("#mg-adjust-preview"),quantity=f.elements.qty,reason=f.elements.reason;
+ const update=()=>{
+  if(!formCurrent())return;
+  const q=quantity.valueAsNumber,direction=f.elements.direction.value,d=Number(direction)*q,pending=mgAdjustmentPending(x.id);
+  const valid=["1","-1"].includes(direction)&&Number.isSafeInteger(q)&&q>0&&q<=mgAdjustmentLimit&&x.available+d>=0&&x.on_hand+d<=mgAdjustmentLimit;
+  quantity.setCustomValidity(pending||valid||!quantity.value?"":"Quantity cannot consume reserved stock or exceed supported stock limits.");
+  reason.setCustomValidity(pending||!reason.value||mgAdjustmentTrim(reason.value)&&reason.value.length<=500?"":"Enter a reason of up to 500 characters.");
+  preview.textContent=pending?"The original adjustment may already be recorded; retrying does not create a new request.":valid?"On hand: "+fmt(x.on_hand)+" → "+fmt(x.on_hand+d)+" · Reserved: "+fmt(x.reserved)+" · Available: "+fmt(x.available)+" → "+fmt(x.available+d):"Enter a valid whole quantity within the available balance.";
  };
  f.addEventListener("input",update);update();
  f.addEventListener("submit",async ev=>{
   ev.preventDefault();const b=f.querySelector('button[type="submit"]'),err=f.querySelector("[data-mg-error]"),pending=mgAdjustmentPending(x.id);
-  if(!manager()||b.disabled||pending?.inFlight||!f.reportValidity())return;
-  const v=Object.fromEntries(new FormData(f)),delta=Number(v.direction)*Number(v.qty),p={delta,reason:v.reason};
-  if(!pending&&(!Number.isSafeInteger(delta)||!delta||Math.abs(delta)>2147483647||x.available+delta<0||x.on_hand+delta>2147483647)){err.textContent="Enter a quantity within the available balance and stock limits.";return;}
-  const captured=state,actor=user,same=()=>state===captured&&user===actor&&manager();
-  const request=pending||{payload:p,idem:key()};request.inFlight=true;(m.adjustments||={})[x.id]=request;
-  b.disabled=true;f.querySelector("fieldset").disabled=true;err.textContent="";
-  const refresh=async()=>{if(f.isConnected||["Stock adjustment","Inventory detail"].includes(page)&&m.selected===x.id){page="Inventory detail";await render(true);}else if(["Inventory","Stock alerts"].includes(page))await render(true);};
-  try{
-   await api("/inventory/"+x.id+"/adjust","POST",request.payload,request.idem);if(!same())return;
-   delete m.adjustments[x.id];toast("Adjustment posted to the stock ledger");await refresh();
-  }catch(ex){
-   if(!same())return;request.inFlight=false;
-   if(mgWriteDefinitive(ex)){
-    delete m.adjustments[x.id];
-    if(!pending&&ex.status===422&&f.isConnected){f.querySelector("fieldset").disabled=false;err.textContent=ex.message;b.disabled=false;update();return;}
-    toast("Adjustment rejected: "+ex.message);
-   }else toast("Adjustment request not confirmed. Recover the same adjustment.");
-   await refresh();
+  if(!formCurrent()||b.disabled||pending?.inFlight||!f.reportValidity())return;
+  const v=Object.fromEntries(new FormData(f)),direction=v.direction,q=Number(v.qty),p={delta:Number(direction)*q,reason:v.reason};
+  if(!pending&&(!["1","-1"].includes(direction)||!Number.isSafeInteger(q)||q<1||!mgAdjustmentRequestValid(p,x))){err.textContent="Enter a valid quantity within the available balance and stock limits, and a reason.";return;}
+  const captured=state,actor=user,same=()=>state===captured&&user===actor&&user?.role==="manager";
+  const request=pending||{id:x.id,payload:p,idem:key(),before:{...x},history:view.history.map(row=>({...row})),actor:user.name};
+  if(request.id!==x.id||!mgAdjustmentIdentity(x,request.before)||!mgAdjustmentRequestValid(request.payload,request.before)||!mgMovementLedgerValid(request.history,x.id)||typeof request.actor!=="string"||!request.actor||typeof request.idem!=="string"||!request.idem){
+   err.textContent="The original adjustment could not be verified. Review the current inventory before retrying.";return;
   }
+  request.inFlight=true;delete request.retryRejected;(m.adjustments||={})[x.id]=request;
+  b.disabled=true;f.querySelector("fieldset").disabled=true;err.textContent="";
+  const refresh=async()=>{if(formCurrent()||["Stock adjustment","Inventory detail"].includes(page)&&m.selected===x.id){page="Inventory detail";await render(true);}else if(["Inventory","Stock alerts"].includes(page))await render(true);};
+  const uncertain=async(rejected=false)=>{if(!same())return;request.inFlight=false;request.retryRejected=rejected;toast(rejected?"Adjustment retry rejected. Original request remains unconfirmed.":"Adjustment request not confirmed. Recover the same adjustment.");await refresh();};
+  let ack;
+  try{ack=await api("/inventory/"+x.id+"/adjust","POST",request.payload,request.idem);}
+  catch(ex){
+   if(!same())return;
+   if(!pending&&mgWriteDefinitive(ex)){
+    delete m.adjustments[x.id];
+    if(ex.status===422&&formCurrent()){f.querySelector("fieldset").disabled=false;err.textContent="Adjustment rejected. Check the inputs and try again.";b.disabled=false;update();return;}
+    toast("Adjustment rejected. Review the current inventory.");await refresh();return;
+   }
+   await uncertain(!!pending&&mgWriteDefinitive(ex));return;
+  }
+  if(!same())return;
+  if(!mgAdjustmentIdentity(ack,request.before)){await uncertain();return;}
+  let rows,history;
+  try{rows=await api("/inventory");if(!same())return;history=await api("/inventory/"+x.id+"/movements");}
+  catch{await uncertain();return;}
+  if(!same())return;
+  if(!mgAdjustmentVerified(ack,rows,history,request)){await uncertain();return;}
+  delete m.adjustments[x.id];toast("Adjustment acknowledged. Review the recorded ledger.");await refresh();
  });
 }
