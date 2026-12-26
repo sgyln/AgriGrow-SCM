@@ -3387,6 +3387,260 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(moves.filter(has_text=partial_ref)).to_contain_text("+2")
         self.expect(moves.filter(has_text=final_ref)).to_contain_text("+2")
 
+    def test_purchase_order_mutation_acknowledgement_and_receipt_verification(self):
+        # All data and actual writes are confined to this suite's disposable
+        # SQLite loopback server. Use isolated listings rather than shared seed
+        # products so exact stock and ledger assertions are independent.
+        prefix = "QA-S14S15-" + secrets.token_hex(4)
+        manager = self.start_role("manager", 1024)
+        staff = self.start_role("staff", 390)
+
+        def get(page, path):
+            headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+            result = page.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(result.status, 200)
+            return result.json()
+
+        own = get(manager, "/me")["store_id"]
+        self.assertEqual(get(staff, "/me")["store_id"], own)
+        created = "2026-06-19T16:05:00+00:00"
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            supplier_id = db.execute(
+                "INSERT INTO suppliers(store_id,name,contact,lead_days,active) VALUES(?,?,?,?,1)",
+                (own, prefix + " supplier", "Synthetic local only", 2),
+            ).lastrowid
+            listing_id = db.execute(
+                "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold,active) "
+                "VALUES(?,?,?,?,?,?,?,?,1)",
+                (own, prefix, prefix + " product", "Seeds", "QA bag", 19900, 8, 1),
+            ).lastrowid
+            po_ids = [
+                db.execute(
+                    "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,received,status,eta,created) "
+                    "VALUES(?,?,?,?,?,0,'Draft',?,?)",
+                    (own, supplier_id, listing_id, 4, 12345, "2027-04-15", created),
+                ).lastrowid for _ in range(2)
+            ]
+
+        def clean():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                for po_id in po_ids:
+                    db.execute("DELETE FROM idempotency WHERE operation=?", (f"receipt:{po_id}",))
+                    db.execute("DELETE FROM receipts WHERE po_id=?", (po_id,))
+                    db.execute("DELETE FROM audit WHERE entity='PO' AND ref=?", (po_id,))
+                    db.execute("DELETE FROM pos WHERE id=?", (po_id,))
+                db.execute("DELETE FROM movements WHERE listing_id=?", (listing_id,))
+                db.execute("DELETE FROM audit WHERE entity='Inventory' AND ref=?", (listing_id,))
+                db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+                db.execute("DELETE FROM suppliers WHERE id=?", (supplier_id,))
+
+        self.addCleanup(clean)
+
+        def open_po(page, po_id):
+            page.goto(self.url + f"/#/purchase-order-detail/{po_id}")
+            self.ready(page, f"PO-{po_id:04d}")
+
+        # One ordinary approval verifies POST and newly read actual detail.
+        # The second real approval deliberately returns an invalid 2xx body.
+        # Despite the persisted Approved status, do not report this request as
+        # confirmed and do not repeat the non-idempotent approval.
+        for index, po_id in enumerate(po_ids):
+            ref = f"PO-{po_id:04d}"
+            detail_path = f"/api/v1/purchase-orders/{po_id}"
+            approve_path = detail_path + "/approve"
+            approval_pattern = "**" + approve_path
+            writes, fresh_reads = [], []
+
+            def record_detail(request):
+                if request.method == "GET" and urlsplit(request.url).path == detail_path and writes:
+                    fresh_reads.append(request.url)
+
+            def approval(route):
+                result = route.fetch()
+                self.assertEqual(result.status, 200)
+                actual = result.json()
+                writes.append(actual)
+                if index:
+                    route.fulfill(response=result, json={**actual, "status": "Draft"})
+                else:
+                    route.fulfill(response=result)
+
+            open_po(manager, po_id)
+            manager.get_by_role("button", name="Approve", exact=True).click()
+            self.ready(manager, "Approve " + ref)
+            manager.on("request", record_detail)
+            manager.route(approval_pattern, approval)
+            try:
+                manager.get_by_role("button", name="Approve purchase order", exact=True).click()
+                self.ready(manager, ref)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(writes[0]["status"], "Approved")
+                self.assertTrue(fresh_reads, "Approval did not re-read its current server record")
+                self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Approved")
+                self.expect(manager.get_by_role("button", name="Approve", exact=True)).to_have_count(0)
+                if index:
+                    self.expect(manager.locator("#main")).to_contain_text("Approval response not confirmed")
+                    self.expect(manager.locator("#toast")).not_to_have_text("Purchase order approved")
+                    review = manager.get_by_role("button", name="I reviewed this order", exact=True)
+                    if review.count():
+                        review.click()
+                        self.ready(manager, ref)
+                    self.assertEqual(len(writes), 1)
+                else:
+                    self.expect(manager.locator("#main")).not_to_contain_text("Approval response not confirmed")
+                self.assertEqual(get(manager, f"/purchase-orders/{po_id}")["status"], "Approved")
+            finally:
+                manager.unroute(approval_pattern, approval)
+                manager.remove_listener("request", record_detail)
+        with sqlite3.connect(self.fixture_db) as db:
+            for po_id in po_ids:
+                self.assertEqual(db.execute(
+                    "SELECT COUNT(*) FROM audit WHERE entity='PO' AND ref=? AND action='Approved'",
+                    (po_id,),
+                ).fetchone()[0], 1)
+
+        # Staff can use actual current status. A normal partial receipt includes
+        # both accepted and rejected quantities and normalized text metadata.
+        po_id = po_ids[1]
+        ref = f"PO-{po_id:04d}"
+        detail_path = f"/api/v1/purchase-orders/{po_id}"
+        receipt_path = detail_path + "/receipts"
+        open_po(staff, po_id)
+        self.expect(staff.locator("#main")).not_to_contain_text("Unit cost")
+        self.expect(staff.get_by_role("button", name="Approve", exact=True)).to_have_count(0)
+        staff.get_by_role("button", name="Receive", exact=True).click()
+        self.ready(staff, "Receive goods · " + ref)
+        staff.get_by_label("Accepted quantity").fill("2")
+        staff.get_by_label("Rejected quantity").fill("1")
+        staff.get_by_label("Lot reference (optional)").fill("  QA-LOT-ONE  ")
+        staff.get_by_label("Expiry date (optional)").fill("2027-06-30")
+        staff.get_by_label("Rejection reason / notes").fill("  Damaged package  ")
+        with staff.expect_response(lambda response: response.request.method == "POST" and
+                                   urlsplit(response.url).path == receipt_path) as partial:
+            staff.get_by_role("button", name="Post receipt", exact=True).click()
+        self.assertEqual(partial.value.status, 200)
+        first_id = partial.value.json()["receipt_id"]
+        self.ready(staff, "Goods receipt recorded")
+        self.expect(staff.locator(".procurement-success h2")).to_have_text(f"REC-{first_id}")
+        staff.get_by_role("button", name="View purchase order", exact=True).click()
+        self.ready(staff, ref)
+        partial_detail = get(staff, f"/purchase-orders/{po_id}")
+        self.assertNotIn("cost", partial_detail)
+        self.assertEqual(partial_detail["received"], 2)
+        self.assertEqual(partial_detail["outstanding"], 2)
+        first_receipt = partial_detail["receipt_history"][0]
+        self.assertEqual((first_receipt["accepted"], first_receipt["rejected"], first_receipt["lot"],
+                          first_receipt["expiry"], first_receipt["reason"]),
+                         (2, 1, "QA-LOT-ONE", "2027-06-30", "Damaged package"))
+
+        # Commit the real final receipt, but first substitute the previously
+        # observed receipt ID in its response. Then replay the exact same
+        # idempotent request and tamper only its first fresh GET's receipt
+        # metadata. Neither inconsistent 2xx response may clear recovery.
+        # A definitive-looking rejection on a subsequent retry also does not
+        # prove the original operation failed. Finally verify the real replay.
+        final_attempts, final_values, tampered_reads = [], [], []
+        tamper_next_detail = [False]
+
+        def final_receipt(route):
+            request = route.request
+            final_attempts.append((request.headers.get("idempotency-key"), request.post_data))
+            attempt = len(final_attempts)
+            if attempt == 3:
+                route.fulfill(status=409, json={"detail": "Synthetic retry rejection"})
+                return
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            actual = response.json()
+            final_values.append(actual)
+            if attempt == 1:
+                route.fulfill(response=response, json={**actual, "receipt_id": first_id})
+            elif attempt == 2:
+                tamper_next_detail[0] = True
+                route.fulfill(response=response)
+            else:
+                route.fulfill(response=response)
+
+        def detail(route):
+            if not tamper_next_detail[0]:
+                route.continue_()
+                return
+            tamper_next_detail[0] = False
+            response = route.fetch()
+            value = response.json()
+            history = [{**r, "lot": "Incorrect fresh receipt metadata"} if
+                       r["id"] == final_values[0]["receipt_id"] else r
+                       for r in value["receipt_history"]]
+            tampered_reads.append(True)
+            route.fulfill(response=response, json={**value, "receipt_history": history})
+
+        receipt_pattern, detail_pattern = "**" + receipt_path, "**" + detail_path
+        staff.route(receipt_pattern, final_receipt)
+        staff.route(detail_pattern, detail)
+        try:
+            staff.get_by_role("button", name="Receive", exact=True).click()
+            self.ready(staff, "Receive goods · " + ref)
+            staff.get_by_label("Accepted quantity").fill("2")
+            staff.get_by_label("Lot reference (optional)").fill("  QA-LOT-TWO  ")
+            staff.get_by_label("Expiry date (optional)").fill("2027-07-01")
+            staff.get_by_label("Rejection reason / notes").fill("  Final delivery  ")
+            staff.get_by_role("button", name="Post receipt", exact=True).click()
+            for attempt in (1, 2, 3):
+                self.ready(staff, ref)
+                self.assertEqual(len(final_attempts), attempt)
+                self.expect(staff.locator(".procurement-success")).to_have_count(0)
+                self.expect(staff.locator("#toast")).not_to_have_text("Receipt recorded")
+                self.expect(staff.locator(".procurement-summary .pill")).to_have_text("Received")
+                self.expect(staff.locator("#main")).to_contain_text("previous receipt has no confirmed response")
+                self.expect(staff.get_by_role("button", name="Receive", exact=True)).to_have_count(0)
+                staff.get_by_role("button", name="Recover receipt", exact=True).click()
+                self.ready(staff, "Receive goods · " + ref)
+                self.expect(staff.get_by_label("Accepted quantity")).to_have_value("2")
+                self.expect(staff.get_by_label("Accepted quantity")).to_be_disabled()
+                self.expect(staff.get_by_label("Rejected quantity")).to_have_value("0")
+                self.expect(staff.get_by_label("Lot reference (optional)")).to_have_value("  QA-LOT-TWO  ")
+                self.expect(staff.get_by_label("Expiry date (optional)")).to_have_value("2027-07-01")
+                self.expect(staff.get_by_label("Rejection reason / notes")).to_have_value("  Final delivery  ")
+                staff.get_by_role("button", name="Retry same receipt", exact=True).click()
+            self.ready(staff, "Goods receipt recorded")
+            self.assertEqual(len(final_attempts), 4)
+            self.assertEqual(len(tampered_reads), 1)
+            self.assertTrue(final_attempts[0][0])
+            self.assertTrue(all(a == final_attempts[0] for a in final_attempts))
+            self.assertEqual(len(final_values), 3)
+            final_id = final_values[0]["receipt_id"]
+            self.assertNotEqual(final_id, first_id)
+            self.assertTrue(all(v["receipt_id"] == final_id for v in final_values))
+            self.expect(staff.locator(".procurement-success h2")).to_have_text(f"REC-{final_id}")
+        finally:
+            staff.unroute(receipt_pattern, final_receipt)
+            staff.unroute(detail_pattern, detail)
+        staff.get_by_role("button", name="View purchase order", exact=True).click()
+        self.ready(staff, ref)
+        self.expect(staff.get_by_role("button", name="Recover receipt", exact=True)).to_have_count(0)
+        self.expect(staff.locator("#main")).not_to_contain_text("Unit cost")
+        detail = get(staff, f"/purchase-orders/{po_id}")
+        self.assertTrue(detail["history_reconciled"])
+        self.assertEqual((detail["received"], detail["outstanding"], detail["rejected_total"]), (4, 0, 1))
+        self.assertEqual([r["id"] for r in detail["receipt_history"]], [final_id, first_id])
+        final_record = detail["receipt_history"][0]
+        self.assertEqual((final_record["accepted"], final_record["rejected"], final_record["lot"],
+                          final_record["expiry"], final_record["reason"]),
+                         (2, 0, "QA-LOT-TWO", "2027-07-01", "Final delivery"))
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute("SELECT on_hand,reserved FROM listings WHERE id=?", (listing_id,)).fetchone(),
+                             (12, 0))
+            self.assertEqual(db.execute(
+                "SELECT source,delta FROM movements WHERE listing_id=? AND kind='Receipt' ORDER BY id",
+                (listing_id,),
+            ).fetchall(), [(f"REC-{first_id}", 2), (f"REC-{final_id}", 2)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM receipts WHERE po_id=?", (po_id,)).fetchone()[0], 2)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM idempotency WHERE operation=?", (f"receipt:{po_id}",),
+            ).fetchone()[0], 2)
+
     def test_manager_supplier_maintenance_and_existing_purchase_order(self):
         manager = self.start_role("manager", 1024)
         self.go(manager, "Suppliers", 1024)

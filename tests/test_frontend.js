@@ -89,6 +89,10 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    const result=await fixture.draftWrite({endpoint,method,payload:JSON.parse(opts.body)});
    return response(result,fixture.draftWriteStatus??200);
   }
+  if(method==="POST"&&/^\/purchase-orders\/\d+\/(?:approve|receipts)$/.test(endpoint)&&fixture.poMutation){
+   const result=await fixture.poMutation({endpoint,method,payload:opts.body===undefined?undefined:JSON.parse(opts.body),headers:opts.headers});
+   return response(result,fixture.poMutationStatus??200);
+  }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
   if(endpoint==="/listings"){
    if(fixture.listingsFailure)return response({detail:"Product catalog unavailable"},503);
@@ -4403,7 +4407,7 @@ test("purchase order detail discards obsolete success and failure across refresh
 test("purchase order receipt confirmation requires a verified history reference and 401 clears the workspace",async()=>{
  const h=await harness("staff");
  h.run('state.procurementId=401;page="Receipt confirmation"');
- for(const acknowledgement of [null,{id:402,receipt_id:601},{id:401,receipt_id:999},{id:401,receipt_id:"601"},{id:401}]){
+ for(const acknowledgement of [null,{id:402,receipt_id:601},{id:401,receipt_id:999},{id:401,receipt_id:"601"},{id:401},{id:401,receipt_id:601}]){
   h.context.fixtureAcknowledgement=acknowledgement;
   h.run("state.procurementReceiptResult=fixtureAcknowledgement");
   const markup=await h.render("Receipt confirmation");
@@ -4411,7 +4415,10 @@ test("purchase order receipt confirmation requires a verified history reference 
   assert.match(markup,/REC-601/);
   assert.doesNotMatch(markup,/procurement-success|Goods receipt recorded|REC-999/);
  }
- h.run('state.procurementReceiptResult={id:401,receipt_id:601}');
+ const current=poDetailFixture("staff"),prior={...current,received:0,outstanding:5,status:"Approved",rejected_total:0,receipt_history:[]};
+ const row=current.receipt_history[0],payload={accepted:row.accepted,rejected:row.rejected,lot:row.lot,expiry:row.expiry,reason:row.reason};
+ h.context.verifiedReceiptResult={id:401,receipt_id:601,payload,before:prior,ack:mutationAck(current,{receipt_id:601,outstanding:3})};
+ h.run("state.procurementReceiptResult=verifiedReceiptResult");
  const confirmed=await h.render("Receipt confirmation");
  assert.match(confirmed,/Goods receipt recorded/);
  assert.match(confirmed,/procurement-success/);
@@ -4673,4 +4680,242 @@ test("PO draft ambiguous POST acknowledgements or detail reads never confirm or 
  assert.equal(h.run("page"),"Purchase order detail");
  assert.match(h.context.lastMarkup,/PO-0499/);
  assert.match(h.run('document.querySelector("#toast").textContent'),/draft created/i);
+});
+
+// S14/S15 mutation tests use exact acknowledgement and fresh-detail fixtures.
+// The only requests made are to the in-memory VM API, never to live data.
+const mutationPosts=h=>h.requests.filter(r=>r.method==="POST"&&/^\/purchase-orders\/\d+\/(?:approve|receipts)$/.test(r.endpoint));
+const mutationToast=h=>h.run('document.querySelector("#toast").textContent');
+function mutationAck(detail,extra={}){
+ const {receipt_history,rejected_total,history_reconciled,outstanding,...base}=detail;
+ return {...base,...extra};
+}
+function receiptMutationFixture(role,finish=false){
+ const before=poDetailFixture(role);
+ const payload={accepted:1,rejected:1,lot:" QA-LOT-2 ",expiry:"2027-02-01",reason:" QA damaged "};
+ const receipt={id:602,created:"2026-12-17T02:00:00Z",accepted:1,rejected:1,lot:"QA-LOT-2",expiry:"2027-02-01",reason:"QA damaged"};
+ const after={...before,received:3,outstanding:2,status:"Partial",rejected_total:2,receipt_history:[receipt,...before.receipt_history]};
+ const detail=finish?{...after,received:5,outstanding:0,status:"Received",receipt_history:[{...receipt,id:603,created:"2026-12-17T03:00:00Z",accepted:2,rejected:0,lot:"Other staff receipt",expiry:"",reason:""},...after.receipt_history]}:after;
+ const ack=mutationAck(after,{receipt_id:602,outstanding:2});
+ return {before,payload,receipt,detail,ack,request:{id:401,idem:"fixture-receipt-key",before,payload}};
+}
+function bindPOMutation(h,type,payload={}){
+ const submitted=form({...payload}),events={},error=node(),button=node(),preview=node(),fieldset=node();
+ submitted.isConnected=true;button.disabled=false;fieldset.disabled=false;
+ submitted.elements=[button];
+ for(const [name,value] of Object.entries(payload)){
+  const control=node();control.name=name;control.value=String(value);control.valueAsNumber=typeof value==="number"?value:Number(value);
+  control.disabled=false;control.required=false;control.setCustomValidity=message=>{control.validationMessage=message};
+  submitted.elements.push(control);submitted.elements[name]=control;
+ }
+ submitted.elements.namedItem=k=>submitted.elements[k]||null;
+ submitted.addEventListener=(type,fn)=>{events[type]=fn};
+ submitted.querySelector=selector=>{
+  if(selector.includes("submit"))return button;
+  if(selector.includes("Error"))return error;
+  if(selector==="fieldset")return fieldset;
+  const fieldName=selector.match(/name=["']?([\w_]+)/)?.[1];
+  return submitted.elements[fieldName]||null;
+ };
+ submitted.querySelectorAll=()=>submitted.elements;
+ const original=h.context.document.querySelector.bind(h.context.document);
+ const bindings={"#procurementApprove":type==="approval"?submitted:null,
+  "#procurementReceipt":type==="receipt"?submitted:null,"#procurementFilters":null,
+  "#procurementDraft":null,"#procurementReceiptPreview":preview};
+ h.context.document.querySelector=selector=>Object.hasOwn(bindings,selector)?bindings[selector]:original(selector);
+ h.run("procurementBind()");
+ assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){}}),input:()=>events.input?.({}),submitted,button,error,preview,fieldset};
+}
+
+test("PO mutation acknowledgements verify immutable selected identity, role cost, lifecycle and receipt quantity",async()=>{
+ const manager=await harness("manager");
+ manager.context.fixtureBefore=draft;
+ manager.context.fixtureAck=mutationAck({...draft,status:"Approved"});
+ assert.equal(manager.run("procurementApprovalAcknowledged(fixtureAck,fixtureBefore)"),true);
+ const approvalBase=manager.context.fixtureAck;
+ for(const override of [{id:999},{store_id:2},{supplier_id:302},{listing_id:102},{qty:4},{cost:1501},{eta:"2026-12-19"},{created:"not a date"},
+  {status:"Draft"},{status:"Partial"},{status:"Received",received:5},{received:1},{received:"0"}]){
+  manager.context.fixtureAck={...approvalBase,...override};
+  assert.equal(manager.run("procurementApprovalAcknowledged(fixtureAck,fixtureBefore)"),false,JSON.stringify(override));
+ }
+ for(const role of ["manager","staff"]){
+  const h=await harness(role),{ack,request}=receiptMutationFixture(role);
+  h.context.fixtureRequest=request;h.context.fixtureAck=ack;
+  assert.equal(h.run("procurementReceiptAcknowledged(fixtureAck,fixtureRequest)"),true);
+  const invalid=[{id:402},{store_id:2},{supplier_id:302},{listing_id:102},{qty:6},{eta:"2026-12-19"},
+   {created:"not-a-date"},{received:2,outstanding:3},{received:3,outstanding:1},{receipt_id:601},{receipt_id:0},{receipt_id:"602"},{receipt_id:1.2},
+   {status:"Approved"},{status:"Draft"},{status:"Received",received:3,outstanding:2},role==="staff"?{cost:1500}:{cost:1501}];
+  for(const fields of invalid){
+   h.context.fixtureAck={...ack,...fields};
+   assert.equal(h.run("procurementReceiptAcknowledged(fixtureAck,fixtureRequest)"),false,role+" "+JSON.stringify(fields));
+  }
+ }
+});
+
+test("receipt reconciliation verifies exact posted fields, prior history and cumulative accepted at acknowledged receipt ID",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role),{ack,request,detail,receipt,before}=receiptMutationFixture(role,true);
+  h.context.fixtureRequest=request;h.context.fixtureAck=ack;h.context.fixtureDetail=detail;
+  assert.equal(h.run("procurementReceiptVerified(fixtureDetail,fixtureAck,fixtureRequest)"),true);
+  // Later distinct receipts are allowed, but the matching row and its prior history are immutable.
+  const invalid=[
+   {...detail,store_id:2},{...detail,history_reconciled:false},
+   {...detail,receipt_history:[{...detail.receipt_history[0],accepted:3},before.receipt_history[0]],rejected_total:1},
+   {...detail,receipt_history:[detail.receipt_history[0],{...receipt,id:604},before.receipt_history[0]].sort((a,b)=>b.id-a.id)},
+   ...[{lot:"different"},{reason:"different"},{expiry:"2027-03-01"},{rejected:0}].map(fields=>({...detail,receipt_history:[detail.receipt_history[0],{...receipt,...fields},before.receipt_history[0]]})),
+   {...detail,receipt_history:[...detail.receipt_history.slice(0,2),{...before.receipt_history[0],reason:"tampered prior history"}]}
+  ];
+  for(const candidate of invalid){
+   h.context.fixtureDetail=candidate;assert.equal(h.run("procurementReceiptVerified(fixtureDetail,fixtureAck,fixtureRequest)"),false);
+  }
+  h.context.fixtureDetail=detail;
+  h.context.fixtureAck={...ack,received:4,outstanding:1}; // both shape and current history valid, but ack does not match cumulative state
+  assert.equal(h.run("procurementReceiptAcknowledged(fixtureAck,fixtureRequest)"),true);
+  assert.equal(h.run("procurementReceiptVerified(fixtureDetail,fixtureAck,fixtureRequest)"),false);
+ }
+});
+
+test("receipt payload validates whole quantities, outstanding, text and canonical expiry",async()=>{
+ const h=await harness("manager"),{payload}=receiptMutationFixture("manager");
+ h.context.fixturePayload=payload;assert.equal(h.run("procurementReceiptPayloadValid(fixturePayload,3)"),true);
+ for(const override of [{accepted:0,rejected:0},{accepted:-1},{accepted:1.5},{accepted:"1"},{accepted:3,rejected:1},
+  {lot:"x".repeat(501)},{lot:42},{expiry:"2027-02-29"},{reason:" "},{reason:"x".repeat(501)}]){
+  h.context.fixturePayload={...payload,...override};
+  assert.equal(h.run("procurementReceiptPayloadValid(fixturePayload,3)"),false,JSON.stringify(override));
+ }
+ h.context.fixturePayload={...payload,accepted:0,rejected:2};
+ assert.equal(h.run("procurementReceiptPayloadValid(fixturePayload,3)"),true);
+});
+
+test("approval requires matching POST and fresh reconciled detail; ambiguous Draft is reviewed explicitly without repeat",async()=>{
+ const h=await harness("manager"),approved={...draft,status:"Approved"};
+ for(const [ack,detail] of [[mutationAck({...approved,store_id:2}),draft],[mutationAck(approved),draft],[null,draft]]){
+  await h.action("approve:402");
+  const count=mutationPosts(h).length;
+  h.fixture.poMutation=({endpoint})=>{
+   assert.equal(endpoint,"/purchase-orders/402/approve");
+   h.fixture.poDetails={402:detail};return ack;
+  };
+  await bindPOMutation(h,"approval").send();
+  assert.equal(mutationPosts(h).length,count+1);
+  assert.ok(h.run("state.procurementApprovalNotices[402]"));
+  assert.doesNotMatch(mutationToast(h),/^Purchase order approved$/);
+  assert.match(h.context.lastMarkup,/po-approval-reviewed:402/);
+  assert.doesNotMatch(h.context.lastMarkup,/id="procurementApprove"/);
+  const blocked=await h.action("approve:402");
+  assert.doesNotMatch(blocked,/id="procurementApprove"/);
+  assert.equal(mutationPosts(h).length,count+1);
+  await h.action("po:402");
+  await h.action("po-approval-reviewed:402");
+  assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
+ }
+ h.fixture.poDetails={402:draft};await h.action("approve:402");
+ h.fixture.poMutation=()=>({detail:"Invalid request"});h.fixture.poMutationStatus=422;
+ await bindPOMutation(h,"approval").send();
+ assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
+ assert.match(mutationToast(h),/rejected/i);
+ delete h.fixture.poMutationStatus;
+ await h.action("approve:402");
+ h.fixture.poMutation=()=>{h.fixture.poDetails={402:approved};return mutationAck(approved);};
+ const readStart=h.requests.length;
+ await bindPOMutation(h,"approval").send();
+ assert.match(mutationToast(h),/Purchase order approved/);
+ assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
+ assert.equal(h.run("page"),"Purchase order detail");
+ assert.ok(h.requests.slice(readStart).some(r=>r.method==="GET"&&r.endpoint==="/purchase-orders/402"));
+});
+
+test("receipt ambiguity retains exact request even after fully received and definite replay rejection",async()=>{
+ const h=await harness("staff"),{ack,payload,detail}=receiptMutationFixture("staff",true);
+ await h.action("receive:401");
+ h.fixture.poMutation=({payload:posted})=>{
+  assert.equal(posted.accepted,payload.accepted);assert.equal(posted.rejected,payload.rejected);
+  h.fixture.poDetails={401:detail};
+  return {...ack,receipt_id:"602"}; // 2xx malformed response from completed transaction
+ };
+ await bindPOMutation(h,"receipt",payload).send();
+ assert.equal(h.run("state.procurementPendings[401].inFlight"),false);
+ assert.equal(h.run("state.procurementReceiptResult==null"),true);
+ assert.doesNotMatch(mutationToast(h),/^Receipt recorded$/);
+ assert.match(h.context.lastMarkup,/Recover receipt/);
+ const first=mutationPosts(h)[0];
+ assert.ok(first.headers["Idempotency-Key"]);
+ const snapshot=h.run("JSON.stringify(state.procurementPendings[401].before)");
+ assert.equal(JSON.parse(snapshot).received,2);
+ await h.action("receive:401");
+ h.fixture.poMutation=()=>({detail:"Replay rejected"});h.fixture.poMutationStatus=409;
+ await bindPOMutation(h,"receipt",payload).send();
+ assert.equal(h.run("state.procurementPendings[401].inFlight"),false);
+ assert.equal(h.run("JSON.stringify(state.procurementPendings[401].before)"),snapshot);
+ assert.equal(h.run("state.procurementReceiptResult==null"),true);
+ assert.match(h.context.lastMarkup,/Recover receipt/);
+ delete h.fixture.poMutationStatus;
+ await h.action("receive:401");
+ h.fixture.poMutation=()=>ack;
+ await bindPOMutation(h,"receipt",payload).send();
+ const posts=mutationPosts(h);
+ assert.equal(posts.length,3);
+ for(const post of posts){assert.equal(post.body,first.body);assert.equal(post.headers["Idempotency-Key"],first.headers["Idempotency-Key"]);}
+ assert.equal(h.run("state.procurementPendings?.[401]==null"),true);
+ assert.match(mutationToast(h),/Receipt recorded/);
+ assert.equal(h.run("page"),"Receipt confirmation");
+ assert.match(h.context.lastMarkup,/Goods receipt recorded/);
+ assert.match(h.context.lastMarkup,/REC-602/);
+ assert.doesNotMatch(h.context.lastMarkup,/Unit cost|Ordered cost/);
+});
+
+test("receipt response needs a fresh exact history: failure and mismatch remain uncertain; first definite rejection clears",async()=>{
+ const h=await harness("manager"),{ack,payload,detail,before}=receiptMutationFixture("manager");
+ // Rejection of the first request is not an uncertain replay.
+ await h.action("receive:401");
+ h.fixture.poMutation=()=>({detail:"Invalid receipt"});h.fixture.poMutationStatus=422;
+ await bindPOMutation(h,"receipt",payload).send();
+ assert.equal(h.run("state.procurementPendings?.[401]==null"),true);
+ delete h.fixture.poMutationStatus;
+ await h.action("receive:401");
+ h.fixture.poMutation=()=>{h.fixture.poDetailStatus=503;return ack;};
+ await bindPOMutation(h,"receipt",payload).send();
+ assert.ok(h.run("state.procurementPendings[401]"));
+ assert.doesNotMatch(mutationToast(h),/^Receipt recorded$/);
+ delete h.fixture.poDetailStatus;
+ h.fixture.poDetails={401:before};await h.action("receive:401");
+ h.fixture.poMutation=()=>{h.fixture.poDetails={401:{...detail,receipt_history:[{...detail.receipt_history[0],lot:"Wrong lot"},...detail.receipt_history.slice(1)]}};return ack;};
+ await bindPOMutation(h,"receipt",payload).send();
+ assert.ok(h.run("state.procurementPendings[401]"));
+ assert.doesNotMatch(mutationToast(h),/^Receipt recorded$/);
+ h.fixture.poDetails={401:detail};await h.action("receive:401");
+ h.fixture.poMutation=()=>ack;
+ const start=h.requests.length;
+ await bindPOMutation(h,"receipt",payload).send();
+ assert.equal(h.run("state.procurementPendings?.[401]==null"),true);
+ assert.match(h.context.lastMarkup,/Goods receipt recorded/);
+ assert.ok(h.requests.slice(start).some(r=>r.endpoint==="/purchase-orders/401"&&r.method==="GET"));
+ // A subsequent read which changes the exact posted receipt must not display old success.
+ h.fixture.poDetails={401:{...detail,receipt_history:[{...detail.receipt_history[0],lot:"Wrong lot"},...detail.receipt_history.slice(1)]}};
+ assert.doesNotMatch(await h.render("Receipt confirmation"),/procurement-success|Goods receipt recorded/);
+});
+
+test("PO mutation handlers reject detached and obsolete forms and discard old-session acknowledgements",async()=>{
+ const manager=await harness("manager");
+ await manager.action("approve:402");
+ const detached=bindPOMutation(manager,"approval");detached.submitted.isConnected=false;await detached.send();
+ await manager.action("approve:402");
+ const obsolete=bindPOMutation(manager,"approval");await manager.action("po:402");await obsolete.send();
+ assert.equal(mutationPosts(manager).length,0);
+ // In-flight response from a previous actor cannot alter replacement-session state or toast.
+ await manager.action("approve:402");
+ manager.fixture.poMutation=()=>new Promise(resolve=>manager.fixture.releaseMutation=()=>resolve(mutationAck({...draft,status:"Approved"})));
+ const posting=bindPOMutation(manager,"approval").send();
+ await new Promise(setImmediate);
+ assert.equal(typeof manager.fixture.releaseMutation,"function");
+ manager.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+ manager.fixture.releaseMutation();await posting;
+ assert.equal(manager.run("Object.keys(state).length"),0);
+ assert.doesNotMatch(mutationToast(manager),/Purchase order approved/);
+ const staff=await harness("staff");
+ const {payload}=receiptMutationFixture("staff");
+ await staff.action("receive:401");
+ const stale=bindPOMutation(staff,"receipt",payload);await staff.action("po:401");await stale.send();
+ assert.equal(mutationPosts(staff).length,0);
 });
