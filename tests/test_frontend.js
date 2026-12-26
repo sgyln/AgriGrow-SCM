@@ -85,6 +85,10 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   if(["POST","PATCH"].includes(method)&&/^\/admin\/stores(?:\/\d+)?$/.test(endpoint)&&fixture.storeWrite){
    return response(await fixture.storeWrite({endpoint,method,payload:JSON.parse(opts.body)}));
   }
+  if(method==="POST"&&endpoint==="/purchase-orders"&&fixture.draftWrite){
+   const result=await fixture.draftWrite({endpoint,method,payload:JSON.parse(opts.body)});
+   return response(result,fixture.draftWriteStatus??200);
+  }
   if(method!=="GET")throw Error("Unexpected fixture mutation "+method+" "+endpoint);
   if(endpoint==="/listings"){
    if(fixture.listingsFailure)return response({detail:"Product catalog unavailable"},503);
@@ -153,7 +157,11 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdLedger){fixture.holdLedger=false;return await new Promise(resolve=>fixture.releaseLedger=()=>resolve(result));}
    return result;
   }
-  if(endpoint==="/suppliers"&&fixture.supplierFailure)return response({detail:"Supplier directory unavailable"},503);
+  if(endpoint==="/suppliers"){
+   const result=fixture.supplierFailure?response({detail:fixture.draftSupplierError?"Sensitive synthetic supplier upstream failure":"Supplier directory unavailable"},503):response(fixture.suppliers);
+   if(fixture.holdSuppliers){fixture.holdSuppliers=false;return await new Promise(resolve=>fixture.releaseSuppliers=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/purchase-orders"&&fixture.purchaseOrdersFailure)return response({detail:"Purchase orders unavailable"},503);
   if(endpoint==="/purchase-orders"&&Object.hasOwn(fixture,"dashboardPurchaseOrders"))return response(fixture.dashboardPurchaseOrders);
   const poDetailPath=endpoint.match(/^\/purchase-orders\/(\d+)$/);
@@ -4423,4 +4431,246 @@ test("purchase order receipt confirmation requires a verified history reference 
  assert.match(h.run("app.innerHTML"),/Sign in/);
  assert.doesNotMatch(h.run("app.innerHTML"),/REC-601|Sensitive synthetic upstream detail/);
  assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+// S13 validates both dependency snapshots before exposing any selectable IDs,
+// retains unresolved non-idempotent writes, and verifies the created record
+// against fresh authenticated detail. All API fixtures stay in the Node VM.
+const draftValues={supplier_id:"301",listing_id:"101",qty:"5",cost:"15.00",eta:"2026-12-28"};
+const draftPayload={supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-28"};
+const draftDependencyReads=h=>h.requests.filter(r=>["/suppliers","/inventory"].includes(r.endpoint));
+const draftPosts=h=>h.requests.filter(r=>r.endpoint==="/purchase-orders"&&r.method==="POST");
+function assertDraftDependencyError(markup){
+ assert.match(markup,/procurement-draft-error/);
+ assert.match(markup,/role="alert"/);
+ assert.match(markup,/data-act="po-draft-refresh"/);
+ assert.doesNotMatch(markup,/id="procurementDraft"|<option|Save draft|Foreign private|Sensitive synthetic/);
+}
+test("PO draft offers only verified active same-store dependency options and reloads both collections",async()=>{
+ const h=await harness("manager");
+ const retiredSupplier={...supplier,id:302,name:"Retired supplier",active:0};
+ const retiredListing={...product,id:102,name:"Retired listing",active:0};
+ h.fixture.suppliers=[supplier,retiredSupplier];
+ h.fixture.dashboardInventory=[product,retiredListing];
+ let markup=await h.action("newpo");
+ assert.match(markup,/id="procurementDraft"/);
+ assert.match(markup,/Supply &lt;unsafe&gt;/);
+ assert.match(markup,/Rice &lt;unsafe&gt;[^<]*bag/);
+ assert.doesNotMatch(markup,/Retired supplier|Retired listing/);
+ assert.deepEqual(draftDependencyReads(h).map(r=>r.endpoint).sort(),["/inventory","/suppliers"]);
+ assert.ok(draftDependencyReads(h).every(r=>r.method==="GET"&&!Object.hasOwn(r.query,"store_id")));
+ // Both successful but inactive/empty is not malformed or unavailable.
+ for(const [suppliers,inventory] of [[[retiredSupplier],[product]],[[supplier],[retiredListing]],[[],[]]]){
+  h.fixture.suppliers=suppliers;h.fixture.dashboardInventory=inventory;
+  markup=await h.action("po-draft-refresh");
+  assert.doesNotMatch(markup,/procurement-draft-error|id="procurementDraft"|<option|Save draft/);
+  assert.match(markup,/active supplier|active (?:product|listing)|Add a supplier/i);
+ }
+ h.fixture.suppliers=[{...supplier,name:"Fresh supplier"}];
+ h.fixture.dashboardInventory=[{...product,name:"Fresh listing"}];
+ markup=await h.action("po-draft-refresh");
+ assert.match(markup,/Fresh supplier/);assert.match(markup,/Fresh listing/);
+ assert.doesNotMatch(markup,/Supply &lt;unsafe&gt;|Rice &lt;unsafe&gt;/);
+ assert.equal(draftDependencyReads(h).length,10);
+ assert.equal(draftPosts(h).length,0);
+});
+
+test("PO draft dependency validation rejects malformed and foreign snapshots instead of stale or partial choices",async()=>{
+ const h=await harness("manager");
+ await h.action("newpo");
+ const invalidSuppliers=[null,{},[null],[supplier,supplier],[{...supplier,id:"301"}],[{...supplier,id:0}],
+  [{...supplier,active:"1"}],[{...supplier,name:" "}],[{...supplier,lead_days:-1}],
+  [{...supplier,store_id:2,name:"Foreign private supplier"}]];
+ const invalidInventory=[null,{},[null],[product,product],[{...product,id:"101"}],[{...product,active:true}],
+  [{...product,unit:""}],[{...product,available:99}],[{...product,reserved:6}],
+  [{...product,store_id:2,name:"Foreign private listing"}]];
+ for(const value of invalidSuppliers){h.fixture.suppliers=value;assertDraftDependencyError(await h.action("po-draft-refresh"));}
+ h.fixture.suppliers=[supplier];
+ for(const value of invalidInventory){h.fixture.dashboardInventory=value;assertDraftDependencyError(await h.action("po-draft-refresh"));}
+ h.fixture.dashboardInventory=[product];
+ h.fixture.draftSupplierError=true;
+ for(const failure of ["supplierFailure","inventoryFailure"]){
+  h.fixture[failure]=true;
+  assertDraftDependencyError(await h.action("po-draft-refresh"));
+  h.fixture[failure]=false;
+ }
+ // A valid empty counterpart must not mask a dependency failure.
+ h.fixture.suppliers=[];h.fixture.inventoryFailure=true;assertDraftDependencyError(await h.action("po-draft-refresh"));
+ h.fixture.suppliers=[supplier];h.fixture.inventoryFailure=false;
+ assert.match(await h.action("po-draft-refresh"),/id="procurementDraft"/);
+ assert.equal(draftPosts(h).length,0);
+});
+
+test("PO draft discards obsolete dependency results across refresh and session; non-managers cannot access dependencies",async()=>{
+ const h=await harness("manager");
+ await h.action("newpo");
+ for(const resource of ["Suppliers","Inventory"]){
+  const held="hold"+resource,release="release"+resource;
+  h.fixture.suppliers=[{...supplier,name:"Obsolete supplier"}];h.fixture.dashboardInventory=[{...product,name:"Obsolete product"}];
+  h.fixture[held]=true;
+  const old=h.run("procurementScreen()");
+  await new Promise(setImmediate);
+  assert.equal(typeof h.fixture[release],"function");
+  h.fixture.suppliers=[{...supplier,name:"Current supplier"}];h.fixture.dashboardInventory=[{...product,name:"Current product"}];
+  assert.match(await h.action("po-draft-refresh"),/Current supplier/);
+  h.fixture[release]();
+  assert.equal(await old,null);
+  assert.doesNotMatch(h.context.lastMarkup,/Obsolete supplier|Obsolete product/);
+ }
+ h.fixture.holdInventory=true;const old=h.run("procurementScreen()");
+ await new Promise(setImmediate);
+ h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+ h.fixture.releaseInventory();assert.equal(await old,null);
+ assert.equal(h.run("user.id"),999);
+ assert.equal(h.run("Object.keys(state).length"),0);
+ for(const role of ["staff","farmer","admin"]){
+  const other=await harness(role);
+  assert.equal(other.run('applyRoute("#/purchase-order-draft")'),false);
+  await assert.rejects(other.run('page="Purchase order draft";procurementScreen()'),/manager|role|unavailable/i);
+  assert.equal(draftDependencyReads(other).length,0);
+ }
+ assert.equal(draftPosts(h).length,0);
+});
+
+test("PO draft input parser requires exact active selections, bounded whole base units and decimal centavos",async()=>{
+ const h=await harness("manager");
+ h.context.validDraftValues=draftValues;
+ h.context.draftSuppliers=[supplier,{...supplier,id:302,active:0}];
+ h.context.draftListings=[product,{...product,id:102,active:0}];
+ const parsed=values=>{
+  h.context.draftInputs={...draftValues,...values};
+  return JSON.parse(h.run("JSON.stringify(procurementDraftValues(draftInputs,draftSuppliers,draftListings))"));
+ };
+ assert.deepEqual(parsed({}).payload,draftPayload);
+ assert.equal(parsed({cost:"0"}).payload.cost,0);
+ assert.equal(parsed({cost:"0.01"}).payload.cost,1);
+ assert.equal(parsed({cost:"19.9"}).payload.cost,1990);
+ assert.equal(parsed({cost:"21474836.47",qty:"2147483647"}).payload.cost,2147483647);
+ const invalid=[
+  {supplier_id:"302"},{supplier_id:"0"},{supplier_id:"0301"},{supplier_id:"301.0"},{supplier_id:"301e0"},
+  {supplier_id:301},{supplier_id:"999"},{listing_id:"102"},{listing_id:"101.0"},{listing_id:"999"},
+  {qty:"0"},{qty:"-1"},{qty:"1.5"},{qty:"1e3"},{qty:"2147483648"},{qty:""},{qty:" 5"},
+  {cost:""},{cost:"-0.01"},{cost:"0.009"},{cost:"1e2"},{cost:"1,000"},{cost:"21474836.48"},{cost:" 15"},
+  {eta:""},{eta:"2026-02-29"},{eta:"2026-12-2"},{eta:"2026-13-01"}
+ ];
+ for(const fields of invalid)assert.equal(parsed(fields),null,JSON.stringify(fields));
+ assert.ok(parsed({eta:"2028-02-29"}));
+ assert.equal(draftPosts(h).length,0);
+});
+
+function bindProcurementDraft(h,values=draftValues){
+ const submitted=form({...values}),events={},error=node(),button=node(),preview=node();
+ submitted.isConnected=true;button.disabled=false;
+ submitted.elements=[button];
+ for(const [name,value] of Object.entries(values)){
+  const control=node();control.name=name;control.value=value;control.valueAsNumber=Number(value);
+  control.disabled=false;control.selectedOptions=[{textContent:name==="supplier_id"?supplier.name:product.name}];
+  control.setCustomValidity=message=>{control.validationMessage=message};
+  submitted.elements.push(control);submitted.elements[name]=control;
+ }
+ submitted.elements.namedItem=k=>submitted.elements[k]||null;
+ const fields={supplier_id:submitted.elements.supplier_id,listing_id:submitted.elements.listing_id,qty:submitted.elements.qty,cost:submitted.elements.cost,eta:submitted.elements.eta};
+ submitted.addEventListener=(type,fn)=>{events[type]=fn};
+ submitted.querySelector=selector=>{
+  if(selector.includes("submit"))return button;
+  if(selector==="#procurementDraftError")return error;
+  const fieldName=selector.match(/name=["']?([\w_]+)/)?.[1];
+  return fields[fieldName]||null;
+ };
+ submitted.querySelectorAll=()=>submitted.elements;
+ const original=h.context.document.querySelector.bind(h.context.document);
+ h.context.document.querySelector=selector=>({
+  "#procurementDraft":submitted,"#procurementDraftPreview":preview,"#procurementFilters":null,
+  "#procurementApprove":null,"#procurementReceipt":null
+ }[selector]??(selector==="#procurementFilters"||selector==="#procurementApprove"||selector==="#procurementReceipt"?null:original(selector)));
+ h.run("procurementBind()");
+ assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){}}),input:()=>events.input?.({}),submitted,button,error,preview};
+}
+function draftCreated(changes={}){
+ return {...draft,id:499,supplier_id:draftPayload.supplier_id,listing_id:draftPayload.listing_id,qty:draftPayload.qty,
+  cost:draftPayload.cost,eta:draftPayload.eta,outstanding:draftPayload.qty,...changes};
+}
+test("PO draft exact preview uses integer centavos and rejects tampered or detached forms without posting",async()=>{
+ const h=await harness("manager");
+ await h.action("newpo");
+ const large=bindProcurementDraft(h,{...draftValues,qty:"2147483647",cost:"21474836.47"});
+ assert.match(large.preview.innerHTML,/₱46,116,860,141,324,206\.09/);
+ assert.match(large.preview.innerHTML,/bag/i);
+ for(const fields of [{qty:"0"},{cost:"1.001"},{listing_id:"999"},{supplier_id:"999"},{eta:"2026-02-29"}]){
+  await h.action("newpo");
+  const invalid=bindProcurementDraft(h,{...draftValues,...fields});
+  assert.doesNotMatch(invalid.preview.innerHTML,/NaN|Infinity/);
+  await invalid.send();
+ }
+ await h.action("newpo");
+ const detached=bindProcurementDraft(h);
+ detached.submitted.isConnected=false;await detached.send();
+ await h.action("newpo");
+ const obsolete=bindProcurementDraft(h);await h.action("po-draft-refresh");await obsolete.send();
+ assert.equal(draftPosts(h).length,0);
+ assert.equal(h.run("state.procurementDraftNotice==null"),true);
+});
+
+test("PO draft ambiguous POST acknowledgements or detail reads never confirm or automatically repeat creation",async()=>{
+ const scenarios=[
+  [null,draftCreated()],
+  [draftCreated({id:"499"}),draftCreated()],
+  [draftCreated({store_id:2}),draftCreated()],
+  [draftCreated({listing_id:999}),draftCreated()],
+  [draftCreated({cost:1}),draftCreated()],
+  [draftCreated({status:"Approved"}),draftCreated()],
+  [draftCreated(),draftCreated({qty:4,outstanding:4})],
+  [draftCreated(),draftCreated({history_reconciled:false})],
+  [draftCreated(),draftCreated({receipt_history:[{...po.receipt_history[0],accepted:0,rejected:1}],rejected_total:1})],
+  [draftCreated(),null]
+ ];
+ const h=await harness("manager");
+ for(const [ack,detail] of scenarios){
+  h.fixture.poDetails={499:detail};
+  h.fixture.draftWrite=({payload})=>{assert.deepEqual(payload,draftPayload);return ack};
+  h.fixture.dashboardPurchaseOrders=[draftCreated()];
+  await h.action("newpo");
+  const before=draftPosts(h).length;
+  await bindProcurementDraft(h).send();
+  assert.equal(draftPosts(h).length,before+1);
+  assert.equal(h.run("state.procurementDraftNotice.inFlight"),false);
+  assert.match(h.run('document.querySelector("#toast").textContent'),/not confirmed/i);
+  assert.match(h.context.lastMarkup,/Draft creation not confirmed/);
+  assert.doesNotMatch(h.context.lastMarkup,/data-act="newpo"/);
+  assert.match(await h.action("newpo"),/Review earlier draft/);
+  assert.equal(draftPosts(h).length,before+1);
+  if(ack===null){
+   // A matching list is merely review context, not successful write proof.
+   // An unavailable/foreign list or obsolete rendered snapshot cannot clear review.
+   h.fixture.dashboardPurchaseOrders=[draftCreated({store_id:2})];
+   await assert.rejects(h.render("Purchase orders"),/Purchase order data unavailable/i);
+   await assert.rejects(h.action("po-draft-reviewed"),/Review the purchase order list/);
+   assert.ok(h.run("state.procurementDraftNotice"));
+   h.fixture.dashboardPurchaseOrders=[draftCreated()];
+   await h.render("Purchase orders");
+   h.run("++renderId");
+   await assert.rejects(h.action("po-draft-reviewed"),/Review the purchase order list/);
+   assert.ok(h.run("state.procurementDraftNotice"));
+  }
+  await h.render("Purchase orders");
+  await h.action("po-draft-reviewed");
+ }
+ // Definitive write rejection is different from an unverifiable successful response.
+ h.fixture.draftWrite=()=>({detail:"Invalid request"});h.fixture.draftWriteStatus=422;
+ await h.action("newpo");
+ await bindProcurementDraft(h).send();
+ assert.equal(h.run("state.procurementDraftNotice==null"),true);
+ delete h.fixture.draftWriteStatus;
+ // A matching POST response alone is not enough; observe the fresh detail read.
+ h.fixture.poDetails={499:draftCreated()};
+ h.fixture.draftWrite=()=>draftCreated();
+ await h.action("newpo");
+ const readStart=h.requests.length;
+ await bindProcurementDraft(h).send();
+ assert.ok(h.requests.slice(readStart).some(r=>r.method==="GET"&&r.endpoint==="/purchase-orders/499"));
+ assert.equal(h.run("state.procurementDraftNotice==null"),true);
+ assert.equal(h.run("page"),"Purchase order detail");
+ assert.match(h.context.lastMarkup,/PO-0499/);
+ assert.match(h.run('document.querySelector("#toast").textContent'),/draft created/i);
 });

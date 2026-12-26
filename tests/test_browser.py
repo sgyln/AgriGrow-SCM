@@ -2470,6 +2470,252 @@ class BrowserAcceptance(unittest.TestCase):
         finally:
             staff.unroute(pattern, empty_list)
 
+    def test_purchase_order_draft_verified_choices_and_exact_preview(self):
+        # All fixtures, including both real draft writes, belong to this
+        # suite's isolated loopback SQLite database and are removed afterward.
+        prefix = "QA S13 " + secrets.token_hex(4)
+        manager = self.start_role("manager", 390)
+        headers = {"Authorization": "Bearer " + manager.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def get(path):
+            reply = manager.request.get(self.url + "/api/v1" + path, headers=headers)
+            self.assertEqual(reply.status, 200)
+            return reply.json()
+
+        own = get("/me")["store_id"]
+        supplier_ids, listing_ids = {}, {}
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            foreign = db.execute("SELECT id FROM stores WHERE id<>? LIMIT 1", (own,)).fetchone()[0]
+            for label, sid, active in (("own active", own, 1), ("own inactive", own, 0), ("foreign", foreign, 1)):
+                supplier_ids[label] = db.execute(
+                    "INSERT INTO suppliers(store_id,name,contact,lead_days,active) VALUES(?,?,?,?,?)",
+                    (sid, prefix + " " + label + " supplier", "Synthetic local only", 2, active),
+                ).lastrowid
+                listing_ids[label] = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,threshold,active) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (sid, prefix + " " + label, prefix + " " + label + " product", "Seeds",
+                     "QA sack", 27500, 5, 1, active),
+                ).lastrowid
+
+        def remove_fixtures():
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                for supplier_id in supplier_ids.values():
+                    for (po_id,) in db.execute("SELECT id FROM pos WHERE supplier_id=?", (supplier_id,)):
+                        db.execute("DELETE FROM audit WHERE entity='PO' AND ref=?", (po_id,))
+                        db.execute("DELETE FROM pos WHERE id=?", (po_id,))
+                    db.execute("DELETE FROM suppliers WHERE id=?", (supplier_id,))
+                for listing_id in listing_ids.values():
+                    db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+        self.addCleanup(remove_fixtures)
+
+        suppliers = get("/suppliers")
+        inventory = get("/inventory")
+        self.assertTrue(all(r["store_id"] == own for r in suppliers + inventory))
+        self.assertIn(supplier_ids["own inactive"], {r["id"] for r in suppliers})
+        self.assertIn(listing_ids["own inactive"], {r["id"] for r in inventory})
+        self.assertNotIn(supplier_ids["foreign"], {r["id"] for r in suppliers})
+        self.assertNotIn(listing_ids["foreign"], {r["id"] for r in inventory})
+        active_suppliers = {str(r["id"]) for r in suppliers if r["active"] == 1}
+        active_listings = {str(r["id"]) for r in inventory if r["active"] == 1}
+
+        def unchanged_stock():
+            with sqlite3.connect(self.fixture_db) as db:
+                return {
+                    "listings": db.execute("SELECT id,on_hand,reserved FROM listings ORDER BY id").fetchall(),
+                    "receipts": db.execute("SELECT * FROM receipts ORDER BY id").fetchall(),
+                    "movements": db.execute("SELECT * FROM movements ORDER BY id").fetchall(),
+                }
+
+        stock_before = unchanged_stock()
+        requests = []
+        manager.on("request", lambda req: requests.append((req.method, urlsplit(req.url).path))
+                   if "/api/v1/" in req.url else None)
+        main = manager.locator("#main")
+        form = main.locator("#procurementDraft")
+        preview = main.locator("#procurementDraftPreview")
+        supplier_select = form.locator('select[name="supplier_id"]')
+        listing_select = form.locator('select[name="listing_id"]')
+        retry = main.get_by_role("button", name="Retry draft data", exact=True)
+        source_routes = ("/suppliers", "/inventory")
+
+        def assert_valid_choices():
+            self.ready(manager, "Create purchase order")
+            self.expect(form).to_be_visible()
+            self.expect(main.locator(".procurement-draft-error")).to_have_count(0)
+            self.assertEqual(set(supplier_select.locator("option").evaluate_all(
+                "options => options.map(o => o.value).filter(Boolean)")), active_suppliers)
+            self.assertEqual(set(listing_select.locator("option").evaluate_all(
+                "options => options.map(o => o.value).filter(Boolean)")), active_listings)
+            self.expect(main).not_to_contain_text(prefix + " foreign")
+            self.no_page_overflow(manager)
+
+        def open_draft():
+            # A direct reload, not merely a re-render of previously cached options.
+            manager.goto(self.url + "/#/purchase-order-draft")
+            manager.reload()
+            self.ready(manager, "Create purchase order")
+
+        self.go(manager, "Purchase orders", 390)
+        with manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/suppliers"), \
+                manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/inventory"):
+            main.get_by_role("button", name="Create purchase order", exact=True).click()
+        assert_valid_choices()
+        for width in (360, 768, 1440):
+            manager.set_viewport_size({"width": width, "height": 900})
+            assert_valid_choices()
+        open_draft()
+        assert_valid_choices()
+
+        def unavailable(route):
+            route.fulfill(status=503, json={"detail": prefix + " private source outage"})
+
+        def invalid_scope(route):
+            records = route.fetch().json()
+            records[0] = {**records[0], "store_id": foreign, "name": prefix + " foreign payload"}
+            route.fulfill(json=records)
+
+        def malformed(route):
+            records = route.fetch().json()
+            # Boolean true is deliberately invalid for the integer active flag.
+            records[0] = {**records[0], "active": True, "name": prefix + " malformed payload"}
+            route.fulfill(json=records)
+
+        for endpoint, intercept in (("/suppliers", unavailable), ("/inventory", unavailable),
+                                    ("/suppliers", invalid_scope), ("/inventory", malformed)):
+            with self.subTest(draft_source=endpoint, variant=intercept.__name__):
+                pattern = "**/api/v1" + endpoint
+                manager.route(pattern, intercept)
+                try:
+                    open_draft()
+                    self.expect(main.locator(".procurement-draft-error").first).to_be_visible()
+                    self.expect(form).to_have_count(0)
+                    self.expect(main).not_to_contain_text(prefix + " private source outage")
+                    self.expect(main).not_to_contain_text(prefix + " foreign payload")
+                    self.expect(main).not_to_contain_text(prefix + " malformed payload")
+                    self.expect(main.get_by_role("button", name="Save draft", exact=True)).to_have_count(0)
+                    self.expect(retry).to_be_visible()
+                    self.assertTrue(all(("GET", "/api/v1" + path) in requests for path in source_routes))
+                finally:
+                    manager.unroute(pattern, intercept)
+                with manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/suppliers"), \
+                        manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/inventory"):
+                    retry.click()
+                assert_valid_choices()
+
+        # A successful read with no active choices is not an unavailable source.
+        def all_inactive(route):
+            route.fulfill(json=[{**r, "active": 0} for r in route.fetch().json()])
+
+        for endpoint in source_routes:
+            pattern = "**/api/v1" + endpoint
+            manager.route(pattern, all_inactive)
+            try:
+                open_draft()
+                self.expect(form).to_have_count(0)
+                self.expect(main.locator(".procurement-draft-error")).to_have_count(0)
+                self.expect(main).to_contain_text(re.compile(r"active (?:supplier|product|listing)", re.I))
+                self.expect(main.get_by_role("button", name="Save draft", exact=True)).to_have_count(0)
+            finally:
+                manager.unroute(pattern, all_inactive)
+            open_draft()
+            assert_valid_choices()
+
+        def draft_values(qty, cost, eta):
+            supplier_select.select_option(value=str(supplier_ids["own active"]))
+            listing_select.select_option(value=str(listing_ids["own active"]))
+            form.get_by_label("Expected delivery date").fill(eta)
+            form.get_by_label("Ordered quantity").fill(qty)
+            form.get_by_label("Unit cost (PHP)").fill(cost)
+
+        draft_values("2147483647", "21474836.47", "2030-07-03")
+        self.expect(preview).to_contain_text("QA sack")
+        self.expect(preview).to_contain_text("46,116,860,141,324,206.09")
+        manager.set_viewport_size({"width": 360, "height": 900})
+        self.no_page_overflow(manager)
+        form.get_by_label("Unit cost (PHP)").fill("1.001")
+        self.expect(preview).not_to_contain_text("46,116,860,141,324,206.09")
+        self.expect(preview).not_to_contain_text("NaN")
+        self.expect(main.get_by_role("button", name="Save draft", exact=True)).to_be_disabled()
+        self.assertFalse(any(method != "GET" for method, _ in requests))
+        manager.set_viewport_size({"width": 1024, "height": 900})
+
+        # The ordinary successful draft must be backed by both a real mutation
+        # and a verified detail GET, not just an optimistic toast.
+        draft_values("3", "123.45", "2030-07-03")
+        self.expect(preview).to_contain_text("370.35")
+        save = main.get_by_role("button", name="Save draft", exact=True)
+        with manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/purchase-orders"
+                                     and r.request.method == "POST") as posted:
+            save.click()
+        self.assertEqual(posted.value.status, 200)
+        good_id = posted.value.json()["id"]
+        self.ready(manager, f"PO-{good_id:04d}")
+        self.expect(main.locator(".procurement-summary .pill")).to_have_text("Draft")
+        self.assertIn(("GET", f"/api/v1/purchase-orders/{good_id}"), requests)
+        good = get(f"/purchase-orders/{good_id}")
+        self.assertEqual((good["qty"], good["cost"], good["eta"], good["status"], good["receipt_history"]),
+                         (3, 12345, "2030-07-03", "Draft", []))
+
+        # A successful HTTP status with a mismatched acknowledgement is
+        # ambiguous: the real database write happened, but it is not safe to
+        # claim success or permit another draft before reviewing current rows.
+        open_draft()
+        draft_values("7", "13.57", "2030-07-04")
+        self.expect(preview).to_contain_text("94.99")
+        created = []
+
+        def mismatched_ack(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            record = response.json()
+            created.append(record["id"])
+            route.fulfill(response=response, json={**record, "cost": record["cost"] + 1})
+
+        pattern = "**/api/v1/purchase-orders"
+        manager.route(pattern, mismatched_ack)
+        try:
+            save.click()
+            self.ready(manager, "Purchase orders")
+            self.assertEqual(len(created), 1)
+            warning = main.locator(".procurement-warning")
+            self.expect(warning).to_contain_text("Draft creation not confirmed")
+            self.expect(warning).to_contain_text(f"PO-{created[0]:04d}")
+            self.expect(main.get_by_role("button", name="Create purchase order", exact=True)).to_have_count(0)
+            attempted = get(f"/purchase-orders/{created[0]}")
+            self.assertEqual((attempted["qty"], attempted["cost"], attempted["eta"]),
+                             (7, 1357, "2030-07-04"))
+            main.get_by_role("button", name="I reviewed the purchase orders", exact=True).click()
+            self.ready(manager, "Purchase orders")
+            self.expect(warning).to_have_count(0)
+            self.expect(main.get_by_role("button", name="Create purchase order", exact=True)).to_be_visible()
+        finally:
+            manager.unroute(pattern, mismatched_ack)
+
+        self.assertEqual([(method, path) for method, path in requests if method != "GET"],
+                         [("POST", "/api/v1/purchase-orders")] * 2)
+        self.assertEqual(unchanged_stock(), stock_before)
+
+        # The manager-only draft route is not an entry point for other roles.
+        for role in ("staff", "farmer", "admin"):
+            page = self.start_role(role, 390)
+            reads = []
+            page.on("request", lambda req: reads.append((req.method, urlsplit(req.url).path))
+                    if "/api/v1/" in req.url else None)
+            page.goto(self.url + "/#/purchase-order-draft")
+            page.reload()
+            self.ready(page)
+            self.expect(page.locator("#procurementDraft")).to_have_count(0)
+            self.expect(page.get_by_role("button", name="Save draft", exact=True)).to_have_count(0)
+            # Background dashboard reads depend on the role; no direct draft
+            # form or mutation must be reachable.
+            self.assertFalse(any(method != "GET" for method, _ in reads))
+
     def test_purchase_order_detail_verified_history_roles_and_recovery(self):
         # Independent synthetic records are seeded only into this suite's
         # disposable loopback database. Actual API detail responses (including
