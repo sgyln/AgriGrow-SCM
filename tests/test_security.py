@@ -471,6 +471,106 @@ class SecurityRegressions(unittest.TestCase):
             for invalid_range in ({"start": "2042-05-03", "end": day}, {"start": "2042-W18-5"}):
                 self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
+    def test_order_status_csv_matches_authorized_creation_date_aggregate(self):
+        # Fixed synthetic date/category, isolated in this suite's temporary DB.
+        # Duplicate category lines, inactive history and completion timestamps
+        # deliberately differ from the report's order-level creation-date basis.
+        category, other_category = "QA order status report", "QA mixed order category"
+        day = "2043-06-02"
+        early, late = day + "T00:00:00+00:00", day + "T23:59:59.999999+00:00"
+        before, after = "2043-06-01T23:59:59+00:00", "2043-06-03T00:00:00+00:00"
+        marker = "private order status fixture marker"
+        fixture_orders, fixture_listings, fixture_stores = [], [], []
+        def cleanup():
+            # The SQLite suite shares its temporary DB across cases. Only
+            # remove the exact records this case created so all-date report
+            # assertions in other cases remain independent.
+            with app.db(True) as c:
+                for oid in fixture_orders:
+                    c.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+                    c.execute("DELETE FROM orders WHERE id=?", (oid,))
+                for lid in fixture_listings:
+                    c.execute("DELETE FROM listings WHERE id=?", (lid,))
+                for sid in fixture_stores:
+                    c.execute("DELETE FROM stores WHERE id=?", (sid,))
+        self.addCleanup(cleanup)
+        with app.db(True) as c:
+            farmer = app.one(c, "SELECT id FROM users WHERE email=?", ("farmer@demo.test",))["id"]
+            historical = app.insert_id(c, "INSERT INTO stores(name,location,active) VALUES(?,?,0)",
+                                       ("QA historical order statuses", "Synthetic"))
+            fixture_stores.append(historical)
+            def listing(sid, sku, group=category, active=1):
+                lid = app.insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,active) VALUES(?,?,?,?,?,?,?)",
+                                    (sid, sku, marker, group, "bag", 100, active))
+                fixture_listings.append(lid)
+                return lid
+            def order(sid, status, created, lines, completed_at=None):
+                oid = app.insert_id(c, "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                    (sid, farmer, status, "Pickup", "Cash", marker, 100*len(lines), created, created, completed_at))
+                fixture_orders.append(oid)
+                for lid in lines:
+                    c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",
+                              (oid, lid, marker, "QA order fixture", "bag", 1, 100))
+            first = listing(1, "QA-OSC-A")
+            second = listing(1, "QA-OSC-B", active=0)
+            mixed = listing(1, "QA-OSC-MIX", other_category)
+            foreign = listing(2, "QA-OSC-FOREIGN")
+            foreign_mixed = listing(2, "QA-OSC-FOREIGN-MIX", other_category)
+            retired = listing(historical, "QA-OSC-HIST", active=0)
+            order(1, "Submitted", early, [first, second, mixed])
+            order(1, "Completed", late, [second], after)
+            order(1, "Cancelled", early, [mixed])
+            order(1, "Confirmed", before, [first])
+            order(1, "Ready", after, [first])
+            order(2, "Confirmed", early, [foreign])
+            order(2, "Completed", late, [foreign, foreign_mixed], after)
+            order(historical, "Cancelled", late, [retired])
+
+        params = {"start": day, "end": day, "category": category}
+        csv_path = "/reports/export/orders"
+        def expect_report(role, query, expected):
+            report = self.get("/reports", role, params=query)
+            self.assertEqual(report.status_code, 200, report.text)
+            self.assertEqual(report.json()["orders"], [{"status": status, "count": count} for status, count in expected])
+            exported = self.get(csv_path, role, params=query)
+            self.assertEqual(exported.status_code, 200, exported.text)
+            self.assertIn("text/csv", exported.headers["content-type"])
+            self.assertIn("agrigrow-orders.csv", exported.headers["content-disposition"])
+            self.assertEqual(list(csv.reader(io.StringIO(exported.text))),
+                             [["Current status", "Orders"]] + [[status, str(count)] for status, count in expected])
+            self.assertNotIn(marker, exported.text)
+
+        own = [("Completed", 1), ("Submitted", 1)]
+        other = [("Completed", 1), ("Confirmed", 1)]
+        retired = [("Cancelled", 1)]
+        aggregate = [("Cancelled", 1), ("Completed", 2), ("Confirmed", 1), ("Submitted", 1)]
+        expect_report("manager", params, own)
+        expect_report("manager2", params, other)
+        expect_report("admin", params, aggregate)
+        for sid, expected in ((1, own), (2, other), (historical, retired)):
+            expect_report("admin", {**params, "store_id": sid}, expected)
+        expect_report("admin", {**params, "category": other_category},
+                      [("Cancelled", 1), ("Completed", 1), ("Submitted", 1)])
+        expect_report("admin", {**params, "category": ""},
+                      [("Cancelled", 2), ("Completed", 2), ("Confirmed", 1), ("Submitted", 1)])
+        expect_report("admin", {**params, "start": "2043-06-01", "end": "2043-06-01"}, [("Confirmed", 1)])
+        expect_report("admin", {**params, "start": "2043-06-03", "end": "2043-06-03"}, [("Ready", 1)])
+        expect_report("admin", {**params, "start": "2043-06-04", "end": "2043-06-04"}, [])
+        expect_report("admin", {**params, "category": "No such order category"}, [])
+        for endpoint in ("/reports", csv_path):
+            self.assertEqual(self.get(endpoint, None, params=params).status_code, 401)
+            for role in ("farmer", "farmer2", "staff"):
+                self.assertEqual(self.get(endpoint, role, params=params).status_code, 403)
+            for role in ("manager", "manager2"):
+                for sid in (1, 2, historical):
+                    self.assertEqual(self.get(endpoint, role, params={**params, "store_id": sid}).status_code, 403)
+            self.assertEqual(self.get(endpoint, "admin", params={**params, "store_id": 999999}).status_code, 404)
+            for invalid in ("", "0", "-1", "+1", "01", "1.5", "1 OR 1=1", str(2**31)):
+                self.assertEqual(self.get(endpoint, "admin", params={**params, "store_id": invalid}).status_code, 422)
+            self.assertEqual(self.get(endpoint, "admin", params=[*params.items(), ("store_id", 1), ("store_id", 2)]).status_code, 422)
+            for invalid_range in ({"start": "2043-06-03"}, {"end": "2043-02-30"}, {"start": "2043-W22-5"}):
+                self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
+
     def test_audit_history_pages_filters_and_detail_are_scoped(self):
         # Synthetic audit records in the temporary DB only. More than 300
         # records exercise history that the backward-compatible list omits.

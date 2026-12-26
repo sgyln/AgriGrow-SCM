@@ -4798,6 +4798,231 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(staff.locator(".procurement-summary")).to_contain_text(name)
         self.expect(staff.locator("#main")).not_to_contain_text("Unit cost")
 
+    def test_bi_order_status_csv_applied_scope_and_recovery(self):
+        """S22/A05: same-scope aggregate CSV from the real isolated report API."""
+        manager = self.start_role("manager", 1024)
+        admin = self.start_role("admin", 390)
+        staff = self.start_role("staff", 768)
+        farmer = self.start_role("farmer", 360)
+        prefix = "QA-ORDER-CSV-" + secrets.token_hex(5)
+        category = prefix + " category"
+        day = "2098-03-17"
+        first = day + "T00:00:00+00:00"
+        last = day + "T23:59:59+00:00"
+        listing_ids, order_ids = [], []
+
+        def remove_fixture():
+            with sqlite3.connect(self.fixture_db) as db:
+                for order_id in order_ids:
+                    db.execute("DELETE FROM order_lines WHERE order_id=?", (order_id,))
+                    db.execute("DELETE FROM orders WHERE id=?", (order_id,))
+                for listing_id in listing_ids:
+                    db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+        self.addCleanup(remove_fixture)
+
+        # Direct read-only reporting fixtures in this suite's temporary SQLite
+        # file; no browser mutation or production tenant data is involved.
+        # Both inclusive UTC endpoints, a prior-day creation with same-day
+        # completion, and three current statuses differentiate the report
+        # semantics from completion-date sales and line-count aggregation.
+        with sqlite3.connect(self.fixture_db) as db:
+            def listing(store, label, group, active=1):
+                sku = prefix + "-" + label
+                lid = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,reserved,threshold,active) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (store, sku, prefix + " " + label, group, "pack", 1000, 3, 0, 0, active),
+                ).lastrowid
+                listing_ids.append(lid)
+                return lid
+
+            main_seed = listing(1, "seed", category)
+            historical = listing(1, "inactive", category, 0)
+            other = listing(1, "other", "Tools")
+            second_seed = listing(2, "second", category)
+
+            def order(store, status, created, lines, completed=None):
+                order_id = db.execute(
+                    "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,"
+                    "payment_status,contact,address,total,created,updated,completed_at,notes) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (store, 2, status, "Pickup", "Cash", "Unpaid", prefix + " private contact", "",
+                     1000 * len(lines), created, completed or created, completed, prefix),
+                ).lastrowid
+                order_ids.append(order_id)
+                for i, lid in enumerate(lines):
+                    db.execute(
+                        "INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (order_id, lid, prefix + " product", prefix + "-" + str(i), "pack", 1, 1000),
+                    )
+
+            order(1, "Completed", first, [main_seed, historical], completed=last)
+            order(1, "Submitted", last, [main_seed, other])
+            order(1, "Cancelled", first, [other])
+            order(1, "Completed", "2098-03-16T23:59:59+00:00", [main_seed], completed=first)
+            order(2, "Ready", first, [second_seed])
+            order(2, "Ready", last, [second_seed])
+            order(2, "Confirmed", "2098-03-18T00:00:00+00:00", [second_seed])
+
+        manager_expected = [["Completed", "1"], ["Submitted", "1"]]
+        second_expected = [["Ready", "2"]]
+        aggregate_expected = [["Completed", "1"], ["Ready", "2"], ["Submitted", "1"]]
+        header = ["Current status", "Orders"]
+
+        def button(page):
+            return page.get_by_role("button", name="Export orders CSV", exact=True)
+
+        def auth_headers(page):
+            return {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def tab(page, label="Orders"):
+            control = page.get_by_role("group", name="Report sections").get_by_role(
+                "button", name=label, exact=True)
+            control.click()
+            self.expect(control).to_have_attribute("aria-pressed", "true")
+            self.no_page_overflow(page)
+
+        def apply(page, start=day, end=day, group=category, store=None):
+            page.locator('#biReportFilters input[name="start"]').fill(start)
+            page.locator('#biReportFilters input[name="end"]').fill(end)
+            page.locator('#biReportFilters select[name="category"]').select_option(value=group)
+            if store is not None:
+                page.locator('#biReportFilters select[name="store_id"]').select_option(value=store)
+            page.get_by_role("button", name="Apply filters", exact=True).click()
+            self.ready(page, "Business intelligence")
+            self.expect(page.locator(".bi-scope-bar")).to_contain_text(start + " – " + end)
+            self.expect(page.locator(".bi-scope-bar")).to_contain_text(group)
+
+        def verify(page, expected, start=day, end=day, group=category, store=None):
+            tab(page)
+            if expected:
+                self.expect(page.locator("#biBreakdown")).to_contain_text(
+                    "Denominator: " + str(sum(int(x[1]) for x in expected)) + " matching orders")
+                details = page.locator("#biBreakdown details")
+                details.get_by_text("Order status source totals", exact=True).click()
+                self.expect(details.locator("table")).to_be_visible()
+                self.assertEqual([row.locator("td").all_inner_texts()[:2]
+                                  for row in details.locator("tbody tr").all()], expected)
+            else:
+                self.expect(page.locator("#biBreakdown")).to_contain_text("No matching orders")
+
+            params = {"start": start, "end": end, "category": group}
+            if store is not None:
+                params["store_id"] = str(store)
+            report = page.request.get(self.url + "/api/v1/reports", headers=auth_headers(page), params=params)
+            self.assertEqual(report.status, 200)
+            self.assertEqual([[x["status"], str(x["count"])] for x in report.json()["orders"]], expected)
+            self.expect(button(page)).to_be_enabled()
+            with page.expect_request("**/api/v1/reports/export/orders?*") as sent, page.expect_download() as info:
+                button(page).click()
+            self.assertEqual(sent.value.method, "GET")
+            self.assertEqual(parse_qs(urlsplit(sent.value.url).query), {k: [v] for k, v in params.items()})
+            download = info.value
+            self.assertEqual(download.suggested_filename, "agrigrow-orders.csv")
+            with open(download.path(), newline="", encoding="utf-8") as source:
+                self.assertEqual(list(csv.reader(source)), [header] + expected)
+            self.expect(page.locator("#biExportStatus")).to_contain_text("Orders CSV download requested")
+
+        # The actual endpoint must enforce the existing manager/admin scope;
+        # no dashboard, staff, or farmer export is added by the new action.
+        for page, suffix in ((staff, ""), (farmer, ""), (manager, "?store_id=2")):
+            result = page.request.get(self.url + "/api/v1/reports/export/orders" + suffix,
+                                      headers=auth_headers(page))
+            self.assertEqual(result.status, 403)
+        for page in (manager, admin, staff, farmer):
+            self.expect(button(page)).to_have_count(0)
+        self.expect(staff.locator('#sidebar [data-act="nav:Reports"]')).to_have_count(0)
+        self.expect(farmer.locator('[data-act="nav:Reports"]')).to_have_count(0)
+
+        self.go(manager, "Reports", 1024)
+        apply(manager)
+        self.expect(button(manager)).to_have_count(0)
+        tab(manager)
+        self.expect(manager.get_by_role("button", name="Open order queue", exact=True)).to_be_visible()
+        self.expect(manager.locator('#biReportFilters select[name="store_id"]')).to_have_count(0)
+        # An unapplied date and category do not alter the chart or export.
+        manager.locator('#biReportFilters input[name="start"]').fill("2098-03-18")
+        manager.locator('#biReportFilters input[name="end"]').fill("2098-03-18")
+        manager.locator('#biReportFilters select[name="category"]').select_option(value="Tools")
+        verify(manager, manager_expected)
+        self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
+        self.expect(manager.locator('#biReportFilters input[name="start"]')).to_have_value("2098-03-18")
+        self.expect(manager.locator(".bi-scope-bar")).to_contain_text(category)
+
+        self.go(admin, "Reports", 390)
+        apply(admin)
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
+        store_selector = admin.locator('#biReportFilters select[name="store_id"]')
+        store_selector.select_option(value="2")
+        verify(admin, aggregate_expected)
+        self.expect(store_selector).to_have_value("2")
+        self.expect(admin.get_by_role("button", name="Open order queue", exact=True)).to_have_count(0)
+        admin.get_by_role("button", name="Apply filters", exact=True).click()
+        self.ready(admin, "Business intelligence")
+        self.expect(admin.locator(".bi-scope-bar")).not_to_contain_text("All stores (aggregate)")
+        verify(admin, second_expected, store=2)
+        apply(admin, group="Tools", store="2")
+        verify(admin, [], group="Tools", store=2)
+
+        # Error and non-CSV success bodies are not downloaded. A following
+        # explicit click may retry the same verified applied report.
+        pattern = "**/api/v1/reports/export/orders?*"
+        downloads = []
+        manager.on("download", downloads.append)
+
+        def failed(route):
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic export failure"}')
+
+        def non_csv(route):
+            route.fulfill(status=200, content_type="application/json", body='{"unexpected":"Not CSV"}')
+
+        for handler, message in ((failed, "CSV export failed"), (non_csv, "No file was downloaded")):
+            manager.route(pattern, handler)
+            try:
+                button(manager).click()
+                self.expect(manager.locator("#biExportStatus")).to_contain_text(message)
+                self.expect(button(manager)).to_be_enabled()
+                self.assertEqual(downloads, [])
+            finally:
+                manager.unroute(pattern, handler)
+
+        # Hold a real HTTP request without substituting response rows. The
+        # obsolete response must finish without downloading after switching
+        # sections, even when the user returns to Orders before it finishes.
+        pending = []
+        def hold(route):
+            pending.append(route)
+
+        manager.route(pattern, hold)
+        try:
+            with manager.expect_request(pattern):
+                button(manager).click()
+            self.expect(button(manager)).to_be_disabled()
+            sales = manager.get_by_role("button", name="Export sales CSV", exact=True)
+            self.expect(sales).to_be_disabled()
+            tab(manager, "Movements")
+            self.expect(manager.get_by_role("button", name="Export movements CSV", exact=True)).to_be_disabled()
+            self.expect(button(manager)).to_have_count(0)
+            tab(manager)
+            self.expect(button(manager)).to_be_disabled()
+            self.assertEqual(len(pending), 1)
+            pending.pop().continue_()
+            self.expect(button(manager)).to_be_enabled()
+            self.expect(sales).to_be_enabled()
+            self.expect(manager.locator("#biExportStatus")).not_to_contain_text("download requested")
+            self.assertEqual(downloads, [])
+        finally:
+            for route in pending:
+                route.abort()
+            manager.unroute(pattern, hold)
+        verify(manager, manager_expected)
+        self.assertEqual(len(downloads), 1, "Only the deliberate fresh order CSV was downloaded")
+
+        # A genuinely empty applied date range remains exportable: header only.
+        apply(manager, "2098-03-19", "2098-03-19")
+        verify(manager, [], "2098-03-19", "2098-03-19")
+
     def test_bi_scoped_report_and_csv_reconciliation(self):
         manager = self.start_role("manager", 1024)
         admin = self.start_role("admin", 390)

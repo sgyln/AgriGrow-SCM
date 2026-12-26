@@ -392,6 +392,82 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(endpoint,headers=ah,params=[*movement_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
                     self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-05-03"}).status_code,422)
                     self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-W18-5"}).status_code,422)
+                # Order-status CSV under the restricted application role: only
+                # current status/count, sharing the report's creation date and
+                # same-store category semantics, including inactive history.
+                order_category, mixed_category="CI order status report","CI mixed order category"
+                order_day="2043-06-02"
+                first_time,last_time=order_day+"T00:00:00+00:00",order_day+"T23:59:59.999999+00:00"
+                prior_time,next_time="2043-06-01T23:59:59+00:00","2043-06-03T00:00:00+00:00"
+                order_marker="private CI order status fixture marker"
+                with transaction(app.DB,True) as db:
+                    def order_listing(sid,sku,category=order_category,active=1):
+                        return app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,active) VALUES(?,?,?,?,?,?,?)",
+                                             (sid,sku,order_marker,category,"bag",100,active))
+                    def report_order(sid,status,created,lines,completed_at=None):
+                        oid=app.insert_id(db,"INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                          (sid,farmer,status,"Pickup","Cash",order_marker,100*len(lines),created,created,completed_at))
+                        for lid in lines:
+                            db.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",
+                                       (oid,lid,order_marker,"CI order fixture","bag",1,100))
+                    first=order_listing(store,"CI-OSC-A")
+                    second=order_listing(store,"CI-OSC-B",active=0)
+                    mixed=order_listing(store,"CI-OSC-MIX",mixed_category)
+                    foreign=order_listing(report_stores[1],"CI-OSC-FOREIGN")
+                    foreign_mixed=order_listing(report_stores[1],"CI-OSC-FOREIGN-MIX",mixed_category)
+                    retired=order_listing(report_stores[0],"CI-OSC-HIST",active=0)
+                    report_order(store,"Submitted",first_time,[first,second,mixed])
+                    report_order(store,"Completed",last_time,[second],next_time)
+                    report_order(store,"Cancelled",first_time,[mixed])
+                    report_order(store,"Confirmed",prior_time,[first])
+                    report_order(store,"Ready",next_time,[first])
+                    report_order(report_stores[1],"Confirmed",first_time,[foreign])
+                    report_order(report_stores[1],"Completed",last_time,[foreign,foreign_mixed],next_time)
+                    report_order(report_stores[0],"Cancelled",last_time,[retired])
+
+                order_filters={"start":order_day,"end":order_day,"category":order_category}
+                order_csv="/api/v1/reports/export/orders"
+                def assert_order_export(headers,query,expected):
+                    r=client.get("/api/v1/reports",headers=headers,params=query)
+                    self.assertEqual(r.status_code,200,r.text)
+                    self.assertEqual(r.json()["orders"],[{"status":status,"count":count} for status,count in expected])
+                    exported=client.get(order_csv,headers=headers,params=query)
+                    self.assertEqual(exported.status_code,200,exported.text)
+                    self.assertIn("text/csv",exported.headers["content-type"])
+                    self.assertIn("agrigrow-orders.csv",exported.headers["content-disposition"])
+                    self.assertEqual(list(csv.reader(io.StringIO(exported.text))),
+                                     [["Current status","Orders"]]+[[status,str(count)] for status,count in expected])
+                    self.assertNotIn(order_marker,exported.text)
+                own_orders=[("Completed",1),("Submitted",1)]
+                foreign_orders=[("Completed",1),("Confirmed",1)]
+                retired_orders=[("Cancelled",1)]
+                all_orders=[("Cancelled",1),("Completed",2),("Confirmed",1),("Submitted",1)]
+                assert_order_export(active_mh,order_filters,own_orders)
+                assert_order_export(mh2,order_filters,foreign_orders)
+                assert_order_export(ah,order_filters,all_orders)
+                for sid,expected in ((store,own_orders),(report_stores[1],foreign_orders),(report_stores[0],retired_orders)):
+                    assert_order_export(ah,{**order_filters,"store_id":sid},expected)
+                assert_order_export(ah,{**order_filters,"category":mixed_category},
+                                    [("Cancelled",1),("Completed",1),("Submitted",1)])
+                assert_order_export(ah,{**order_filters,"category":""},
+                                    [("Cancelled",2),("Completed",2),("Confirmed",1),("Submitted",1)])
+                assert_order_export(ah,{**order_filters,"start":"2043-06-01","end":"2043-06-01"},[("Confirmed",1)])
+                assert_order_export(ah,{**order_filters,"start":"2043-06-03","end":"2043-06-03"},[("Ready",1)])
+                assert_order_export(ah,{**order_filters,"start":"2043-06-04","end":"2043-06-04"},[])
+                assert_order_export(ah,{**order_filters,"category":"No such order category"},[])
+                for endpoint in ("/api/v1/reports",order_csv):
+                    self.assertEqual(client.get(endpoint,params=order_filters).status_code,401)
+                    for headers in (fh,sh):
+                        self.assertEqual(client.get(endpoint,headers=headers,params=order_filters).status_code,403)
+                    for headers in (active_mh,mh2):
+                        for sid in (store,report_stores[0],report_stores[1]):
+                            self.assertEqual(client.get(endpoint,headers=headers,params={**order_filters,"store_id":sid}).status_code,403)
+                    self.assertEqual(client.get(endpoint,headers=ah,params={**order_filters,"store_id":999999}).status_code,404)
+                    for invalid in ("","0","-1","+1","01","1.5","1 OR 1=1",str(2**31)):
+                        self.assertEqual(client.get(endpoint,headers=ah,params={**order_filters,"store_id":invalid}).status_code,422)
+                    self.assertEqual(client.get(endpoint,headers=ah,params=[*order_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
+                    for invalid_range in ({"start":"2043-06-03"},{"end":"2043-02-30"},{"start":"2043-W22-5"}):
+                        self.assertEqual(client.get(endpoint,headers=ah,params={**order_filters,**invalid_range}).status_code,422)
                 # Audit paging/filtering uses only SELECT on the same audit
                 # table from the restricted runtime role. Seed a sizeable set
                 # through its preexisting INSERT grant (disposable DB only).
