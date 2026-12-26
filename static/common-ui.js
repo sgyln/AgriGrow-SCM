@@ -120,6 +120,32 @@ function noticeSnapshot(rows,recipient){
  }
  return result;
 }
+// Compare identity, not just unread count. The API has no notification
+// deletion, mutable identity or read-to-unread workflow.
+const noticeScope=()=>({actor:user,recipient:user.id,role:user.role,store:user.store_id,session:token});
+const noticeScopeCurrent=v=>!!v&&!!user&&v.actor===user&&v.recipient===user.id&&v.role===user.role&&v.store===user.store_id&&v.session===token;
+const noticeSameIdentity=(a,b)=>!!a&&!!b&&["id","user_id","message","created"].every(k=>a[k]===b[k]);
+function noticeBaselineState(rows,baseline){
+ const current=new Map(rows.map(x=>[x.id,x]));
+ const identity=baseline.every(old=>{const row=current.get(old.id);return noticeSameIdentity(row,old)&&!(old.read===1&&row.read!==1);});
+ return {identity,allRead:identity&&baseline.every(old=>current.get(old.id).read===1)};
+}
+function noticeInboxCurrent(){
+ const v=state.notificationView;
+ if(!noticeScopeCurrent(v)||v.version!==renderId||page!=="Notifications"||state.notificationVersion!==renderId||v.rows!==state.notifications)return false;
+ const rows=noticeSnapshot(v.rows,v.recipient);
+ return rows!==null&&rows.length===v.baseline.length&&rows.every((row,i)=>noticeSameIdentity(row,v.baseline[i])&&row.read===v.baseline[i].read);
+}
+const noticePending=scope=>noticeScopeCurrent(scope.noticeWrite)&&scope.noticeWrite.phase!=="done"?scope.noticeWrite:null;
+const noticeUnconfirmed="Read status could not be confirmed. Refresh the inbox to check current status before another update.";
+function noticeReviewNeeded(scope,write){
+ if(write&&scope.noticeWrite===write&&!write.inFlight&&noticeScopeCurrent(write)){
+  write.phase="review";scope.noticeMessage=noticeUnconfirmed;
+ }
+}
+function noticeComplete(scope,write,message){
+ write.phase="done";write.baseline=null;scope.noticeMessage=message;
+}
 // The same authenticated, recipient-validated inbox powers navigation counts.
  // Render-scoped snapshots are not cached across sessions or persisted locally.
 function noticeBadgeMarkup(){
@@ -141,17 +167,20 @@ function noticeBadgeSet(count){
 }
 async function noticeBadgeRefresh(version=renderId){
  if(!user||version!==renderId||page==="Notifications")return;
- const scope=state,requestToken=token,recipient=user.id,request={};
+ const scope=state,identity=noticeScope(),request={};
  scope.noticeBadgeFlight=request;
  noticeBadgeSet(undefined);
  // Never display a pre-write snapshot while the POST is unresolved.
- if(scope.noticeWrite?.inFlight)return;
- const current=()=>scope===state&&requestToken===token&&recipient===user?.id&&version===renderId&&page!=="Notifications"&&scope.noticeBadgeFlight===request&&!scope.noticeWrite?.inFlight;
+ if(noticePending(scope)?.inFlight)return;
+ const current=()=>scope===state&&noticeScopeCurrent(identity)&&version===renderId&&page!=="Notifications"&&scope.noticeBadgeFlight===request&&!noticePending(scope)?.inFlight;
  try{
   const response=await api("/notifications");
   if(!current())return;
-  const rows=noticeSnapshot(response,recipient);
-  noticeBadgeSet(rows===null?null:rows.filter(row=>!row.read).length);
+  const rows=noticeSnapshot(response,identity.recipient),write=noticePending(scope);
+  // A badge read does not settle a write or release its explicit inbox
+  // review. Don't present a truncated/contradictory snapshot as a count.
+  const valid=rows!==null&&(!write||noticeBaselineState(rows,write.baseline).identity);
+  noticeBadgeSet(valid?rows.filter(row=>!row.read).length:null);
  }catch(err){
   if(current())noticeBadgeSet(null);
  }
@@ -171,38 +200,53 @@ function notificationRows(items,mode="all"){
 }
 function filterNotifications(mode){
  const list=document.querySelector("#noticeList");if(!list)return;
- if(page!=="Notifications"||state.notificationVersion!==renderId||!["all","unread","read"].includes(mode)||!Array.isArray(state.notifications))return;
+ if(!noticeInboxCurrent()||!["all","unread","read"].includes(mode))return;
  state.notificationMode=mode;
  list.innerHTML=notificationRows(state.notifications.filter(n=>mode==="all"||(mode==="unread"?!n.read:!!n.read)),mode);
  document.querySelectorAll("#notificationFilters [data-notice-mode]").forEach(b=>{b.setAttribute("aria-pressed",String(b.dataset.noticeMode===mode));b.classList.toggle("active",b.dataset.noticeMode===mode)});
 }
 async function commonScreen(){
  if(page==="Notifications"){
-  const requestToken=token, version=renderId, scope=state, recipient=user.id;
-  const pendingAtStart=scope.noticeWrite?.inFlight===true;
-  const current=()=>requestToken===token&&scope===state&&version===renderId&&page==="Notifications"&&user?.id===recipient;
-  // A new load cannot leave an older snapshot actionable, but obsolete
-  // asynchronous responses also cannot erase a newer verified inbox.
-  scope.notifications=null;scope.notificationVersion=null;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
+  const identity=noticeScope(),version=renderId,scope=state,recipient=identity.recipient;
+  const write=noticePending(scope),phase=write?.phase,pendingAtStart=write?.inFlight===true;
+  const current=()=>scope===state&&noticeScopeCurrent(identity)&&version===renderId&&page==="Notifications";
+  // A fresh load invalidates older actionable rows. Requests that began
+  // before the write settled cannot provide its readback evidence.
+  scope.notifications=null;scope.notificationVersion=null;scope.notificationView=null;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
+  const unavailable=message=>{
+   if(!pendingAtStart&&!noticePending(scope)?.inFlight){
+    noticeBadgeSet(null);noticeReviewNeeded(scope,write);
+   }
+   return noticeUnavailable(message,noticePending(scope)?.inFlight===true);
+  };
   let rows;
   try{
    const response=await api("/notifications");
    if(!current())return "";
    rows=noticeSnapshot(response,recipient);
-   if(rows===null){if(!pendingAtStart&&!scope.noticeWrite?.inFlight)noticeBadgeSet(null);return noticeUnavailable("The inbox response could not be verified. The notification list is hidden. Retry to check your inbox.",scope.noticeWrite?.inFlight===true);}
+   if(rows===null)return unavailable("The inbox response could not be verified. The notification list is hidden. Retry to check your inbox.");
   }catch(err){
    if(!current())return "";
-   if(!pendingAtStart&&!scope.noticeWrite?.inFlight)noticeBadgeSet(null);
-   return noticeUnavailable("The inbox could not be loaded. Retry to check your inbox.",scope.noticeWrite?.inFlight===true);
+   return unavailable("The inbox could not be loaded. Retry to check your inbox.");
   }
-  scope.notifications=rows;scope.notificationVersion=version;const unread=rows.filter(x=>!x.read).length;
-  if(!pendingAtStart&&!scope.noticeWrite?.inFlight)noticeBadgeSet(unread);
-  if(scope.noticeAcknowledged){
-   scope.noticeMessage=unread?"The server acknowledged the read update. Some notifications are still unread; use the Unread filter to review them.":"Read status updated.";
-   scope.noticeAcknowledged=false;
+  if(write&&!pendingAtStart&&scope.noticeWrite===write&&write.phase===phase){
+   const result=noticeBaselineState(rows,write.baseline);
+   if(!result.identity)return unavailable("Earlier notification records could not be verified. The notification list is hidden. Retry to check your inbox.");
+   if(write.acknowledged&&result.allRead){
+    const unread=rows.some(row=>!row.read);
+    noticeComplete(scope,write,unread?"Read status updated for the earlier inbox. Some notifications are still unread; use the Unread filter to review them.":"Read status updated.");
+   }else if(phase==="review"){
+    // A new deliberate inbox view verifies the current state, but cannot
+    // assert that a malformed/lost receipt caused the observed change.
+    noticeComplete(scope,write,"Read status could not be confirmed. Refreshed current inbox; review unread notifications before trying again.");
+   }else noticeReviewNeeded(scope,write);
   }
-  const mode=state.notificationMode||"all", pending=state.noticeWrite?.inFlight===true;
-  return title("Notifications","Review updates from your workspace.",'<div class="actions">'+noticeDisabledButton("Refresh inbox","notice-refresh",pending)+(unread?noticeDisabledButton("Mark all read","read",pending):"")+'</div>')+
+  scope.notifications=rows;scope.notificationVersion=version;
+  scope.notificationView={...identity,version,rows,baseline:rows.map(row=>({...row}))};
+  const unread=rows.filter(x=>!x.read).length;
+  if(!pendingAtStart&&!noticePending(scope)?.inFlight)noticeBadgeSet(unread);
+  const mode=state.notificationMode||"all",pending=noticePending(scope)?.inFlight===true,locked=!!noticePending(scope);
+  return title("Notifications","Review updates from your workspace.",'<div class="actions">'+noticeDisabledButton("Refresh inbox","notice-refresh",pending)+(unread&&(!locked||pending)?noticeDisabledButton("Mark all read","read",pending):"")+'</div>')+
   `<section class="card fields"><div class="sectionhead"><div><h2>Inbox</h2><p id="noticeCount" role="status">${fmt(unread)} unread · ${fmt(rows.length)} total</p></div></div><p class="muted">Mark all read applies to every notification currently on the server.</p><p id="noticeStatus" class="notice-status muted" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p><div id="notificationFilters" class="notice-filters" role="group" aria-label="Filter notifications">${[["all","All"],["unread","Unread"],["read","Read"]].map(([v,l])=>`<button type="button" class="secondary ${mode===v?"active":""}" data-notice-mode="${v}" aria-pressed="${mode===v}">${l}</button>`).join("")}</div><div id="noticeList">${notificationRows(rows.filter(n=>mode==="all"||(mode==="unread"?!n.read:!!n.read)),mode)}</div></section>`;
  }
  if(page==="Account"){
@@ -220,9 +264,9 @@ function commonBind(){
 // rather than forcing focus back to a disappeared Mark all read button.
 const noticeFocusKey=()=>({mode:document.activeElement?.dataset?.noticeMode,action:document.activeElement?.dataset?.act});
 async function noticeRender(focus=noticeFocusKey()){
- const scope=state, version=renderId+1;
+ const scope=state,identity=noticeScope(),version=renderId+1;
  await render();
- if(scope!==state||version!==renderId||page!=="Notifications"||!user)return;
+ if(scope!==state||!noticeScopeCurrent(identity)||version!==renderId||page!=="Notifications")return;
  const main=document.querySelector("#main");
  if(document.activeElement&&document.activeElement!==document.body&&document.activeElement.isConnected)return;
  const controls=Array.from(document.querySelectorAll("[data-notice-mode], [data-act]"));
@@ -230,33 +274,33 @@ async function noticeRender(focus=noticeFocusKey()){
  (target||document.querySelector('[data-act="notice-refresh"]:not([disabled])')||main)?.focus?.();
 }
 async function markNotificationsRead(){
- if(!user||page!=="Notifications"||state.noticeWrite?.inFlight||state.notificationVersion!==renderId||!state.notifications?.some(n=>!n.read))return;
- const requestToken=token, scope=state;
- const write={inFlight:true};scope.noticeWrite=write;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
- scope.noticeMessage="";scope.noticeAcknowledged=false;
+ if(!noticeInboxCurrent()||noticePending(state)||!state.notifications.some(n=>!n.read))return;
+ const scope=state,identity=noticeScope();
+ const write={...identity,inFlight:true,phase:"writing",acknowledged:false,baseline:state.notificationView.baseline.map(row=>({...row}))};
+ const same=()=>scope===state&&noticeScopeCurrent(write)&&scope.noticeWrite===write;
+ scope.noticeWrite=write;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
+ scope.noticeMessage="";
  const status=document.querySelector("#noticeStatus");if(status)status.textContent="Updating read status…";
  document.querySelectorAll('[data-act="read"], [data-act="notice-refresh"]').forEach(b=>b.disabled=true);
+ let acknowledged=false;
  try{
   const result=await api("/notifications/read","POST");
-  if(result?.ok!==true)throw Error("Read status was not confirmed.");
-  if(token!==requestToken||scope!==state)return;
-  scope.noticeAcknowledged=true;
-  scope.noticeMessage="The server acknowledged the read update. Refresh the inbox to verify current status.";
-  // Never mutate the cached rows based on an acknowledgement alone.
-  write.inFlight=false;
-  if(page==="Notifications")await noticeRender();else void noticeBadgeRefresh(renderId);
- }catch(err){
-  if(token!==requestToken||scope!==state)return;
-  scope.noticeMessage="Read status could not be confirmed. Refresh the inbox to check current status or try again.";
-  write.inFlight=false;
-  if(page==="Notifications"){
-   noticeBadgeSet(null);
-   const msg=document.querySelector("#noticeStatus");if(msg)msg.textContent=scope.noticeMessage;
-   document.querySelectorAll('[data-act="read"], [data-act="notice-refresh"]').forEach(b=>b.disabled=false);
-   const focus=document.activeElement;
-   if(!focus||focus===document.body||focus.dataset?.act==="read")(document.querySelector('[data-act="read"]')||document.querySelector('[data-act="notice-refresh"]'))?.focus?.();
-  }else void noticeBadgeRefresh(renderId);
- }finally{if(scope===state&&scope.noticeWrite===write)write.inFlight=false;}
+  acknowledged=!!result&&typeof result==="object"&&!Array.isArray(result)&&Object.keys(result).length===1&&Object.prototype.hasOwnProperty.call(result,"ok")&&result.ok===true;
+ }catch(err){/* A broad update may already have committed. Never replay automatically. */}
+ if(!same())return;
+ write.inFlight=false;write.acknowledged=acknowledged;write.phase=acknowledged?"verify":"review";
+ scope.noticeMessage=acknowledged?"The server acknowledged the read update. Refresh the inbox to verify current status.":noticeUnconfirmed;
+ if(page==="Notifications"){
+  if(acknowledged){await noticeRender();return;}
+  // Keep the old list visibly read-only until the user refreshes. The
+  // shared click handler may re-enable its old button, so hide it too.
+  noticeBadgeSet(null);
+  const msg=document.querySelector("#noticeStatus");if(msg)msg.textContent=scope.noticeMessage+" The displayed list is the last verified inbox.";
+  document.querySelectorAll('[data-act="read"]').forEach(b=>{b.disabled=true;b.hidden=true;});
+  document.querySelectorAll('[data-act="notice-refresh"]').forEach(b=>b.disabled=false);
+  const focus=document.activeElement;
+  if(!focus||focus===document.body||focus.dataset?.act==="read")document.querySelector('[data-act="notice-refresh"]')?.focus?.();
+ }else void noticeBadgeRefresh(renderId);
 }
 async function commonSignOut(){
  if(!user||state.signOutPending)return;
@@ -322,7 +366,7 @@ async function commonAction(op){
   const p=document.querySelector('#loginform input[name="password"]'),b=document.querySelector('[data-act="toggle-login-password"]');if(p&&b){p.type=p.type==="password"?"text":"password";b.textContent=p.type==="password"?"Show":"Hide";b.setAttribute("aria-pressed",String(p.type==="text"))}return true
  }
  if(op==="read"){await markNotificationsRead();return true}
- if(op==="notice-refresh"){if(user&&page==="Notifications"&&!state.noticeWrite?.inFlight){if(!state.noticeAcknowledged)state.noticeMessage="";await noticeRender();}return true}
+ if(op==="notice-refresh"){if(user&&page==="Notifications"&&!noticePending(state)?.inFlight){if(!noticePending(state))state.noticeMessage="";await noticeRender();}return true}
  return false;
 }
 function workspaceError(err){
