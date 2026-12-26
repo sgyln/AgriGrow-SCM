@@ -39,9 +39,9 @@ function farmerState(){
   f.loadedPending=true;
   try{
    const p=JSON.parse(sessionStorage.getItem("agri_pending_checkout:"+user.id)||"null");
-   if(p&&typeof p.key==="string"&&p.key.length>0&&p.key.length<=150&&Array.isArray(p.items)&&p.items.length>0&&p.items.length<=100&&farmerCartValid(p.items)&&!farmerCartLimit(p.items)){
+   if(p&&typeof p.key==="string"&&p.key.length>0&&p.key.length<=150&&["Pickup","Delivery"].includes(p.fulfillment)&&["Cash","Bank transfer"].includes(p.payment_method)&&Array.isArray(p.items)&&p.items.length>0&&p.items.length<=100&&farmerCartValid(p.items)&&!farmerCartLimit(p.items)){
     const items=p.items.map(x=>({...farmerPublicListing(x),qty:x.qty}));
-    f.pending={key:p.key,items,fulfillment:p.fulfillment==="Delivery"?"Delivery":"Pickup",payment_method:p.payment_method==="Bank transfer"?"Bank transfer":"Cash",restored:true};
+    f.pending={key:p.key,items,fulfillment:p.fulfillment,payment_method:p.payment_method,restored:true};
     cart=items.map(x=>({...x}));
    }
   }catch{/* A malformed or unavailable storage entry is not a valid attempt. */}
@@ -153,7 +153,7 @@ function farmerCheckoutView(){
 function farmerConfirmationView(){
  const o=farmerState().confirmation;
  if(!o)return title("Order confirmation","View the status of your orders.",btn("My orders","nav:Orders","secondary"))+'<section class="card empty">No recent order confirmation in this session.</section>';
- return '<section class="card farmer-confirmation"><span class="farmer-confirm-icon" aria-hidden="true">✓</span><h1>Order submitted</h1><p>Your order was recorded. The store will confirm it before fulfillment.</p><div class="farmer-confirm-ref"><small>Order reference</small><strong>'+e(orderRef(o.id))+'</strong>'+pill(o.status)+'</div><div class="farmer-confirm-facts"><div><small>Fulfillment</small><strong>'+e(o.fulfillment)+'</strong></div><div><small>Payment</small><strong>'+e(o.payment_method)+'</strong>'+pill(o.payment_status)+'</div><div><small>Order total</small><strong>'+farmerMoney(o.total)+'</strong></div></div><div class="actions">'+btn("View order","order:"+o.id)+btn("Continue browsing","nav:Browse","secondary")+'</div></section>'+
+ return '<section class="card farmer-confirmation"><span class="farmer-confirm-icon" aria-hidden="true">✓</span><h1>Order submitted</h1><p>'+(o.status==="Submitted"?"Your order was recorded. The store will confirm it before fulfillment.":"Your order submission was confirmed. The latest verified status is shown below.")+'</p><div class="farmer-confirm-ref"><small>Order reference</small><strong>'+e(orderRef(o.id))+'</strong>'+pill(o.status)+'</div><div class="farmer-confirm-facts"><div><small>Fulfillment</small><strong>'+e(o.fulfillment)+'</strong></div><div><small>Payment</small><strong>'+e(o.payment_method)+'</strong>'+pill(o.payment_status)+'</div><div><small>Order total</small><strong>'+farmerMoney(o.total)+'</strong></div></div><div class="actions">'+btn("View order","order:"+o.id)+btn("Continue browsing","nav:Browse","secondary")+'</div></section>'+
  '<section class="card"><h2>Order items</h2>'+(o.lines||[]).map(x=>'<div class="lineitem"><div><strong>'+e(x.name)+'</strong><p>'+fmt(x.qty)+' × '+farmerMoney(x.price)+' · '+e(x.unit)+'</p></div><strong>'+farmerMoney(BigInt(x.qty)*BigInt(x.price))+'</strong></div>').join("")+'</section>';
 }
 async function farmerScreen(){
@@ -248,56 +248,95 @@ function farmerDefinitiveRejection(err){
 // Mirror the server's Python str.strip() for response comparison only.
 // Never normalize an existing attempt's exact payload/fingerprint on retry.
 const farmerServerText=value=>value.replace(/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/gu,"");
-function farmerConfirmationValid(result,payload){
- if(!orderUIValid([result])||result.status!=="Submitted"||result.payment_status!=="Unpaid"||
+// Capture the exact cart and verified catalog associated with this rendered form.
+const farmerCheckoutItems=items=>items.map(x=>({...farmerPublicListing(x),qty:x.qty}));
+const farmerSameCart=(a,b)=>farmerCartValid(a)&&farmerCartValid(b)&&JSON.stringify(farmerCheckoutItems(a))===JSON.stringify(farmerCheckoutItems(b));
+function farmerCheckoutContext(form){
+ const f=farmerState();
+ return {form,render:renderId,actor:user,session:token,workspace:state,farmer:f,pending:f.pending,items:farmerCheckoutItems(cart),catalog:state.products};
+}
+function farmerCheckoutCurrent(ctx,form){
+ return !!ctx&&ctx.form===form&&form.isConnected!==false&&page==="Checkout"&&user?.role==="farmer"&&ctx.actor===user&&ctx.session===token&&ctx.workspace===state&&ctx.render===renderId&&ctx.farmer===state.farmer&&ctx.pending===ctx.farmer.pending&&ctx.catalog===state.products&&farmerSameCart(ctx.items,cart);
+}
+function farmerCheckoutPayloadValid(p,items){
+ if(!p||!items.length||farmerCartLimit(items)||p.store_id!==items[0].store_id||
+ !["Pickup","Delivery"].includes(p.fulfillment)||!["Cash","Bank transfer"].includes(p.payment_method)||
+ typeof p.contact!=="string"||p.contact.length>500||!farmerServerText(p.contact)||
+ typeof p.address!=="string"||p.address.length>500||(p.fulfillment==="Delivery"?!farmerServerText(p.address):p.address!=="")||
+ !Array.isArray(p.lines)||p.lines.length!==items.length)return false;
+ return items.every((x,i)=>p.lines[i]?.listing_id===x.id&&p.lines[i].quantity===x.qty&&p.lines[i].expected_unit_price===x.price);
+}
+function farmerConfirmationValid(result,payload,items){
+ if(!farmerCheckoutPayloadValid(payload,items)||!orderUIValid([result])||!orderUIConsistent(result)||
+ result.status!=="Submitted"||result.payment_status!=="Unpaid"||result.notes!==""||
  result.store_id!==payload.store_id||result.fulfillment!==payload.fulfillment||result.payment_method!==payload.payment_method||
  result.contact!==farmerServerText(payload.contact)||result.address!==farmerServerText(payload.address)||result.lines.length!==payload.lines.length)return false;
- const requested=new Map(payload.lines.map(x=>[x.listing_id,x]));
+ const requested=new Map(items.map(x=>[x.id,x]));
  return result.lines.every(x=>{
   const line=requested.get(x.listing_id);
-  return line&&line.quantity===x.qty&&line.expected_unit_price===x.price&&x.returned===0;
+  return line&&x.name===line.name&&x.sku===line.sku&&x.unit===line.unit&&line.qty===x.qty&&line.price===x.price&&x.returned===0;
  });
 }
-async function farmerSubmitCheckout(ev){
+async function farmerSubmitCheckout(ev,ctx){
  ev.preventDefault();
- const form=ev.currentTarget;if(user?.role!=="farmer"||page!=="Checkout"||form.isConnected===false)return;
- const f=farmerState(),existing=f.pending;
+ const form=ev.currentTarget;
+ if(!farmerCheckoutCurrent(ctx,form))return;
+ const f=ctx.farmer,existing=f.pending;
  if(form.dataset.busy==="true"||existing?.inFlight||!cart.length)return;
  if(!form.reportValidity())return;
  if(!existing&&farmerHasConflicts()){f.checkoutError="Review stock or price changes in your cart.";await render();return;}
- const v=Object.fromEntries(new FormData(form)),fulfillment=existing?.fulfillment||v.fulfillment,payment_method=existing?.payment_method||v.payment_method;
- const payload=existing?.payload||{store_id:cart[0].store_id,lines:cart.map(x=>({listing_id:x.id,quantity:x.qty,expected_unit_price:x.price})),fulfillment,payment_method,contact:String(v.contact||"").trim(),address:fulfillment==="Delivery"?String(v.address||"").trim():""};
- if(!payload.contact||(payload.fulfillment==="Delivery"&&!payload.address)){const area=form.querySelector("#farmerCheckoutError");area.textContent="Enter your contact details and, for delivery, the address.";return;}
- const currentToken=token,owner=user.id;
- const attempt=existing||{key:key(),items:cart.map(x=>({...x})),fulfillment,payment_method};
+ if(existing&&!farmerSameCart(existing.items,cart))return;
+ const items=existing?.items||ctx.items,v=Object.fromEntries(new FormData(form)),fulfillment=existing?.fulfillment||v.fulfillment,payment_method=existing?.payment_method||v.payment_method;
+ const payload=existing?.payload||{store_id:items[0].store_id,lines:items.map(x=>({listing_id:x.id,quantity:x.qty,expected_unit_price:x.price})),fulfillment,payment_method,contact:String(v.contact||"").trim(),address:fulfillment==="Delivery"?String(v.address||"").trim():""};
+ if(!farmerCheckoutPayloadValid(payload,items)||payload.fulfillment!==fulfillment||payload.payment_method!==payment_method){
+  form.querySelector("#farmerCheckoutError").textContent="Enter valid contact details and, for delivery, the address. Review the cart and payment details.";return;
+ }
+ const attempt=existing||{key:key(),items:farmerCheckoutItems(items),fulfillment,payment_method};
+ const sameAttempt=()=>user===ctx.actor&&user?.role==="farmer"&&state===ctx.workspace&&token===ctx.session&&state.farmer===f&&f.pending===attempt;
  attempt.payload=payload;attempt.inFlight=true;
  farmerKeepAttempt(attempt);
  form.dataset.busy="true";const submit=form.querySelector('button[type="submit"]');submit.disabled=true;submit.textContent="Submitting…";
  const controls=[...form.querySelectorAll("input,select,textarea,button")];for(const c of controls)c.disabled=true;
+ let postReceived=false,fresh;
  try{
   const result=await api("/orders","POST",payload,attempt.key);
-  if(!user||user.id!==owner||token!==currentToken)return;
-  if(!farmerConfirmationValid(result,payload))throw Error("No valid order confirmation was returned.");
-  farmerClearAttempt();cart=[];f.confirmation=result;f.checkoutError="";f.draft={fulfillment:"Pickup",payment_method:"Cash",contact:"",address:""};
-  toast(orderRef(result.id)+" submitted successfully");if(page==="Checkout"||page==="Cart")await farmerGo("Order confirmation");else await render();
+  if(!sameAttempt())return;
+  postReceived=true;
+  if(!farmerConfirmationValid(result,payload,attempt.items)||(attempt.ack&&!orderUIIdentity(result,attempt.ack)))throw Error("No valid order confirmation was returned.");
+  // A valid replay acknowledgement pins the original identity and exact body,
+  // even if the following scoped read fails. No private fields are persisted.
+  attempt.ack=result;attempt.restored=false;
+  const rows=await api("/orders");
+  if(!sameAttempt())return;
+  if(!orderUIValid(rows))throw Error("Order history could not be verified.");
+  fresh=rows.find(o=>o.id===result.id);
+  if(!fresh||!orderUIProgress(fresh,result))throw Error("The latest order could not be matched to the submission.");
  }catch(err){
-  if(!user||user.id!==owner||token!==currentToken)return;
-  if(farmerDefinitiveRejection(err)){
-   // Preserve editable form data in memory, clear only this rejected attempt.
+  if(!sameAttempt())return;
+  attempt.inFlight=false;
+  if(!existing&&!postReceived&&farmerDefinitiveRejection(err)){
+   // Only rejection of this first write proves there is no earlier order.
    f.draft={fulfillment:payload.fulfillment,payment_method:payload.payment_method,contact:payload.contact,address:payload.address};
    farmerClearAttempt();f.checkoutError=err.message;
   }else{
-   // A failed response does not prove a failed transaction. Retain the key.
-   attempt.inFlight=false;
-   if(String(err.message).includes("Idempotency key already used for different data")){
-    // Recovery after reload may have used mistyped contact/address. Let the
-    // farmer edit these values and retry the original key, never a new one.
+   // A failed read or rejected replay cannot prove the original failed.
+   // A restored request has no original private values; permit re-entry only
+   // when the server explicitly rejects that unverified reconstructed body.
+   if(!postReceived&&attempt.restored&&err?.status===409&&err.message==="Idempotency key already used for different data"){
     delete attempt.payload;
     f.checkoutError="The details did not match the original request. Enter the original contact and address, or view your orders.";
    }else f.checkoutError="Order confirmation not received. Retry the same request or view your orders. "+String(err.message||"");
   }
-  if(page==="Checkout")await render();else toast("Order response needs review. Open your cart to recover the submission.");
+  if(page==="Checkout")await render();
+  else if(page==="Cart")await render();
+  else toast("Order response needs review. Open your cart to recover the submission.");
+  return;
  }
+ if(!sameAttempt())return;
+ farmerClearAttempt();cart=[];f.confirmation=fresh;f.checkoutError="";f.draft={fulfillment:"Pickup",payment_method:"Cash",contact:"",address:""};
+ toast(orderRef(fresh.id)+" submitted successfully");
+ if(page==="Checkout"||page==="Cart")await farmerGo("Order confirmation");
+ else if(["Browse","Product detail"].includes(page))await render();
 }
 function farmerBind(){
  if(user?.role!=="farmer")return;
@@ -318,9 +357,10 @@ function farmerBind(){
  }
  if(page==="Checkout"){
   const form=document.querySelector("#farmerCheckoutForm");if(!form)return;
-  form.addEventListener("submit",farmerSubmitCheckout);
+  const ctx=farmerCheckoutContext(form);
+  form.addEventListener("submit",ev=>farmerSubmitCheckout(ev,ctx));
   const update=()=>{
-   if(farmerState().pending)return;
+   if(!farmerCheckoutCurrent(ctx,form)||ctx.farmer.pending)return;
    const delivery=form.elements.fulfillment.value==="Delivery",address=form.elements.address;
    document.querySelector("#farmerAddressLabel").hidden=!delivery;address.disabled=!delivery;address.required=delivery;
    farmerRememberDraft(form);
