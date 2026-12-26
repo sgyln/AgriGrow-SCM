@@ -1969,6 +1969,200 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(rows.filter(has_text="Issue")).to_have_count(1)
         self.expect(rows.filter(has_text="Return")).to_have_count(1)
 
+    def test_order_mutation_acknowledgement_and_exact_replay(self):
+        # All writes reach only the class's isolated SQLite loopback server.
+        # Use a uniquely identified order, authentic role tokens and real
+        # idempotency/stock transactions; inject only response failures.
+        import json
+        staff = self.start_role("staff", 390)
+        manager = self.start_role("manager", 1024)
+        farmer = self.start_role("farmer", 390)
+        prefix = "QA order acknowledgement " + secrets.token_hex(4)
+
+        def call(page, path, data=None):
+            headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+            if data is None:
+                response = page.request.get(self.url + "/api/v1" + path, headers=headers)
+            else:
+                response = page.request.post(self.url + "/api/v1" + path, data=data,
+                                             headers={**headers, "Idempotency-Key": secrets.token_urlsafe(18)})
+            self.assertEqual(response.status, 200, response.text())
+            return response.json()
+
+        scoped_store = call(manager, "/me")["store_id"]
+        item = next(x for x in call(farmer, "/listings")
+                    if x["store_id"] == scoped_store and x["available"] >= 2)
+
+        def inventory():
+            return next(x for x in call(manager, "/inventory") if x["id"] == item["id"])
+
+        initial = inventory()
+
+        def place(contact, quantity):
+            order = call(farmer, "/orders", {
+                "store_id": scoped_store, "fulfillment": "Pickup", "payment_method": "Cash",
+                "contact": contact, "address": "", "lines": [{
+                    "listing_id": item["id"], "quantity": quantity, "expected_unit_price": item["price"]}],
+            })
+            order_id = order["id"]
+
+            def restore_stock():
+                current = next(x for x in call(farmer, "/orders") if x["id"] == order_id)
+                if current["status"] in ("Submitted", "Confirmed", "Ready"):
+                    call(farmer, f"/orders/{order_id}/cancel", {"reason": "Synthetic QA cleanup"})
+                elif current["status"] == "Completed":
+                    for line in current["lines"]:
+                        remaining = line["qty"] - line["returned"]
+                        if remaining:
+                            call(manager, f"/orders/{order_id}/return", {
+                                "line_id": line["id"], "qty": remaining, "reason": "Synthetic QA cleanup"})
+            self.addCleanup(restore_stock)
+            return order
+
+        order = place(prefix, 2)
+        order_id, line_id = order["id"], order["lines"][0]["id"]
+        ref = f"ORD-{order_id:04d}"
+        self.assertEqual(inventory()["reserved"], initial["reserved"] + 2)
+
+        def view(page, width, reference):
+            self.go(page, "Orders", width)
+            page.get_by_label("Search orders").fill(reference)
+            page.get_by_role("button", name="View " + reference, exact=True).click()
+            self.ready(page, reference)
+
+        def submit(page, button, heading, fields=None):
+            page.get_by_role("button", name=button, exact=True).click()
+            self.ready(page, heading)
+            for name, value in (fields or {}).items():
+                page.locator(f'#ou-operation-form [name="{name}"]').fill(value)
+            page.locator('#ou-operation-form button[type="submit"]').click()
+
+        view(staff, 390, ref)
+        for button, heading, outcome in (
+            ("Confirm order", "Confirm order", "Confirmed"),
+            ("Record payment", "Record payment", "Confirmed"),
+            ("Mark ready", "Prepare order", "Ready"),
+        ):
+            submit(staff, button, heading)
+            self.ready(staff, ref)
+            self.expect(staff.locator(".ou-detail-top .pill")).to_have_text(outcome)
+            self.expect(staff.locator(".ou-recovery")).to_have_count(0)
+        self.expect(staff.locator(".ou-detail-right").get_by_text("Paid", exact=True)).to_be_visible()
+
+        def stock_counts():
+            movements = call(manager, f"/inventory/{item['id']}/movements")
+            source = [row for row in movements if row["source"] == f"ORD-{order_id}"]
+            return sorted((row["kind"], row["delta"]) for row in source)
+
+        def exercise(page, operation, button, heading, fields, expected_payload, alter_ack, alter_fresh):
+            attempts, values, tampered = [], [], []
+            tamper_next = [False]
+            post_pattern = f"**/api/v1/orders/{order_id}/{operation}"
+            get_pattern = "**/api/v1/orders"
+
+            def post(route):
+                request = route.request
+                self.assertEqual(request.method, "POST")
+                attempts.append((request.headers.get("idempotency-key"), request.post_data))
+                attempt = len(attempts)
+                if attempt == 3:
+                    route.fulfill(status=409, json={"detail": "Synthetic rejected recovery replay"})
+                    return
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                actual = response.json()
+                values.append(actual)
+                if attempt == 1:
+                    route.fulfill(response=response, json=alter_ack(actual))
+                else:
+                    if attempt == 2:
+                        tamper_next[0] = True
+                    route.fulfill(response=response)
+
+            def orders(route):
+                if not tamper_next[0]:
+                    route.continue_()
+                    return
+                tamper_next[0] = False
+                self.assertEqual(route.request.method, "GET")
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                rows = response.json()
+                self.assertEqual(sum(x["id"] == order_id for x in rows), 1)
+                tampered.append(True)
+                route.fulfill(response=response, json=[alter_fresh(x) if x["id"] == order_id else x for x in rows])
+
+            page.route(post_pattern, post)
+            page.route(get_pattern, orders)
+            try:
+                submit(page, button, heading, fields)
+                for attempt in (1, 2, 3):
+                    self.ready(page, ref)
+                    self.expect(page.locator(".ou-recovery")).to_contain_text("Unconfirmed order request")
+                    self.expect(page.locator("#toast")).not_to_contain_text(" · acknowledged")
+                    self.assertEqual(len(attempts), attempt)
+                    recover = "Recover " + heading.lower()
+                    page.get_by_role("button", name=recover, exact=True).click()
+                    self.ready(page, recover)
+                    for name in fields:
+                        self.expect(page.locator(f'#ou-operation-form [name="{name}"]')).to_have_count(0)
+                    page.get_by_role("button", name="Retry same request", exact=True).click()
+                self.ready(page, ref)
+                self.expect(page.locator(".ou-recovery")).to_have_count(0)
+                self.expect(page.locator("#toast")).to_have_text(heading + " · acknowledged")
+                self.assertEqual(len(attempts), 4)
+                self.assertEqual(len(values), 3)
+                self.assertEqual(tampered, [True])
+                self.assertTrue(attempts[0][0])
+                self.assertEqual(json.loads(attempts[0][1]), expected_payload)
+                self.assertTrue(all(attempt == attempts[0] for attempt in attempts))
+                self.assertTrue(all(value == values[0] for value in values))
+            finally:
+                page.unroute(post_pattern, post)
+                page.unroute(get_pattern, orders)
+
+        notes = prefix + " handed over"
+        exercise(staff, "handover", "Complete handover", "Complete handover", {"notes": notes},
+                 {"notes": notes}, lambda x: {**x, "id": order_id + 100000},
+                 lambda x: {**x, "notes": "Incorrect fresh handover notes"})
+        self.expect(staff.locator(".ou-detail-top .pill")).to_have_text("Completed")
+        self.expect(staff.locator("#main")).to_contain_text(notes)
+        self.assertEqual(stock_counts(), [("Issue", -2)])
+        self.assertEqual((inventory()["on_hand"], inventory()["reserved"]),
+                         (initial["on_hand"] - 2, initial["reserved"]))
+
+        view(manager, 1024, ref)
+        reason = prefix + " inspected"
+
+        def stale_return(value):
+            return {**value, "lines": [
+                {**line, "returned": 0} if line["id"] == line_id else line for line in value["lines"]]}
+
+        exercise(manager, "return", "Record return for " + item["name"], "Record accepted return",
+                 {"qty": "1", "reason": reason}, {"line_id": line_id, "qty": 1, "reason": reason},
+                 lambda x: {"unexpected": "malformed successful response"}, stale_return)
+        current = next(x for x in call(farmer, "/orders") if x["id"] == order_id)
+        self.assertEqual(current["lines"][0]["returned"], 1)
+        self.assertEqual((inventory()["on_hand"], inventory()["reserved"]),
+                         (initial["on_hand"] - 1, initial["reserved"]))
+        self.assertEqual(stock_counts(), [("Issue", -2), ("Return", 1)])
+
+        cancelled = place(prefix + " cancellation", 1)
+        cancel_ref = f"ORD-{cancelled['id']:04d}"
+        view(farmer, 390, cancel_ref)
+        submit(farmer, "Cancel order", "Cancel order", {"reason": prefix + " cancel"})
+        self.ready(farmer, cancel_ref)
+        self.expect(farmer.locator(".ou-detail-top .pill")).to_have_text("Cancelled")
+        self.expect(farmer.locator(".ou-recovery")).to_have_count(0)
+        self.assertEqual(inventory()["reserved"], initial["reserved"])
+
+        with sqlite3.connect(self.fixture_db) as db:
+            for operation in ("handover", "return"):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM idempotency WHERE operation=?",
+                                            (f"order:{order_id}:{operation}",)).fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM audit WHERE entity='Order' AND ref=? AND action=?",
+                                            (order_id, operation)).fetchone()[0], 1)
+
     def test_order_queue_scoped_status_filters_tracking_and_recovery(self):
         # Exercise the real workflow in the loopback test database. Compare
         # queue totals and rows to the authenticated store API, not canned UI

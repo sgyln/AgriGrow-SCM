@@ -89,6 +89,10 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    const result=await fixture.draftWrite({endpoint,method,payload:JSON.parse(opts.body)});
    return response(result,fixture.draftWriteStatus??200);
   }
+  if(method==="POST"&&/^\/orders\/\d+\/(?:confirm|prepare|handover|payment|cancel|return)$/.test(endpoint)&&fixture.orderMutation){
+   const result=await fixture.orderMutation({endpoint,method,payload:JSON.parse(opts.body),headers:opts.headers});
+   return response(result,fixture.orderMutationStatus??200);
+  }
   if(method==="POST"&&/^\/purchase-orders\/\d+\/(?:approve|receipts)$/.test(endpoint)&&fixture.poMutation){
    const result=await fixture.poMutation({endpoint,method,payload:opts.body===undefined?undefined:JSON.parse(opts.body),headers:opts.headers});
    return response(result,fixture.poMutationStatus??200);
@@ -181,7 +185,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdPoDetail){fixture.holdPoDetail=false;return await new Promise(resolve=>fixture.releasePoDetail=()=>resolve(result));}
    return result;
   }
-  if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},503);
+  if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},fixture.orderQueueFailureStatus??503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
   if(endpoint==="/admin/users"||endpoint==="/staff"){
    if(fixture.accountListFailure)return response({detail:"Accounts unavailable"},503);
@@ -576,7 +580,7 @@ test("mobile drawer makes background inert and restores its keyboard trigger",as
 
 test("order recovery survives status changes without editing the saved payload",async()=>{
  const h=await harness("manager");
- h.run('orderUIState().pending["202:handover:"]={orderId:202,operation:"handover",lineId:null,payload:{notes:"QA <unsafe>"},key:"fixture-key"}');
+ h.run('orderUIState().pending["202:handover:"]={orderId:202,operation:"handover",lineId:null,payload:{notes:"QA <unsafe>"},key:"fixture-key",before:'+JSON.stringify({...completed,status:"Ready",completed_at:null})+'}');
  const detail=await h.action("order:202");
  assert.match(detail,/Unconfirmed order request/);
  assert.match(detail,/Recover complete handover/);
@@ -587,14 +591,14 @@ test("order recovery survives status changes without editing the saved payload",
  assert.doesNotMatch(recovery,/<textarea/);
  assert.match(await h.action("return:202:501"),/Resolve prior request/);
  // A fully returned line is still eligible for recovery of its old request.
- h.run('orderUIState().pending={"202:return:501":{orderId:202,operation:"return",lineId:501,payload:{line_id:501,qty:2,reason:"QA inspection"},key:"fixture-key"}};state.orders.find(o=>o.id===202).lines[0].returned=2;');
+ h.run('orderUIState().pending={"202:return:501":{orderId:202,operation:"return",lineId:501,payload:{line_id:501,qty:2,reason:"QA inspection"},key:"fixture-key",before:'+JSON.stringify(completed)+'}};state.orders.find(o=>o.id===202).lines[0].returned=2;');
  const returned=h.run('state.orders.find(o=>o.id===202)');
  h.context.returnedOrder=returned;
  assert.match(h.run('orderUIDetail(returnedOrder)'),/Recover record accepted return/);
  assert.match(h.run('orderUIActionScreen(returnedOrder,"return",501)'),/QA inspection/);
  h.run('user={...user,role:"staff"}');
  assert.doesNotMatch(h.run('orderUIDetail(returnedOrder)'),/Recover record accepted return/);
- assert.match(h.run('orderUIActionScreen(returnedOrder,"return",501)'),/Action no longer available/);
+ assert.match(h.run('orderUIActionScreen(returnedOrder,"return",501)'),/Recovery unavailable/);
 });
 
 
@@ -2682,7 +2686,7 @@ test("delivery handover review distinguishes actual issue from dispatch and requ
   assert.match(finished,/manual (?:delivery|handover)|dispatch/i);
   // Only the pending same-key recovery mode can expose a retry on a
   // completed order; a new completion confirmation must not be shown.
-  h.run('orderUIState().pending["501:handover:"]={orderId:501,operation:"handover",lineId:null,payload:{notes:"Original handover"},key:"fixture-original"}');
+  h.run('orderUIState().pending["501:handover:"]={orderId:501,operation:"handover",lineId:null,payload:{notes:"Original handover"},key:"fixture-original",before:'+JSON.stringify(ready)+'}');
   const recover=await h.action("transition:501:handover");
   assert.match(recover,/Retry same request/);
   assert.doesNotMatch(recover,/name="confirm_handover"/);
@@ -5147,4 +5151,265 @@ test("adjustment's fresh-read HTTP failures do not convert a successful but ambi
   assert.equal(adjustPosts(h)[0].body,adjustPosts(h)[1].body);
   assert.equal(adjustPosts(h)[0].headers["Idempotency-Key"],adjustPosts(h)[1].headers["Idempotency-Key"]);
  }
+});
+
+// F06/F07 and S17–S20: exercise actual orderBind handlers, using the API's
+// complete order response and a separately controlled read of scoped orders.
+const orderPosts=h=>h.requests.filter(r=>r.method==="POST"&&/^\/orders\/\d+\//.test(r.endpoint));
+const orderPending=h=>JSON.parse(h.run("JSON.stringify(Object.values(orderUIState().pending))"));
+const orderAckToast=h=>h.run('document.querySelector("#toast").textContent');
+const orderMutationDate="2026-12-17T02:00:00Z";
+const orderFreshDate="2026-12-17T03:00:00Z";
+const changeOrder=(base,changes={},lineChanges={})=>({...base,...changes,lines:base.lines.map((l,i)=>i===0?{...l,...lineChanges}:{...l})});
+const changedOrder=(base,changes={},lineChanges={})=>changeOrder(base,{updated:orderMutationDate,...changes},lineChanges);
+const openMutation=(h,before,op)=>h.action(op==="return"?"return:"+before.id+":"+before.lines[0].id:"transition:"+before.id+":"+op);
+async function loadOrderMutation(h,before,op){
+ h.fixture.dashboardOrders=[before];
+ const markup=await openMutation(h,before,op);
+ assert.match(markup,/id="ou-operation-form"/);
+}
+function bindOrderOperation(h,values={}){
+ const events={},error=node(),submit=node(),submitted=form({...values});
+ submitted.isConnected=true;submit.textContent="Submit action";submit.disabled=false;
+ const controls=[submit];
+ for(const [name,value] of Object.entries(values)){
+  const control=node();control.name=name;control.value=String(value);control.valueAsNumber=Number(value);
+  control.checked=value==="yes";control.setCustomValidity=message=>{control.validationMessage=message};
+  controls.push(control);controls[name]=control;
+ }
+ controls.namedItem=k=>controls[k]||null;submitted.elements=controls;
+ const preview=Object.hasOwn(values,"qty")?node():null;
+ if(preview){preview.dataset.max="6";preview.dataset.unit="bag";}
+ submitted.addEventListener=(type,fn)=>{events[type]=fn;};
+ submitted.querySelector=s=>({
+  "#ou-operation-error":error,"#ou-return-preview":preview,'[type="submit"]':submit,'button[type="submit"]':submit,
+  "button[type=submit]":submit,'[name="confirm_handover"]':controls.confirm_handover,'input[name="confirm_handover"]':controls.confirm_handover,
+  "fieldset":null
+ })[s]||null;
+ const original=h.context.document.querySelector.bind(h.context.document);
+ h.context.document.querySelector=s=>s==="#ou-operation-form"?submitted:s==="#ou-filters"?null:original(s);
+ h.run("orderBind()");
+ assert.equal(typeof events.submit,"function");
+ return {send:()=>events.submit({preventDefault(){}}),error,submitted,submit};
+}
+function completeAck(h,ack,fresh=ack){
+ h.fixture.orderMutation=()=>{h.fixture.dashboardOrders=[fresh];return ack;};
+}
+const submittedOrder=changeOrder(order,{status:"Submitted"});
+const confirmedOrder=changeOrder(order,{status:"Confirmed"});
+const returnedBefore=changeOrder(completed,{total:6*product.price},{qty:6,returned:1});
+const returnedAck=changedOrder(returnedBefore,{}, {returned:3});
+const returnValues={qty:"2",reason:"  QA inspected <unsafe>  "};
+const orderCases=[
+ ["manager",submittedOrder,"confirm",{}, { },changedOrder(submittedOrder,{status:"Confirmed"})],
+ ["staff",confirmedOrder,"prepare",{}, { },changedOrder(confirmedOrder,{status:"Ready"})],
+ ["manager",order,"handover",{notes:"  Handover <unsafe> "},{notes:"  Handover <unsafe> "},changedOrder(order,{status:"Completed",completed_at:orderMutationDate,notes:"  Handover <unsafe> "})],
+ ["staff",order,"payment",{}, {payment_status:"Paid"},changedOrder(order,{payment_status:"Paid"})],
+ ["farmer",order,"cancel",{reason:"QA cancel"}, {reason:"QA cancel"},changedOrder(order,{status:"Cancelled"})],
+ ["manager",returnedBefore,"return",returnValues,{line_id:501,qty:2,reason:returnValues.reason},returnedAck]
+];
+test("order operations confirm only a matching acknowledgement plus an independent fresh scoped snapshot",async()=>{
+ for(const [role,before,op,values,payload,ack] of orderCases){
+  const h=await harness(role);await loadOrderMutation(h,before,op);
+  completeAck(h,ack);
+  const start=h.requests.length;await bindOrderOperation(h,values).send();
+  const calls=h.requests.slice(start);
+  assert.equal(calls[0].method,"POST",op);
+  assert.equal(calls[0].endpoint,"/orders/"+before.id+"/"+op);
+  assert.deepEqual(JSON.parse(calls[0].body),payload);
+  assert.ok(calls[0].headers["Idempotency-Key"]);
+  assert.ok(calls.slice(1).some(r=>r.endpoint==="/orders"&&r.method==="GET"));
+  assert.equal(orderPending(h).length,0,op);
+  assert.equal(h.run("page"),"Order detail");
+  assert.match(orderAckToast(h),/acknowledged/i);
+  assert.doesNotMatch(h.context.lastMarkup,/Unconfirmed order request/);
+ }
+});
+
+test("order acknowledgements cannot substitute another order, immutable fields, target state, or requested outcome",async()=>{
+ const [,before,op,values]=orderCases[2],ack=orderCases[2][5];
+ const cases=[
+  [before,op,values,null],
+  [before,op,values,changeOrder(ack,{store_id:2})],
+  [before,op,values,changeOrder(ack,{farmer_id:3})],
+  [before,op,values,changeOrder(ack,{contact:"Other contact"})],
+  [before,op,values,changeOrder(ack,{payment_method:"Bank transfer"})],
+  [before,op,values,changeOrder(ack,{id:999},{order_id:999})],
+  [before,op,values,changeOrder(ack,{total:37500},{qty:3})],
+  [before,op,values,changeOrder(ack,{}, {id:999})],
+  [before,op,values,changeOrder(ack,{}, {listing_id:999})],
+  [before,op,values,changeOrder(ack,{}, {sku:"OTHER-1"})],
+  [before,op,values,changeOrder(ack,{notes:"Changed handover"})],
+  [before,op,values,changeOrder(ack,{completed_at:null})],
+  [before,op,values,changeOrder(ack,{completed_at:orderFreshDate})],
+  [before,op,values,changeOrder(ack,{}, {returned:1})],
+  [submittedOrder,"confirm",{},changedOrder(submittedOrder,{status:"Ready"})],
+  [submittedOrder,"confirm",{},changedOrder(submittedOrder,{status:"Confirmed"},{returned:1})],
+  [confirmedOrder,"prepare",{},changedOrder(confirmedOrder,{status:"Cancelled"})],
+  [order,"cancel",{reason:"Cancel"},changedOrder(order)],
+  [order,"payment",{},changedOrder(order)],
+  [returnedBefore,"return",returnValues,changedOrder(returnedBefore,{}, {returned:2})]
+ ];
+ for(const [baseline,operation,fields,invalid] of cases){
+  const h=await harness("manager");await loadOrderMutation(h,baseline,operation);
+  const correct=operation==="handover"?ack:orderCases.find(row=>row[2]===operation)[5];
+  completeAck(h,invalid,correct);
+  await bindOrderOperation(h,fields).send();
+  assert.equal(orderPosts(h).length,1);
+  assert.equal(orderPending(h).length,1,operation+": "+JSON.stringify(invalid).slice(0,160));
+  assert.equal(orderPending(h)[0].inFlight,false);
+  assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+ }
+});
+
+test("valid order POST still remains unconfirmed when the independent read contradicts it",async()=>{
+ const handover=orderCases[2][5],confirmed=orderCases[0][5],paid=orderCases[3][5];
+ for(const [before,op,values,ack,read] of [
+  [order,"handover",orderCases[2][3],handover,[]],
+  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{store_id:2})]],
+  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{notes:"Tampered handover"})]],
+  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{completed_at:orderFreshDate})]],
+  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{status:"Cancelled",completed_at:null})]],
+  [submittedOrder,"confirm",{},confirmed,[submittedOrder]],
+  [order,"payment",{},paid,[order]],
+  [returnedBefore,"return",returnValues,returnedAck,[changedOrder(returnedBefore,{}, {returned:2})]],
+  [returnedBefore,"return",returnValues,returnedAck,[changeOrder(returnedAck,{total:5*product.price},{qty:5})]],
+  [returnedBefore,"return",returnValues,returnedAck,null]
+ ]){
+  const h=await harness("manager");await loadOrderMutation(h,before,op);
+  h.fixture.orderMutation=()=>{h.fixture.dashboardOrders=read;return ack;};
+  try{await bindOrderOperation(h,values).send();}catch(err){assert.match(err.message,/order|unavailable|snapshot/i);}
+  assert.equal(orderPosts(h).length,1);
+  assert.equal(orderPending(h).length,1,op+": "+JSON.stringify(read).slice(0,160));
+  assert.equal(orderPending(h)[0].inFlight,false);
+  assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+ }
+});
+
+test("order acknowledgement recovery retains original key/body and baseline through rejection and mismatched GET",async()=>{
+ const h=await harness("manager");await loadOrderMutation(h,returnedBefore,"return");
+ completeAck(h,null,returnedAck);
+ await bindOrderOperation(h,returnValues).send();
+ const first=orderPosts(h)[0];
+ assert.equal(orderPending(h).length,1);
+ assert.match(await openMutation(h,returnedBefore,"return"),/Retry same request/);
+ h.fixture.orderMutation=()=>({detail:"Synthetic conflict"});h.fixture.orderMutationStatus=409;
+ await bindOrderOperation(h,{qty:"1",reason:"Changed during recovery"}).send();
+ assert.equal(orderPending(h).length,1);assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+ delete h.fixture.orderMutationStatus;
+ await openMutation(h,returnedBefore,"return");
+ completeAck(h,returnedAck,changedOrder(returnedAck,{updated:orderFreshDate},{returned:2}));
+ await bindOrderOperation(h).send();
+ assert.equal(orderPending(h).length,1);
+ await openMutation(h,returnedBefore,"return");
+ // Legitimate concurrent accepted stock after our POST can increase the
+ // cumulative count. No claim about a particular movement is made here.
+ completeAck(h,returnedAck,changedOrder(returnedAck,{updated:orderFreshDate},{returned:6}));
+ await bindOrderOperation(h).send();
+ assert.equal(orderPending(h).length,0);assert.match(orderAckToast(h),/acknowledged/i);
+ assert.equal(orderPosts(h).length,4);
+ for(const post of orderPosts(h)){
+  assert.equal(post.body,first.body);assert.equal(post.headers["Idempotency-Key"],first.headers["Idempotency-Key"]);
+ }
+});
+
+test("order fresh snapshot permits concurrent forward progression and cancellation, not stale status",async()=>{
+ for(const [before,op,ack,read] of [
+  [submittedOrder,"confirm",orderCases[0][5],changedOrder(submittedOrder,{status:"Ready",updated:orderFreshDate,payment_status:"Paid"})],
+  [submittedOrder,"confirm",orderCases[0][5],changedOrder(submittedOrder,{status:"Cancelled",updated:orderFreshDate})],
+  [confirmedOrder,"prepare",orderCases[1][5],changedOrder(confirmedOrder,{status:"Cancelled",updated:orderFreshDate})],
+  [order,"payment",orderCases[3][5],changedOrder(order,{status:"Completed",payment_status:"Paid",completed_at:orderFreshDate,updated:orderFreshDate,notes:"Concurrent issue"})],
+  [returnedBefore,"return",changedOrder(returnedBefore,{}, {returned:4}),changedOrder(returnedBefore,{updated:orderFreshDate},{returned:6})]
+ ]){
+  const h=await harness("manager");await loadOrderMutation(h,before,op);
+  completeAck(h,ack,read);await bindOrderOperation(h,op==="return"?returnValues:{}).send();
+  assert.equal(orderPending(h).length,0,op);assert.match(orderAckToast(h),/acknowledged/i);
+ }
+});
+
+test("order submit guard rejects crafted fields, unauthorized operations, and stale or detached forms",async()=>{
+ const h=await harness("manager");
+ for(const val of [
+  {qty:"0",reason:"QA"},
+  {qty:"1.5",reason:"QA"},
+  {qty:"6",reason:"QA"},
+  {qty:"2147483648",reason:"QA"},
+  {qty:"1",reason:"  "},
+  {qty:"1",reason:"x".repeat(501)}
+ ]){
+  await loadOrderMutation(h,returnedBefore,"return");await bindOrderOperation(h,val).send();
+  assert.equal(orderPosts(h).length,0,JSON.stringify(val).slice(0,80));
+ }
+ for(const reason of ["","   ","x".repeat(501)]){
+  await loadOrderMutation(h,order,"cancel");await bindOrderOperation(h,{reason}).send();
+  assert.equal(orderPosts(h).length,0);
+ }
+ await loadOrderMutation(h,order,"handover");await bindOrderOperation(h,{notes:"x".repeat(501)}).send();
+ assert.equal(orderPosts(h).length,0);
+ await loadOrderMutation(h,submittedOrder,"confirm");
+ const detached=bindOrderOperation(h);detached.submitted.isConnected=false;await detached.send();
+ await loadOrderMutation(h,submittedOrder,"confirm");
+ const stale=bindOrderOperation(h);await h.action("order:"+submittedOrder.id);await stale.send();
+ assert.equal(orderPosts(h).length,0);
+ const unauthorized=await harness("staff");
+ unauthorized.fixture.dashboardOrders=[returnedBefore];
+ assert.doesNotMatch(await openMutation(unauthorized,returnedBefore,"return"),/id="ou-operation-form"/);
+ await bindOrderOperation(unauthorized,returnValues).send();
+ assert.equal(orderPosts(unauthorized).length,0);
+});
+
+test("first definitive order rejection allows correction, but a failed fresh read does not clear POST uncertainty",async()=>{
+ const h=await harness("manager");await loadOrderMutation(h,order,"cancel");
+ h.fixture.orderMutation=()=>({detail:"Synthetic invalid reason"});h.fixture.orderMutationStatus=422;
+ const invalid=bindOrderOperation(h,{reason:"QA original"});await invalid.send();
+ assert.equal(orderPending(h).length,0);assert.equal(invalid.submit.disabled,false);
+ const first=orderPosts(h)[0];delete h.fixture.orderMutationStatus;
+ h.fixture.orderMutation=()=>{h.fixture.orderQueueFailure=true;h.fixture.orderQueueFailureStatus=404;return orderCases[4][5];};
+ try{await bindOrderOperation(h,{reason:"QA corrected"}).send();}catch(err){assert.match(err.message,/order|queue|unavailable/i);}
+ assert.equal(orderPending(h).length,1);
+ assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+ assert.notEqual(orderPosts(h)[1].headers["Idempotency-Key"],first.headers["Idempotency-Key"]);
+ delete h.fixture.orderQueueFailure;
+ h.fixture.dashboardOrders=[orderCases[4][5]];await openMutation(h,order,"cancel");
+ completeAck(h,orderCases[4][5]);await bindOrderOperation(h).send();
+ assert.equal(orderPending(h).length,0);assert.match(orderAckToast(h),/acknowledged/i);
+ assert.equal(orderPosts(h)[1].headers["Idempotency-Key"],orderPosts(h)[2].headers["Idempotency-Key"]);
+ assert.equal(orderPosts(h)[1].body,orderPosts(h)[2].body);
+});
+
+test("old-session order responses cannot populate current state or show a success acknowledgement",async()=>{
+ const h=await harness("manager");await loadOrderMutation(h,submittedOrder,"confirm");
+ h.fixture.orderMutation=()=>new Promise(resolve=>{h.fixture.releaseOrder=()=>resolve(orderCases[0][5])});
+ const sending=bindOrderOperation(h).send();await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseOrder,"function");
+ h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+ h.fixture.releaseOrder();await sending;
+ assert.deepEqual(Object.keys(h.run("state")),[]);
+ assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+});
+
+test("order action suppresses concurrent duplicate submits and leaves an unrelated selected order in place",async()=>{
+ const h=await harness("manager");await loadOrderMutation(h,submittedOrder,"confirm");
+ h.fixture.orderMutation=()=>new Promise(resolve=>{h.fixture.releaseConfirm=()=>resolve(orderCases[0][5])});
+ const ui=bindOrderOperation(h);const first=ui.send();await new Promise(setImmediate);
+ assert.equal(orderPosts(h).length,1);assert.equal(orderPending(h)[0].inFlight,true);
+ await ui.send();assert.equal(orderPosts(h).length,1);
+ h.fixture.dashboardOrders=[orderCases[0][5],completed];
+ await h.action("order:202");
+ h.fixture.releaseConfirm();await first;
+ assert.equal(orderPending(h).length,0);assert.match(orderAckToast(h),/acknowledged/i);
+ assert.equal(h.run("page"),"Order detail");assert.equal(h.run("orderUIState().orderId"),202);
+ assert.equal(orderPosts(h).length,1);
+});
+
+test("unresolved return blocks all new actions when the refreshed line identity changes",async()=>{
+ const h=await harness("manager");await loadOrderMutation(h,returnedBefore,"return");
+ completeAck(h,null,returnedAck);await bindOrderOperation(h,returnValues).send();
+ h.fixture.dashboardOrders=[changeOrder(returnedAck,{}, {id:999})];
+ const detail=await h.action("order:"+returnedBefore.id);
+ assert.match(detail,/Recovery unavailable/);
+ assert.doesNotMatch(detail,/data-act="return:/);
+ assert.doesNotMatch(await h.action("return:"+returnedBefore.id+":999"),/id="ou-operation-form"/);
+ assert.equal(orderPending(h).length,1);
+ assert.equal(orderPosts(h).length,1);
 });
