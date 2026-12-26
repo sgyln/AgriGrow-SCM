@@ -717,6 +717,199 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(page.locator(".farmer-desktop-nav")).to_be_visible()
         self.no_page_overflow(page)
 
+    def test_farmer_checkout_acknowledgement_and_reload_recovery(self):
+        """A real isolated reservation survives ambiguous acknowledgements without duplication."""
+        import json
+
+        page = self.start_role("farmer", 390)
+        headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+        me = page.request.get(self.url + "/api/v1/me", headers=headers)
+        self.assertEqual(me.status, 200)
+        farmer_id = me.json()["id"]
+        prefix = "QA-CHECKOUT-" + secrets.token_hex(5)
+        product_name = prefix + " pack"
+        contact = prefix + " private contact"
+        address = prefix + " private address"
+        attempts, acknowledgements, tampered_reads = [], [], []
+        fresh_after_replay = [False]
+        with sqlite3.connect(self.fixture_db) as db:
+            listing_id = db.execute(
+                "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,reserved,threshold,active) "
+                "VALUES(?,?,?,?,?,?,?,?,?,1)",
+                (1, prefix, product_name, "Tools", "pack", 10001, 8, 0, 1),
+            ).lastrowid
+
+        def cleanup():
+            # These are exclusively this test's synthetic rows in its
+            # disposable loopback database, including possible duplicate writes.
+            with sqlite3.connect(self.fixture_db) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                ids = [row[0] for row in db.execute(
+                    "SELECT DISTINCT order_id FROM order_lines WHERE listing_id=?", (listing_id,))]
+                for oid in ids:
+                    db.execute("DELETE FROM audit WHERE entity='Order' AND ref=?", (oid,))
+                    db.execute("DELETE FROM notifications WHERE user_id=? AND message=?",
+                               (farmer_id, f"Order ORD-{oid:04d} submitted."))
+                    db.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+                    db.execute("DELETE FROM orders WHERE id=?", (oid,))
+                for key, _ in attempts:
+                    db.execute("DELETE FROM idempotency WHERE user_id=? AND operation='submit_order' AND key=?",
+                               (farmer_id, key))
+                db.execute("DELETE FROM listings WHERE id=?", (listing_id,))
+        self.addCleanup(cleanup)
+
+        # The route mutates only the RESPONSE seen by Chromium; the first,
+        # second and final requests run through the actual API and database.
+        def orders(route):
+            request = route.request
+            if request.method == "POST":
+                attempts.append((request.headers.get("idempotency-key"), request.post_data))
+                attempt = len(attempts)
+                if attempt == 3:
+                    route.fulfill(status=409, json={"detail": "Price changed; review cart"})
+                    return
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                ack = response.json()
+                acknowledgements.append(ack)
+                if attempt == 1:
+                    # The reservation committed, but its acknowledgement
+                    # was lost in transit. A new key would duplicate it.
+                    route.fulfill(status=408, json={"detail": "Synthetic lost checkout acknowledgement"})
+                else:
+                    if attempt == 2:
+                        fresh_after_replay[0] = True
+                    route.fulfill(response=response)
+            elif fresh_after_replay[0]:
+                fresh_after_replay[0] = False
+                self.assertEqual(request.method, "GET")
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                rows = response.json()
+                oid = acknowledgements[0]["id"]
+                self.assertEqual(sum(row["id"] == oid for row in rows), 1)
+                tampered_reads.append(oid)
+                # A complete but non-matching read cannot corroborate the
+                # valid POST response, even though the true order exists.
+                route.fulfill(response=response, json=[row for row in rows if row["id"] != oid])
+            else:
+                route.continue_()
+
+        storage_key = f"agri_pending_checkout:{farmer_id}"
+
+        def metadata():
+            raw = page.evaluate("(key) => sessionStorage.getItem(key)", storage_key)
+            self.assertIsNotNone(raw)
+            self.assertNotIn(contact, raw)
+            self.assertNotIn(address, raw)
+            data = json.loads(raw)
+            self.assertNotIn("contact", data)
+            self.assertNotIn("address", data)
+            self.assertNotIn("payload", data)
+            return data
+
+        def assert_one_reservation():
+            with sqlite3.connect(self.fixture_db) as db:
+                self.assertEqual(db.execute(
+                    "SELECT on_hand,reserved FROM listings WHERE id=?", (listing_id,)
+                ).fetchone(), (8, 2))
+                self.assertEqual(db.execute(
+                    "SELECT order_id,qty,price FROM order_lines WHERE listing_id=?", (listing_id,)
+                ).fetchall(), [(acknowledgements[0]["id"], 2, 10001)])
+                self.assertEqual(db.execute(
+                    "SELECT COUNT(*) FROM idempotency WHERE user_id=? AND operation='submit_order' AND key=?",
+                    (farmer_id, attempts[0][0])
+                ).fetchone()[0], 1)
+
+        def assert_pending(count):
+            self.ready(page, "Recover your order")
+            self.expect(page.get_by_role("button", name="Retry order submission", exact=True)).to_be_enabled()
+            self.expect(page.locator(".farmer-summary")).to_contain_text("₱200.02")
+            self.expect(page.locator("#toast")).not_to_contain_text("submitted successfully")
+            self.expect(page.locator(".farmer-confirmation")).to_have_count(0)
+            self.assertEqual(len(attempts), count)
+            current = metadata()
+            self.assertEqual(current["key"], attempts[0][0])
+            self.assertEqual(current["items"][0]["id"], listing_id)
+            self.assertEqual(current["items"][0]["qty"], 2)
+            assert_one_reservation()
+
+        pattern = "**/api/v1/orders"
+        page.route(pattern, orders)
+        try:
+            self.go(page, "Browse", 390)
+            page.locator("#farmerSearch").fill(prefix)
+            self.expect(page.locator("#farmerCount")).to_have_text("1 products found")
+            page.get_by_role("button", name=f"Details for {product_name}", exact=True).click()
+            self.ready(page, product_name)
+            page.locator("#farmerQty").fill("2")
+            page.get_by_role("button", name="Add to cart", exact=True).click()
+            self.go(page, "Cart", 390)
+            page.get_by_role("button", name="Proceed to checkout", exact=True).click()
+            self.ready(page, "Checkout")
+            page.locator('[name="fulfillment"][value="Delivery"]').check()
+            page.locator('[name="payment_method"][value="Bank transfer"]').check()
+            page.get_by_label("Contact details").fill(contact)
+            page.get_by_label("Delivery address").fill(address)
+            page.get_by_role("button", name="Submit order", exact=True).click()
+            assert_pending(1)
+            saved = metadata()
+            self.assertTrue(attempts[0][0])
+            self.assertEqual(json.loads(attempts[0][1]), {
+                "store_id": 1, "lines": [{"listing_id": listing_id, "quantity": 2,
+                                         "expected_unit_price": 10001}],
+                "fulfillment": "Delivery", "payment_method": "Bank transfer",
+                "contact": contact, "address": address,
+            })
+            # The cart stays locked while the result is unknown.
+            page.get_by_role("button", name="Back to cart", exact=True).click()
+            self.ready(page, "Your cart")
+            self.expect(page.get_by_role("button", name=f"Remove {product_name}", exact=True)).to_be_disabled()
+            page.locator(".farmer-summary").get_by_role("button", name="Recover order", exact=True).click()
+            self.ready(page, "Recover your order")
+            self.expect(page.get_by_label("Contact details")).to_have_value(contact)
+            self.expect(page.get_by_label("Delivery address")).to_have_value(address)
+
+            # Second attempt is acknowledged, but the fresh read omits it.
+            page.get_by_role("button", name="Retry order submission", exact=True).click()
+            assert_pending(2)
+            self.assertEqual(tampered_reads, [acknowledgements[0]["id"]])
+            self.assertEqual(metadata(), saved)
+            self.assertEqual(attempts[1], attempts[0])
+            # Even a normally definitive price rejection cannot release an
+            # unresolved replay for which a previous reservation may exist.
+            page.get_by_role("button", name="Retry order submission", exact=True).click()
+            assert_pending(3)
+            self.assertEqual(attempts[2], attempts[0])
+            self.assertEqual(metadata(), saved)
+
+            # Recovery metadata survives reload, but contact/address do not.
+            page.reload()
+            self.ready(page, "Recover your order")
+            self.expect(page.get_by_label("Contact details")).to_have_value("")
+            self.expect(page.get_by_label("Delivery address")).to_have_value("")
+            self.expect(page.locator('[name="fulfillment"][value="Delivery"]')).to_be_checked()
+            self.expect(page.locator('[name="payment_method"][value="Bank transfer"]')).to_be_checked()
+            self.assertEqual(metadata(), saved)
+            page.get_by_label("Contact details").fill(contact)
+            page.get_by_label("Delivery address").fill(address)
+            page.get_by_role("button", name="Retry order submission", exact=True).click()
+            self.ready(page, "Order submitted")
+            ref = f"ORD-{acknowledgements[0]['id']:04d}"
+            self.expect(page.locator(".farmer-confirm-ref strong")).to_have_text(ref)
+            self.assertEqual(len(attempts), 4)
+            self.assertTrue(all(attempt == attempts[0] for attempt in attempts))
+            self.assertEqual(len(acknowledgements), 3)
+            self.assertTrue(all(ack == acknowledgements[0] for ack in acknowledgements))
+            self.assertIsNone(page.evaluate("(key) => sessionStorage.getItem(key)", storage_key))
+            assert_one_reservation()
+            page.get_by_role("button", name="View order", exact=True).click()
+            self.ready(page, ref)
+            self.go(page, "Cart", 390)
+            self.expect(page.get_by_role("heading", name="Your cart is empty", exact=True)).to_be_visible()
+        finally:
+            page.unroute(pattern, orders)
+
     def test_farmer_catalog_cart_conflict_focus_and_snapshot_recovery(self):
         # Read-only journey using isolated rows in the disposable local DB; no
         # order is submitted. The large fixture reproduces a fractional-cent

@@ -68,6 +68,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   }
   if(method==="POST"&&endpoint==="/orders"){
    if(fixture.timeoutCheckout){fixture.timeoutCheckout=false;throw Error("Synthetic network timeout");}
+   if(fixture.checkoutReject)return response({detail:fixture.checkoutReject.detail},fixture.checkoutReject.status);
    const submitted=JSON.parse(opts.body), listings=fixture.browseListings||[product];
    const lines=submitted.lines.map((x,i)=>{
     const listing=listings.find(l=>l.id===x.listing_id)||product;
@@ -76,8 +77,13 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    });
    const confirmed={...order,id:203,farmer_id:who.id,store_id:submitted.store_id,
     status:"Submitted",payment_status:"Unpaid",fulfillment:submitted.fulfillment,payment_method:submitted.payment_method,
-    contact:submitted.contact,address:submitted.address,total:lines.reduce((n,x)=>n+x.qty*x.price,0),lines};
-   return response(fixture.modifyCheckoutResponse?fixture.modifyCheckoutResponse(confirmed):confirmed);
+    contact:submitted.contact,address:submitted.address,notes:"",total:lines.reduce((n,x)=>n+x.qty*x.price,0),lines};
+   // A separate order snapshot represents the persisted response independently
+   // from the acknowledgement, even if the latter has been altered or lost.
+   fixture.checkoutCreated=confirmed;
+   const result=response(fixture.modifyCheckoutResponse?fixture.modifyCheckoutResponse(confirmed):confirmed);
+   if(fixture.holdCheckoutPost){fixture.holdCheckoutPost=false;return await new Promise(resolve=>fixture.releaseCheckoutPost=()=>resolve(result));}
+   return result;
   }
   // Only tests explicitly providing a store mutation fixture may write.
   // Return the actual API's response shape or a deliberately malformed
@@ -191,6 +197,12 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
   }
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},fixture.orderQueueFailureStatus??503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
+  if(endpoint==="/orders"&&role==="farmer"&&fixture.checkoutCreated){
+   const rows=[order,completed,fixture.checkoutCreated];
+   const result=response(fixture.modifyCheckoutRead?fixture.modifyCheckoutRead(rows):rows);
+   if(fixture.holdCheckoutRead){fixture.holdCheckoutRead=false;return await new Promise(resolve=>fixture.releaseCheckoutRead=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/admin/users"||endpoint==="/staff"){
    if(fixture.accountListFailure)return response({detail:"Accounts unavailable"},503);
    const key=endpoint==="/admin/users"?"adminAccounts":"staffAccounts";
@@ -333,15 +345,14 @@ test("farmer product → cart → checkout retries the same request after an unc
  await h.action("add:101");assert.equal(h.run("cart.length"),1);
  await h.action("increment:101");assert.equal(h.run("cart[0].qty"),2);
  await h.action("checkout");assert.equal(h.run("page"),"Checkout");
- h.context.fixtureForm=form({fulfillment:"Pickup",payment_method:"Cash",contact:"Private fixture contact",address:"Private fixture address"});
+ const payload={fulfillment:"Pickup",payment_method:"Cash",contact:"Private fixture contact",address:"Private fixture address"};
  h.fixture.timeoutCheckout=true;
- await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ await bindCheckout(h,payload).send();
  assert.equal(h.run("page"),"Checkout");
  assert.equal(h.run("cart.length"),1);
  const pending=h.storage.get("agri_pending_checkout:2");assert.ok(pending);
  assert.doesNotMatch(pending,/Private fixture|contact|address/);
- h.context.fixtureForm=form({fulfillment:"Pickup",payment_method:"Cash",contact:"Private fixture contact",address:"Private fixture address"});
- await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ await bindCheckout(h,payload).send();
  assert.equal(h.run("page"),"Order confirmation");
  assert.equal(h.run("cart.length"),0);
  assert.equal(h.storage.has("agri_pending_checkout:2"),false);
@@ -3237,6 +3248,10 @@ test("farmer checkout retains the exact request and cart when a confirmation can
   o=>({...o,lines:o.lines.map(x=>({...x,listing_id:999}))}),
   o=>({...o,lines:o.lines.map(x=>({...x,qty:x.qty+1})),total:o.total*2}),
   o=>({...o,lines:o.lines.map(x=>({...x,price:x.price-1})),total:o.total-1}),
+  o=>({...o,lines:o.lines.map(x=>({...x,name:"Different snapshot name"}))}),
+  o=>({...o,lines:o.lines.map(x=>({...x,sku:"NOT-SAME"}))}),
+  o=>({...o,lines:o.lines.map(x=>({...x,unit:"different"}))}),
+  o=>({...o,updated:"2025-12-17T01:00:00Z"}),
   o=>({...o,lines:[]}),o=>({...o,id:0})
  ];
  const h=await harness("farmer");
@@ -3244,8 +3259,7 @@ test("farmer checkout retains the exact request and cart when a confirmation can
  const payload={fulfillment:"Pickup",payment_method:"Cash",contact:"Private checkout contact",address:""};
  for(const modify of invalid){
   h.fixture.modifyCheckoutResponse=modify;
-  h.context.fixtureForm=form(payload);
-  await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+  await bindCheckout(h,payload).send();
   assert.equal(h.run("page"),"Checkout");
   assert.equal(h.run("cart.length"),1);
   assert.ok(h.run("!!farmerState().pending"));
@@ -3254,8 +3268,7 @@ test("farmer checkout retains the exact request and cart when a confirmation can
   assert.ok(persisted);assert.doesNotMatch(persisted,/Private checkout contact|contact|address/);
  }
  delete h.fixture.modifyCheckoutResponse;
- h.context.fixtureForm=form(payload);
- await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ await bindCheckout(h,payload).send();
  assert.equal(h.run("page"),"Order confirmation");
  assert.match(h.context.lastMarkup,/ORD-0203/);
  assert.equal(h.run("cart.length"),0);
@@ -3266,6 +3279,229 @@ test("farmer checkout retains the exact request and cart when a confirmation can
  assert.equal(new Set(attempts.map(x=>x.body)).size,1);
 });
 
+// F04/F05: a success acknowledgement is necessary but not sufficient. Never
+// announce confirmation until a separately obtained role-scoped order proves it.
+const checkoutPosts=h=>h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="POST");
+const checkoutReads=h=>h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="GET");
+const checkoutToast=h=>h.run('document.querySelector("#toast").textContent');
+const checkoutValues={fulfillment:"Delivery",payment_method:"Cash",contact:"Private fixture phone",address:"Private fixture address"};
+const checkoutSuccess=/submitted successfully|order submitted|acknowledged/i;
+const checkoutPending=h=>h.run("farmerState().pending");
+async function openCheckout(h){
+ await h.render("Browse");await h.action("add:101");await h.action("checkout");
+}
+function bindCheckout(h,values=checkoutValues){
+ const submitted=form({...values}),events={},submit=node(),error=node();
+ submitted.isConnected=true;submit.disabled=false;
+ submitted.elements=Object.fromEntries(Object.entries(values).map(([k,v])=>[k,{...node(),value:v}]));
+ submitted.addEventListener=(type,fn)=>{events[type]=fn;};
+ submitted.querySelector=s=>s==="#farmerCheckoutError"?error:submit;
+ submitted.querySelectorAll=()=>[...Object.values(submitted.elements),submit];
+ const original=h.context.document.querySelector.bind(h.context.document);
+ h.context.document.querySelector=s=>s==="#farmerCheckoutForm"?submitted:original(s);
+ h.run("farmerBind()");
+ assert.equal(typeof events.submit,"function");
+ return {submitted,send:()=>events.submit({preventDefault(){},currentTarget:submitted})};
+}
+function assertCheckoutUnresolved(h){
+ assert.ok(checkoutPending(h));
+ assert.equal(checkoutPending(h).inFlight,false);
+ assert.equal(h.run("cart.length"),1);
+ assert.equal(h.run("page"),"Checkout");
+ assert.doesNotMatch(checkoutToast(h),checkoutSuccess);
+ assert.doesNotMatch(h.context.lastMarkup,/Order submitted/);
+ const stored=h.storage.get("agri_pending_checkout:2");assert.ok(stored);
+ assert.doesNotMatch(stored,/Private fixture|contact|address/);
+}
+test("checkout awaits independent read and suppresses duplicate submission before verified confirmation",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ h.fixture.holdCheckoutRead=true;
+ const ui=bindCheckout(h),sending=ui.send();await new Promise(setImmediate);
+ assert.equal(checkoutPosts(h).length,1);
+ assert.equal(checkoutReads(h).length,1);
+ assert.equal(typeof h.fixture.releaseCheckoutRead,"function");
+ assert.ok(checkoutPending(h));assert.equal(checkoutPending(h).inFlight,true);
+ assert.equal(h.run("cart.length"),1);assert.equal(h.run("page"),"Checkout");
+ assert.doesNotMatch(checkoutToast(h),checkoutSuccess);
+ await ui.send();assert.equal(checkoutPosts(h).length,1);
+ // A fresh form opened while the response is pending cannot retry either.
+ await h.render("Checkout");await bindCheckout(h).send();
+ assert.equal(checkoutPosts(h).length,1);
+ h.fixture.releaseCheckoutRead();await sending;
+ assert.equal(h.run("page"),"Order confirmation");assert.equal(h.run("cart.length"),0);
+ assert.ok(!checkoutPending(h));assert.equal(h.storage.has("agri_pending_checkout:2"),false);
+ assert.match(h.context.lastMarkup,/ORD-0203/);assert.match(checkoutToast(h),checkoutSuccess);
+ const io=h.requests.filter(r=>r.endpoint==="/orders");
+ assert.deepEqual(io.map(r=>r.method),["POST","GET"]);
+ assert.equal(io[1].headers.Authorization,io[0].headers.Authorization);
+});
+test("checkout retains original key, payload and cart for missing, malformed, foreign or inconsistent independent snapshots",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ const changed=(rows,update)=>rows.map(row=>row.id===203?update(row):row);
+ const invalid=[
+  rows=>rows.filter(row=>row.id!==203),
+  rows=>[...rows,rows.at(-1)],
+  rows=>[...rows,{...rows[0],id:999,farmer_id:999,lines:rows[0].lines.map(l=>({...l,id:999,order_id:999}))}],
+  rows=>({items:rows}),
+  rows=>changed(rows,o=>({...o,farmer_id:999})),
+  rows=>changed(rows,o=>({...o,store_id:999})),
+  rows=>changed(rows,o=>({...o,contact:"Different fixture contact"})),
+  rows=>changed(rows,o=>({...o,lines:o.lines.map(l=>({...l,id:999}))})),
+  rows=>changed(rows,o=>({...o,lines:o.lines.map(l=>({...l,name:"Changed snapshot product"}))})),
+  rows=>changed(rows,o=>({...o,total:o.total+1})),
+  rows=>changed(rows,o=>({...o,created:"2026-12-17T00:00:00Z"})),
+  rows=>changed(rows,o=>({...o,updated:"2026-12-17T00:00:00Z"})),
+  rows=>changed(rows,o=>({...o,lines:o.lines.map(l=>({...l,returned:1}))}))
+ ];
+ for(const modify of invalid){
+  h.fixture.modifyCheckoutRead=modify;
+  await bindCheckout(h).send();assertCheckoutUnresolved(h);
+ }
+ delete h.fixture.modifyCheckoutRead;
+ // A failed GET, even one returning a definitive-looking 404, cannot prove
+ // the earlier POST did not write. A rejection during replay cannot either.
+ h.fixture.orderQueueFailure=true;h.fixture.orderQueueFailureStatus=404;
+ await bindCheckout(h).send();assertCheckoutUnresolved(h);
+ delete h.fixture.orderQueueFailure;
+ h.fixture.checkoutReject={status:409,detail:"Insufficient available stock"};
+ await bindCheckout(h,{...checkoutValues,contact:"Changed form value"}).send();assertCheckoutUnresolved(h);
+ delete h.fixture.checkoutReject;
+ await bindCheckout(h).send();
+ assert.ok(!checkoutPending(h));assert.equal(h.run("cart.length"),0);assert.match(checkoutToast(h),checkoutSuccess);
+ const attempts=checkoutPosts(h);
+ assert.equal(attempts.length,invalid.length+3);assert.equal(new Set(attempts.map(x=>x.body)).size,1);
+ assert.equal(new Set(attempts.map(x=>x.headers["Idempotency-Key"])).size,1);
+ assert.equal(checkoutReads(h).length,invalid.length+2);
+});
+test("a valid first acknowledgement pins order identity across rejected recovery reads and contradictory replay acknowledgements",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ h.fixture.modifyCheckoutRead=rows=>rows.filter(row=>row.id!==203);
+ await bindCheckout(h).send();assertCheckoutUnresolved(h);
+ assert.equal(checkoutReads(h).length,1);
+ delete h.fixture.modifyCheckoutRead;
+ for(const inconsistent of [
+  o=>({...o,id:209,lines:o.lines.map(l=>({...l,id:609,order_id:209}))}),
+  o=>({...o,lines:o.lines.map(l=>({...l,id:609}))}),
+  o=>({...o,created:"2026-12-16T01:00:00Z"})
+ ]){
+  h.fixture.modifyCheckoutResponse=inconsistent;
+  await bindCheckout(h).send();assertCheckoutUnresolved(h);
+  assert.equal(checkoutReads(h).length,1,"contradictory acknowledgement must fail before read");
+ }
+ delete h.fixture.modifyCheckoutResponse;
+ await bindCheckout(h).send();
+ const posts=checkoutPosts(h);assert.equal(posts.length,5);
+ assert.equal(new Set(posts.map(r=>r.body)).size,1);
+ assert.equal(new Set(posts.map(r=>r.headers["Idempotency-Key"])).size,1);
+ assert.equal(checkoutReads(h).length,2);
+ assert.equal(h.run("farmerState().confirmation.id"),203);
+ assert.ok(!checkoutPending(h));
+});
+test("initial definitive checkout rejection allows correction, but ambiguous replay rejection retains the attempt",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ h.fixture.checkoutReject={status:409,detail:"Price changed; review cart"};
+ await bindCheckout(h).send();assert.equal(h.run("cart.length"),1);assert.ok(!checkoutPending(h));
+ assert.equal(h.storage.has("agri_pending_checkout:2"),false);assert.equal(checkoutReads(h).length,0);
+ delete h.fixture.checkoutReject;h.fixture.timeoutCheckout=true;
+ const corrected={...checkoutValues,contact:"Private fixture corrected"};
+ await bindCheckout(h,corrected).send();assertCheckoutUnresolved(h);
+ h.fixture.checkoutReject={status:422,detail:"Synthetic validation error"};
+ await bindCheckout(h,corrected).send();assertCheckoutUnresolved(h);
+ delete h.fixture.checkoutReject;await bindCheckout(h,corrected).send();
+ const [first,uncertain,rejected,retried]=checkoutPosts(h);
+ assert.notEqual(first.headers["Idempotency-Key"],uncertain.headers["Idempotency-Key"]);
+ for(const attempt of [rejected,retried]){
+  assert.equal(attempt.headers["Idempotency-Key"],uncertain.headers["Idempotency-Key"]);
+  assert.equal(attempt.body,uncertain.body);
+ }
+ assert.ok(!checkoutPending(h));assert.equal(h.run("cart.length"),0);
+});
+test("checkout accepts an independent snapshot with legitimate concurrent forward progression",async()=>{
+ for(const status of ["Confirmed","Ready","Completed","Cancelled"]){
+  const h=await harness("farmer");await openCheckout(h);
+  const later="2026-12-17T03:00:00Z";
+  h.fixture.modifyCheckoutRead=rows=>rows.map(o=>o.id!==203?o:{...o,status,updated:later,
+   completed_at:status==="Completed"?later:null,payment_status:status==="Completed"?"Paid":"Unpaid"});
+  await bindCheckout(h).send();
+  assert.ok(!checkoutPending(h),status);assert.equal(h.run("cart.length"),0);
+  assert.equal(h.run("page"),"Order confirmation");assert.match(h.context.lastMarkup,new RegExp(status));
+  assert.match(checkoutToast(h),checkoutSuccess);
+ }
+});
+test("detached and stale checkout form events cannot start another order",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ const detached=bindCheckout(h);detached.submitted.isConnected=false;await detached.send();
+ const stale=bindCheckout(h);await h.render("Checkout");await stale.send();
+ assert.equal(checkoutPosts(h).length,0);assert.ok(!checkoutPending(h));assert.equal(h.run("cart.length"),1);
+});
+test("checkout rejects in-place cart changes after binding and invalid form values before a reservation",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ const stale=bindCheckout(h);h.run("cart[0].qty++");
+ await stale.send();assert.equal(checkoutPosts(h).length,0);
+ await h.render("Checkout");
+ for(const values of [
+  {...checkoutValues,fulfillment:"Shipping"},
+  {...checkoutValues,payment_method:"Credit card"},
+  {...checkoutValues,contact:"   "},
+  {...checkoutValues,contact:"\u0085"},
+  {...checkoutValues,contact:"x".repeat(501)},
+  {...checkoutValues,address:" "}
+ ]){
+  await bindCheckout(h,values).send();
+  assert.equal(checkoutPosts(h).length,0,JSON.stringify(values).slice(0,80));
+  assert.ok(!checkoutPending(h));
+ }
+});
+test("checkout mismatched idempotency response cannot unlock an original in-tab payload",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ h.fixture.timeoutCheckout=true;await bindCheckout(h).send();assertCheckoutUnresolved(h);
+ h.fixture.checkoutReject={status:409,detail:"Idempotency key already used for different data"};
+ await bindCheckout(h,{...checkoutValues,contact:"Changed fixture phone"}).send();assertCheckoutUnresolved(h);
+ assert.equal(checkoutPending(h).payload.contact,checkoutValues.contact);
+ delete h.fixture.checkoutReject;await bindCheckout(h,{...checkoutValues,contact:"Another fixture phone"}).send();
+ const attempts=checkoutPosts(h);
+ assert.equal(attempts.length,3);assert.equal(new Set(attempts.map(x=>x.body)).size,1);
+ assert.equal(new Set(attempts.map(x=>x.headers["Idempotency-Key"])).size,1);
+ assert.ok(!checkoutPending(h));
+});
+test("reloaded checkout permits correcting mismatched private re-entry without changing the original key",async()=>{
+ const h=await harness("farmer");await openCheckout(h);
+ h.fixture.timeoutCheckout=true;await bindCheckout(h).send();assertCheckoutUnresolved(h);
+ const original=checkoutPosts(h)[0],persisted=h.storage.get("agri_pending_checkout:2");
+ h.run("state={};cart=[];");await h.render("Checkout");
+ h.fixture.checkoutReject={status:409,detail:"Idempotency key already used for different data"};
+ await bindCheckout(h,{...checkoutValues,contact:"Mistyped fixture contact"}).send();assertCheckoutUnresolved(h);
+ assert.ok(!checkoutPending(h).payload,"restored attempt allows private correction");
+ assert.equal(h.storage.get("agri_pending_checkout:2"),persisted);
+ delete h.fixture.checkoutReject;await bindCheckout(h).send();
+ const attempts=checkoutPosts(h);
+ assert.equal(attempts.length,3);assert.notEqual(attempts[1].body,original.body);
+ assert.equal(attempts[2].body,original.body);
+ assert.equal(new Set(attempts.map(x=>x.headers["Idempotency-Key"])).size,1);
+ assert.ok(!checkoutPending(h));
+});
+test("checkout completion after navigating away does not hijack the selected workspace",async()=>{
+ const h=await harness("farmer");await openCheckout(h);h.fixture.holdCheckoutPost=true;
+ const ui=bindCheckout(h),sending=ui.send();await new Promise(setImmediate);
+ assert.equal(checkoutPosts(h).length,1);assert.equal(typeof h.fixture.releaseCheckoutPost,"function");
+ await h.render("Orders");const previousPage=h.run("page");
+ h.fixture.releaseCheckoutPost();await sending;
+ assert.equal(h.run("page"),previousPage);assert.equal(h.run("cart.length"),0);assert.ok(!checkoutPending(h));
+});
+test("checkout responses cannot change a replacement session or leak submitted contact after reload",async()=>{
+ for(const held of ["Post","Read"]){
+  const h=await harness("farmer");await openCheckout(h);
+  h.fixture["holdCheckout"+held]=true;
+  const sending=bindCheckout(h).send();await new Promise(setImmediate);
+  assert.equal(typeof h.fixture["releaseCheckout"+held],"function");
+  const metadata=h.storage.get("agri_pending_checkout:2");assert.ok(metadata);assert.doesNotMatch(metadata,/Private fixture|contact|address/);
+  h.run('user={...user,id:999};token="replacement-session";state={};cart=[{id:999}];++renderId;');
+  h.fixture["releaseCheckout"+held]();await sending;
+  assert.deepEqual(Object.keys(h.run("state")),[]);assert.equal(h.run("cart[0].id"),999);
+  assert.equal(h.storage.get("agri_pending_checkout:2"),metadata);
+  assert.doesNotMatch(checkoutToast(h),checkoutSuccess);
+ }
+});
 test("farmer orderable quantity and cart limits match the API without rounding or allowing a write",async()=>{
  const h=await harness("farmer");
  h.fixture.browseListings=[{...product,available:Number.MAX_SAFE_INTEGER,price:1}];
@@ -3294,17 +3530,18 @@ test("farmer orderable quantity and cart limits match the API without rounding o
 test("farmer submission from a stale or invalidated checkout cannot reserve stock",async()=>{
  const h=await harness("farmer");
  await h.render("Browse");await h.action("add:101");await h.action("checkout");
- h.context.fixtureForm=form({fulfillment:"Pickup",payment_method:"Cash",contact:"Synthetic checkout contact",address:""});
+ const prior=bindCheckout(h,{fulfillment:"Pickup",payment_method:"Cash",contact:"Synthetic checkout contact",address:""});
  // A checkout DOM is no longer current once a later render navigates away.
  await h.render("Browse");
- await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
- assert.equal(h.requests.filter(x=>x.endpoint==="/orders"&&x.method==="POST").length,0);
+ await prior.send();
+ assert.equal(checkoutPosts(h).length,0);
  await h.action("checkout");
+ const invalidated=bindCheckout(h);
  h.fixture.browseListings=[{...product,price:-1}];
  await assert.rejects(h.render("Checkout"),/Product data could not be verified/i);
- // The VM render override throws the catalog failure rather than displaying
- // the browser's generic workspace error + retry.
- await assert.rejects(h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})'),/Product data could not be verified/i);
+ // A stale submit must be ignored, rather than trying to render again
+ // or sending an order against an unavailable catalog snapshot.
+ await invalidated.send();
  assert.equal(h.requests.filter(x=>x.endpoint==="/orders"&&x.method==="POST").length,0);
  assert.equal(h.run("cart.length"),1);
  assert.equal(h.run("!!farmerState().pending"),false);
@@ -3314,8 +3551,7 @@ test("farmer reload restores an outstanding attempt and can retry while catalog 
  const h=await harness("farmer");
  await h.render("Browse");await h.action("add:101");await h.action("checkout");
  const payload={fulfillment:"Delivery",payment_method:"Bank transfer",contact:"Private fixture phone",address:"Private fixture delivery address"};
- h.fixture.timeoutCheckout=true;h.context.fixtureForm=form(payload);
- await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ h.fixture.timeoutCheckout=true;await bindCheckout(h,payload).send();
  const stored=h.storage.get("agri_pending_checkout:2");
  assert.ok(stored);assert.doesNotMatch(stored,/Private fixture|contact|address/);
  h.run("state={};cart=[]");
@@ -3329,8 +3565,7 @@ test("farmer reload restores an outstanding attempt and can retry while catalog 
  assert.match(recovery,/Re-enter the same contact and delivery address/);
  assert.equal(h.requests.filter(r=>r.endpoint==="/listings").length,reads);
  assert.equal(h.run("farmerState().pending.restored"),true);
- h.context.fixtureForm=form(payload);
- await h.run('farmerSubmitCheckout({preventDefault(){},currentTarget:fixtureForm})');
+ await bindCheckout(h,payload).send();
  assert.equal(h.run("page"),"Order confirmation");
  assert.equal(h.storage.has("agri_pending_checkout:2"),false);
  const posted=h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="POST");
