@@ -431,6 +431,26 @@ def supplier_create(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idemp
         supplier_record(c,result["id"],sid)
         return result
 
+@app.get("/api/v1/suppliers/creation-receipt")
+def supplier_creation_receipt(request:Request,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
+    """Read only the caller's committed creation reference, never its payload."""
+    require(u,"manager")
+    if request.query_params or len(request.headers.getlist("idempotency-key"))!=1 or not key or not key.strip() or len(key)>150 or "\x00" in key:
+        fail(422,"A single Idempotency-Key header is required")
+    with authorized_db(u) as c:
+        sid=store(u)
+        row=c.execute("SELECT response FROM idempotency WHERE user_id=? AND operation=? AND key=?",
+                      (u["id"],"supplier-create",key)).fetchone()
+        if not row: fail(404,"Creation receipt not found")
+        try: result=json.loads(row["response"])
+        except (ValueError,TypeError): fail(404,"Creation receipt not found")
+        if (not isinstance(result,dict) or set(result)!={"id","request_key"} or
+            type(result["id"])!=int or not 0<result["id"]<=2_147_483_647 or result["request_key"]!=key):
+            fail(404,"Creation receipt not found")
+        if not c.execute("SELECT id FROM suppliers WHERE id=? AND store_id=?",(result["id"],sid)).fetchone():
+            fail(404,"Creation receipt not found")
+        return {"id":result["id"],"request_key":key}
+
 @app.patch("/api/v1/suppliers/{id}")
 def supplier_update(id:int,p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
