@@ -494,9 +494,10 @@ function mgSupplierPayload(v,before){
 }
 function mgSupplierAcknowledged(ack,r){
  if(!ack||typeof ack!=="object"||Array.isArray(ack)||!Number.isSafeInteger(ack.id)||ack.id<=0||ack.id>mgAdjustmentLimit)return false;
- // Create currently returns only an ID. It cannot by itself establish store
- // scope or field values, so it is only a candidate for independent review.
- if(r.id===null)return Object.keys(ack).length===1&&!r.existingIds.includes(ack.id);
+ // A keyed receipt correlates the creation, but a fresh scoped read must
+ // still establish the record and its current values.
+ if(r.id===null)return Object.keys(ack).length===2&&typeof r.idem==="string"&&!!r.idem&&
+  ack.request_key===r.idem&&!r.existingIds.includes(ack.id)&&(r.ackId===undefined||r.ackId===ack.id);
  return mgSupplierValid([ack])&&ack.id===r.id&&ack.store_id===r.storeId&&
  mgSupplierFields.every(k=>ack[k]===r.payload[k]);
 }
@@ -514,18 +515,24 @@ function mgSupplierReviewCurrent(r){
  return mgSupplierWriteCurrent(r)&&!r.inFlight&&v?.request===r&&v.actor===user&&v.session===token&&v.version===renderId&&v.page===page&&v.rows===state.suppliers&&
  (page!=="Supplier detail"||v.selected===m.selected)&&mgSupplierSameRows(v.rows,v.baseline);
 }
+function mgSupplierCreateReviewable(r,rows){
+ return r.id!==null||Number.isSafeInteger(r.ackId)&&rows.some(x=>x.id===r.ackId&&x.store_id===r.storeId);
+}
 function mgSupplierWarning(rows){
  const m=managementState(),r=mgSupplierPending();m.supplierReviewView=null;if(!r)return "";
  if(!mgSupplierWriteCurrent(r))return mgNotice("Supplier recovery belongs to a different account or store session. Sign in again before editing.");
  const matches=rows.filter(x=>r.id===null?(x.id===r.ackId||mgAdjustmentTrim(x.name).toLowerCase()===r.payload.name.toLowerCase()):x.id===r.id);
  const ready=!r.inFlight&&mgSupplierValid(rows)&&(r.id===null||matches.length>0);
+ const reviewed=ready&&mgSupplierCreateReviewable(r,rows);
  if(ready)m.supplierReviewView={request:r,actor:user,session:token,version:renderId,page,selected:m.selected,rows,baseline:rows.map(x=>({...x}))};
  return `<section class="card fields mg-write-warning"><h2>${r.inFlight?"Supplier submission in progress":r.conflict?"Supplier changed since editing":"Supplier change not confirmed"}</h2>
- <p role="status">${r.inFlight?"Wait for the server response before making another supplier change.":r.conflict?"Review the current supplier record and reopen the edit form before saving again. Your attempted change was not applied.":"Review current supplier records before another change. Matching values alone do not prove that this request succeeded. Do not automatically resubmit."} ${r.inFlight?"":"Review is available in this tab only and is lost on reload or sign-out."}</p>
+ <p role="status">${r.inFlight?"Wait for the server response before making another supplier change.":r.conflict?"Review the current supplier record and reopen the edit form before saving again. Your attempted change was not applied.":r.id===null?"Review current supplier records and retry the original creation using the same request. Matching values alone do not prove that this request succeeded. Do not automatically resubmit.":"Review current supplier records before another change. Matching values alone do not prove that this request succeeded. Do not automatically resubmit."} ${r.inFlight?"":"Review is available in this tab only and is lost on reload or sign-out."}</p>
  ${mgDetails([["Submitted name",e(r.payload.name)],["Submitted contact",e(r.payload.contact||"—")],["Submitted lead time",fmt(r.payload.lead_days)+" days"],["Submitted status",e(r.payload.active===0?"Inactive":"Active")],["Supplier reference",r.id!==null?e(r.id):r.ackId?e(r.ackId):"Not confirmed"]])}
  <h3>Current matching records</h3>${matches.length?table(["Reference","Supplier","Contact","Lead time","Status"],matches.map(x=>[e(x.id),e(x.name),e(x.contact||"—"),fmt(x.lead_days)+" days",pill(x.active?"Active":"Inactive")])):'<p class="muted">No matching record found.</p>'}
  ${r.id===null&&!r.inFlight?'<p class="muted">Supplier names need not be unique. Existing or matching records are not proof of a new creation.</p>':r.id!==null&&!matches.length&&!r.inFlight?'<p class="error" role="alert">The original supplier reference is missing from the verified scope. Refresh before resolving this review.</p>':""}
- ${ready?btn("I reviewed supplier records","mg-supplier-reviewed","secondary"):""}</section>`;
+ ${ready&&r.id===null?btn("Retry original supplier creation","mg-supplier-retry","secondary"):""}
+ ${reviewed&&r.id===null?'<p class="muted">The creation receipt identified this reference, but its current details may differ. Review the current record before continuing.</p>':""}
+ ${reviewed?btn("I reviewed supplier records","mg-supplier-reviewed","secondary"):""}</section>`;
 }
 async function mgSuppliers(){
  if(!manager())throw Error("Supplier records are available to the store manager.");
@@ -1113,8 +1120,34 @@ async function managementAction(op,val,other){
  }
  const moves={"mg-stock":"Inventory detail","mg-listing":"Listing detail","mg-supplier":"Supplier detail","mg-store":"Store detail","mg-account":"Account detail","mg-audit":"Audit detail","edit":"Listing form","newlisting":"Listing form","adjust":"Stock adjustment","ledger":"Inventory detail","newsupplier":"Supplier form","editsupplier":"Supplier form"};
  if(op==="mg-supplier-reviewed"){
-  if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierReviewCurrent(mgSupplierPending()))throw Error("Review supplier records first.");
+  const r=mgSupplierPending();
+  if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierReviewCurrent(r)||!mgSupplierCreateReviewable(r,state.suppliers))throw Error("Review supplier records first.");
   delete managementState().supplierWrite;managementState().supplierReviewView=null;await render(true);return true;
+ }
+ if(op==="mg-supplier-retry"){
+  const r=mgSupplierPending(),m=managementState(),captured=state,version=renderId,origin=page,selected=m.selected;
+  if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierReviewCurrent(r)||r.id!==null||typeof r.idem!=="string"||!r.idem)throw Error("Review supplier records first.");
+  const same=()=>state===captured&&state.management===m&&m.supplierWrite===r&&mgSupplierWriteCurrent(r);
+  const onView=()=>same()&&page===origin&&renderId===version&&m.selected===selected;
+  r.inFlight=true;m.supplierReviewView=null;
+  for(const action of ["mg-supplier-retry","mg-supplier-reviewed"]){
+   const button=document.querySelector('[data-act="'+action+'"]');if(button)button.disabled=true;
+  }
+  let ack,rows;
+  try{
+   ack=await api("/suppliers","POST",r.payload,r.idem);
+   if(!same())return true;
+   if(mgSupplierAcknowledged(ack,r)){r.ackId=ack.id;rows=await api("/suppliers");}
+  }catch{/* A failed retry never proves that the original request failed. */}
+  if(!same())return true;
+  r.inFlight=false;
+  const current=onView();
+  if(mgSupplierVerified(ack,rows,r)){
+   delete m.supplierWrite;toast("Supplier created");
+   if(current){m.selected=ack.id;page="Supplier detail";}
+  }else toast("Supplier creation not confirmed. Review supplier records and retry the original request.");
+  if(["Suppliers","Supplier detail","Supplier form"].includes(page))await render(true);
+  return true;
  }
  if(op==="mg-listing-reviewed"){
   if(!manager()||!["Catalog","Listing detail"].includes(page)||!mgListingReviewCurrent(mgListingPending()))throw Error("Review the catalog first.");
@@ -1270,7 +1303,7 @@ function managementBind(){
     (edit&&(!before||before.id!==id||!mgSupplierSame(mgId(view.rows,id),before))))return;
    const payload=mgSupplierPayload(Object.fromEntries(new FormData(supplierForm)),before);
    if(!payload){err.textContent="Enter valid supplier details and a whole non-negative lead time.";return;}
-   const r={id,storeId,actor,actorId,session,payload,existingIds:view.baseline.map(x=>x.id),inFlight:true};
+   const r={id,storeId,actor,actorId,session,payload:edit?payload:Object.freeze({...payload}),idem:edit?undefined:key(),existingIds:view.baseline.map(x=>x.id),inFlight:true};
    m.supplierWrite=r;m.supplierReviewView=null;
    const controls=[...supplierForm.elements],disabled=controls.map(c=>c.disabled);controls.forEach(c=>c.disabled=true);err.textContent="";
    const sameWrite=()=>same()&&m.supplierWrite===r;
@@ -1286,7 +1319,7 @@ function managementBind(){
     await refresh(true);
    };
    let ack;
-   try{ack=await api(edit?"/suppliers/"+id:"/suppliers",edit?"PATCH":"POST",payload);}
+   try{ack=await api(edit?"/suppliers/"+id:"/suppliers",edit?"PATCH":"POST",r.payload,r.idem);}
    catch(ex){
     if(!sameWrite())return;
     const conflict=edit&&ex.status===409&&ex.message==="Supplier changed since you opened the form. Review the current supplier before editing again.";
