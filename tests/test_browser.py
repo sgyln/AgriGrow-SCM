@@ -1752,7 +1752,14 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(manager, name)
         manager.get_by_role("button", name="Edit listing", exact=True).click()
         self.ready(manager, "Edit listing")
-        self.expect(manager.locator("#mg-listing-form").get_by_label("Selling price (PHP)")).to_have_value("220.00")
+        # The number input represents PHP 220 exactly; trailing zeroes
+        # are formatting, not part of the editable value.
+        self.expect(manager.locator("#mg-listing-form").get_by_label("Selling price (PHP)")).to_have_value("220")
+        manager.locator("#mg-listing-form").get_by_role("button", name="Save changes", exact=True).click()
+        self.ready(manager, name)
+        self.expect(warning).to_have_count(0)
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit WHERE entity='Listing' AND ref=? AND action='Updated'", (listing_id,)).fetchone()[0], 2)
         staff = self.start_role("staff", 768)
         self.go(staff, "Inventory", 768)
         staff.locator(f'[data-act="mg-stock:{listing_id}"]').click()
@@ -2227,6 +2234,14 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(warning).to_contain_text(sku)
         self.expect(manager.get_by_role("button", name="Add listing", exact=True)).to_have_count(0)
         self.expect(manager.locator('[data-mg-table="catalog"] tbody tr').filter(has_text=sku)).to_have_count(1)
+        # Reload the authenticated tab rather than just re-rendering its page.
+        # No mutation may be sent until the user explicitly requests recovery.
+        manager.reload()
+        self.ready(manager, "Product catalog")
+        self.expect(warning).to_contain_text("Listing change not confirmed")
+        self.expect(warning).to_contain_text(sku)
+        self.expect(manager.get_by_role("button", name="Add listing", exact=True)).to_have_count(0)
+        self.assertEqual(len(creations), 1)
         manager.get_by_role("button", name="View current listing", exact=True).click()
         self.ready(manager, name)
         self.expect(manager.locator(".mg-write-warning")).to_be_visible()
@@ -2238,6 +2253,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertTrue(creation_attempts[0][0])
         self.assertEqual(creation_attempts[0],creation_attempts[1])
         self.assertEqual(creations[0][1]["request_key"],creation_attempts[0][0])
+        self.assertIsNone(manager.evaluate('sessionStorage.getItem("agri_pending_listing_create")'))
         with sqlite3.connect(self.fixture_db) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM audit WHERE entity='Listing' AND ref=? AND action='Created'",(listing_id,)).fetchone()[0],1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM notifications WHERE message LIKE ? AND stock_store_id=1",("%"+sku+"%",)).fetchone()[0],

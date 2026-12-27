@@ -8174,3 +8174,59 @@ test("listing stale edit requires explicit review and a newly bound snapshot",as
  await sendListing(h,listingEditValues);
  assert.equal(listingWrites(h).length,1);
 });
+
+test("keyed listing creation restores only exact nonsecret metadata and requires explicit retry after reload",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ listingAck(h,listingCreated,[product]); // valid receipt, independent catalog mismatch
+ await sendListing(h,listingCreateValues);
+ const first=listingWrites(h)[0], saved=JSON.parse(h.storage.get("agri_pending_listing_create"));
+ assert.deepEqual(Object.keys(saved).sort(),["version","actorId","storeId","idem","payload","existingIds","ackId"].sort());
+ assert.equal(saved.ackId,106);assert.equal(saved.actorId,1);assert.equal(saved.storeId,1);
+ assert.equal(saved.idem,first.headers["Idempotency-Key"]);
+ assert.deepEqual(saved.payload,JSON.parse(first.body));assert.deepEqual(saved.existingIds,[101]);
+ assert.doesNotMatch(JSON.stringify(saved),/test-only|fixture-new-session|example.invalid/);
+ // Emulate new JS workspace and validated account identity after reload.
+ h.run('state={};user={...user};++renderId');
+ h.fixture.dashboardInventory=[product,listingCreated];
+ assert.match(await h.render("Catalog"),/Creation recovery is available after reload/);
+ assert.equal(listingWrites(h).length,1);assert.equal(listingPending(h).inFlight,false);
+ assert.equal(listingPending(h).ackId,106);assert.ok(h.run("Object.isFrozen(mgListingPending().payload)"));
+ listingAck(h,{...listingCreated,id:107},[product,{...listingCreated,id:107}]);
+ await h.action("mg-listing-retry");
+ assert.ok(listingPending(h));assert.equal(listingPending(h).ackId,106);
+ listingAck(h,listingCreated,[product,listingCreated]);
+ await h.action("mg-listing-retry");
+ assert.ok(!listingPending(h));assert.ok(!h.storage.has("agri_pending_listing_create"));
+ for(const write of listingWrites(h)){assert.equal(write.body,first.body);assert.equal(write.headers["Idempotency-Key"],saved.idem);}
+});
+
+test("listing recovery rejects malformed or foreign metadata and clears on sign-out or explicit review",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ listingAck(h,null,[product,listingCreated]);await sendListing(h,listingCreateValues);
+ const key="agri_pending_listing_create",valid=JSON.parse(h.storage.get(key));
+ for(const invalid of [{...valid,actorId:99},{...valid,storeId:2},{...valid,payload:{...valid.payload,price:true}},{...valid,existingIds:[101,101]},{...valid,ackId:101}]){
+  h.storage.set(key,JSON.stringify(invalid));h.run("state={};++renderId");
+  assert.ok(!listingPending(h));assert.ok(!h.storage.has(key));
+ }
+ h.storage.set(key,"not-json");h.run("state={};++renderId");
+ assert.match(await h.render("Catalog"),/Saved listing creation recovery could not be restored/);
+ assert.equal(listingWrites(h).length,1);
+ h.storage.set(key,JSON.stringify(valid));h.run("state={};++renderId");
+ await h.render("Catalog");await h.action("mg-listing-reviewed");
+ assert.ok(!h.storage.has(key));assert.ok(!listingPending(h));
+ h.storage.set(key,JSON.stringify(valid));h.run("clearSession()");
+ assert.ok(!h.storage.has(key));assert.equal(h.run("user"),null);
+});
+
+test("listing storage failure keeps current tab recovery and never automatically retries",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ h.run('sessionStorage.setItem=()=>{throw Error("storage unavailable")}');
+ listingAck(h,null,[product]);await sendListing(h,listingCreateValues);
+ assert.equal(listingWrites(h).length,1);assert.ok(listingPending(h));
+ assert.match(h.context.lastMarkup,/Recovery could not be saved; keep this page open/);
+ assert.match(h.context.lastMarkup,/Retry original listing creation/);
+ assert.ok(!h.storage.has("agri_pending_listing_create"));
+ const e=await harness("manager");await openListingWrite(e,true);
+ listingAck(e,null,[product]);await sendListing(e,listingEditValues);
+ assert.ok(!e.storage.has("agri_pending_listing_create"));
+});
