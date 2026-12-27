@@ -200,6 +200,11 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdLedger){fixture.holdLedger=false;return await new Promise(resolve=>fixture.releaseLedger=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/suppliers/creation-receipt"){
+   const result=response(fixture.supplierLookup??{detail:"Creation receipt not found"},fixture.supplierLookupStatus??404);
+   if(fixture.holdSupplierLookup){fixture.holdSupplierLookup=false;return await new Promise(resolve=>fixture.releaseSupplierLookup=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/suppliers"){
    const result=fixture.supplierFailure?response({detail:fixture.draftSupplierError?"Sensitive synthetic supplier upstream failure":"Supplier directory unavailable"},fixture.supplierFailureStatus??503):response(fixture.suppliers);
    if(fixture.holdSuppliers){fixture.holdSuppliers=false;return await new Promise(resolve=>fixture.releaseSuppliers=()=>resolve(result));}
@@ -8277,7 +8282,10 @@ test("supplier reload ignores malformed or foreign records and clears recovery o
  assert.match(await h.render("Suppliers"),/Saved supplier creation recovery could not be restored/);
  h.storage.set(key,JSON.stringify(valid));h.run("state={};++renderId");
  h.fixture.suppliers=[supplier,supplierCreated];
- await h.render("Suppliers");await h.action("mg-supplier-reviewed");
+ await h.render("Suppliers");
+ await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
+ h.fixture.supplierLookup={id:304,request_key:valid.idem};h.fixture.supplierLookupStatus=200;
+ await h.action("mg-supplier-receipt");await h.action("mg-supplier-reviewed");
  assert.ok(!h.storage.has(key));assert.ok(!supplierPending(h));
  assert.equal(supplierWrites(h).length,1);assert.doesNotMatch(supplierToast(h),supplierSuccess);
  h.storage.set(key,JSON.stringify(valid));h.run("clearSession()");
@@ -8368,4 +8376,72 @@ test("sales detail ignores duplicate clicks and obsoleted responses across close
   h.fixture.releaseSalesDetail();await flight;
   assert.equal(salesDetailMarkup(h),markup);assert.doesNotMatch(markup,/Reconciled/);
  }
+});
+
+const supplierLookupReads=h=>h.requests.filter(r=>r.endpoint==="/suppliers/creation-receipt");
+async function uncertainSupplierAfterReload(h){
+ await openSupplierWrite(h,false);
+ h.fixture.rawSupplierAck=true;supplierAck(h,{id:304},[supplier,supplierCreated]);
+ await sendSupplier(h,supplierCreateValues);
+ const saved=JSON.parse(h.storage.get("agri_pending_supplier_create"));
+ h.run('state={};user={...user};++renderId');await h.render("Suppliers");return saved;
+}
+test("supplier receipt resolves a lost creation response without re-entering private details or posting again",async()=>{
+ const h=await harness("manager"),saved=await uncertainSupplierAfterReload(h);
+ assert.match(h.context.lastMarkup,/Check creation receipt/);
+ assert.equal(supplierLookupReads(h).length,0);
+ assert.equal(supplierWrites(h).length,1);
+ h.fixture.supplierLookup={id:304,request_key:saved.idem};h.fixture.supplierLookupStatus=200;
+ const before=h.requests.length;
+ await h.action("mg-supplier-receipt");
+ const req=supplierLookupReads(h)[0];
+ assert.equal(req.method,"GET");assert.deepEqual(req.query,{});assert.equal(req.body,undefined);assert.equal(req.headers["Idempotency-Key"],saved.idem);
+ assert.ok(h.requests.slice(before).findIndex(x=>x.endpoint==="/suppliers")>h.requests.slice(before).findIndex(x=>x.endpoint==="/suppliers/creation-receipt"));
+ assert.match(h.context.lastMarkup,/Original creation receipt verified against a fresh store directory/);
+ assert.match(h.context.lastMarkup,/original submitted values have not been verified/);
+ assert.equal(supplierPending(h).payload,null);assert.equal(supplierPending(h).ackId,304);
+ assert.match(h.context.lastMarkup,/I reviewed supplier records/);
+ assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ const stored=JSON.parse(h.storage.get("agri_pending_supplier_create"));
+ assert.deepEqual(stored,{...saved,ackId:304});assert.ok(!("receiptVerified" in stored));
+ await h.action("mg-supplier-reviewed");
+ assert.ok(!supplierPending(h));assert.ok(!h.storage.has("agri_pending_supplier_create"));
+ assert.equal(supplierWrites(h).length,1);
+});
+test("supplier receipt rejects unknown, mismatched, previously existing and unverified references",async()=>{
+ const h=await harness("manager"),saved=await uncertainSupplierAfterReload(h);
+ await h.action("mg-supplier-receipt");
+ assert.match(h.context.lastMarkup,/No accessible creation receipt was found/);
+ assert.match(h.context.lastMarkup,/does not prove the original creation failed/);
+ assert.doesNotMatch(h.context.lastMarkup,/I reviewed supplier records/);
+ h.fixture.supplierLookupStatus=200;
+ for(const ack of [{id:304,request_key:"wrong"},{id:301,request_key:saved.idem},{id:999,request_key:saved.idem},{id:304,request_key:saved.idem,contact:"private"},{id:304}]){
+  h.fixture.supplierLookup=ack;await h.action("mg-supplier-receipt");
+  assert.match(h.context.lastMarkup,/Creation receipt could not be verified/);
+  assert.doesNotMatch(h.context.lastMarkup,/I reviewed supplier records|Original creation receipt verified/);
+  assert.equal(supplierPending(h).ackId,undefined);
+ }
+ h.fixture.supplierLookup={id:304,request_key:saved.idem};
+ h.fixture.holdSupplierLookup=true;
+ const flight=h.action("mg-supplier-receipt");await new Promise(setImmediate);
+ h.fixture.suppliers=[supplier,{...supplierCreated,store_id:2}];h.fixture.releaseSupplierLookup();
+ try{await flight;}catch(err){assert.match(err.message,/Supplier data unavailable/);}
+ assert.equal(supplierPending(h).ackId,undefined);
+ h.fixture.suppliers=[supplier,supplierCreated];await h.render("Suppliers");
+ await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
+ assert.equal(supplierWrites(h).length,1);
+});
+test("supplier receipt ignores concurrent duplicate checks and responses from stale navigation or sessions",async()=>{
+ const h=await harness("manager"),saved=await uncertainSupplierAfterReload(h);
+ h.fixture.supplierLookup={id:304,request_key:saved.idem};h.fixture.supplierLookupStatus=200;
+ h.fixture.holdSupplierLookup=true;const flight=h.action("mg-supplier-receipt");await new Promise(setImmediate);
+ await assert.rejects(h.action("mg-supplier-receipt"),/Review supplier records first/);
+ await assert.rejects(h.action("mg-supplier-reenter"),/Review supplier records first/);
+ await h.render("Overview");h.fixture.releaseSupplierLookup();await flight;
+ assert.equal(supplierLookupReads(h).length,1);assert.equal(supplierPending(h).ackId,undefined);
+ await h.render("Suppliers");h.fixture.holdSupplierLookup=true;
+ const old=h.action("mg-supplier-receipt");await new Promise(setImmediate);
+ h.run('clearSession();user={...fixtureUser};token="new-session";state={};');h.fixture.releaseSupplierLookup();await old;
+ assert.ok(!supplierPending(h));assert.ok(!h.storage.has("agri_pending_supplier_create"));
+ assert.equal(supplierWrites(h).length,1);
 });

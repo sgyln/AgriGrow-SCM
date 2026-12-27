@@ -108,6 +108,15 @@ class PostgresIntegration(unittest.TestCase):
                     json=supplier_payload).status_code,422)
                 self.assertEqual(client.post("/api/v1/suppliers",headers={**fh,"Idempotency-Key":supplier_key},
                     json=supplier_payload).status_code,403)
+                receipt_path="/api/v1/suppliers/creation-receipt"
+                receipt=client.get(receipt_path,headers=supplier_headers)
+                self.assertEqual(receipt.status_code,200,receipt.text)
+                self.assertEqual(receipt.json(),supplier.json())
+                self.assertEqual(receipt.headers.get("cache-control"),"no-store")
+                self.assertEqual(client.get(receipt_path,headers={**mh,"Idempotency-Key":"missing"}).status_code,404)
+                self.assertEqual(client.get(receipt_path,headers=mh).status_code,422)
+                self.assertEqual(client.get(receipt_path,headers={**fh,"Idempotency-Key":supplier_key}).status_code,403)
+                self.assertEqual(client.get(receipt_path,headers=supplier_headers,params={"store_id":store}).status_code,422)
                 with transaction(app.DB) as db:
                     for table,count in creation_before.items():
                         self.assertEqual(db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"],count+1,table)

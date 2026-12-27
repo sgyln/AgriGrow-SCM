@@ -5060,6 +5060,46 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertTrue(any(n == 3 and any(row["id"] == receipts[1]["id"] for row in rows)
                                 for n, _, rows in supplier_reads))
 
+            # A separate lost response can be recovered read-only without
+            # knowing/re-entering supplier details or issuing another POST.
+            receipt_name=prefix+" receipt-only partner"
+            corrupt_create[0]=True
+            form=open_create(receipt_name,prefix+" private desk")
+            form.get_by_role("button",name="Create supplier",exact=True).click()
+            self.ready(manager,"Suppliers")
+            self.assertEqual(len(writes),4)
+            manager.reload()
+            self.ready(manager,"Suppliers")
+            self.expect(warning).to_contain_text("For privacy, supplier details were not saved")
+            lookups=[]
+            lookup_pattern="**/api/v1/suppliers/creation-receipt"
+            def observe_lookup(route):
+                self.assertEqual(route.request.method,"GET")
+                self.assertEqual(route.request.headers.get("idempotency-key"),create_keys[3])
+                self.assertNotIn("?",route.request.url)
+                self.assertIsNone(route.request.post_data)
+                response=route.fetch()
+                self.assertEqual(response.status,200)
+                lookups.append(response.json())
+                route.fulfill(response=response)
+            manager.route(lookup_pattern,observe_lookup)
+            try:
+                manager.set_viewport_size({"width":390,"height":900})
+                main.get_by_role("button",name="Check creation receipt",exact=True).click()
+                self.expect(warning).to_contain_text("Original creation receipt verified against a fresh store directory")
+                self.expect(warning).to_contain_text(receipt_name)
+                self.expect(warning).to_contain_text("original submitted values have not been verified")
+                self.assertEqual(lookups,[receipts[3]])
+                self.assertEqual(len(writes),4)
+                self.no_page_overflow(manager)
+                main.get_by_role("button",name="I reviewed supplier records",exact=True).click()
+                self.expect(warning).to_have_count(0)
+                self.assertIsNone(manager.evaluate('sessionStorage.getItem("agri_pending_supplier_create")'))
+            finally:
+                manager.unroute(lookup_pattern,observe_lookup)
+                corrupt_create[0]=False
+                manager.set_viewport_size({"width":1024,"height":900})
+
             # Set up an actual draft through the scoped local API; the next
             # two supplier edits must not alter its foreign key or quantities.
             po_response = manager.request.post(self.url + "/api/v1/purchase-orders", headers=headers,
@@ -5142,6 +5182,9 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM audit WHERE entity='Supplier' AND ref=? AND action='Created'",
                 (receipts[1]["id"],)).fetchone()[0], 1)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM audit WHERE entity='Supplier' AND ref=? AND action='Created'",
+                (receipts[3]["id"],)).fetchone()[0],1)
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM audit WHERE entity='Supplier' AND ref=? AND action='Updated'",
                 (supplier_id,)).fetchone()[0], 2)

@@ -1977,9 +1977,19 @@ class SecurityRegressions(unittest.TestCase):
                         for table in ("suppliers", "audit", "pos", "receipts", "movements", "listings")} | {
                     "idempotency": app.rows(c, "SELECT * FROM idempotency ORDER BY user_id,operation,key")}
 
+        receipt_path = "/api/v1/suppliers/creation-receipt"
+        def lookup(request_key=key, headers=auth, **kwargs):
+            return self.client.get(receipt_path,headers={**headers,"Idempotency-Key":request_key},**kwargs)
         before = snapshot()
+        self.assertEqual(lookup().status_code,404)
+        self.assertEqual(self.client.get(receipt_path,headers=auth).status_code,422)
+        self.assertEqual(self.client.get(receipt_path,headers=[*auth.items(),("Idempotency-Key",key),("Idempotency-Key",another_key)]).status_code,422)
+        self.assertEqual(lookup(params={"store_id":2}).status_code,422)
         for bad_key in ("", " ", "x" * 151):
             self.assertEqual(keyed(request_key=bad_key).status_code, 422)
+            self.assertEqual(lookup(request_key=bad_key).status_code,422)
+        for role,expected in ((None,401),("admin",403),("staff",403),("farmer",403)):
+            self.assertEqual(lookup(headers=self.auth.get(role,{})).status_code,expected)
         for invalid in ({"name":" "}, {"contact":None}, {"lead_days":True}, {"lead_days":-1}, {"active":0}, {"store_id":2}):
             self.assertEqual(keyed({**payload, **invalid}).status_code, 422)
         for role, expected in ((None,401),("staff",403),("farmer",403),("admin",403)):
@@ -2006,6 +2016,14 @@ class SecurityRegressions(unittest.TestCase):
                          ("Supplier",sid,"Created"))
         stored = next(r for r in after["idempotency"] if r["user_id"]==uid and r["operation"]=="supplier-create" and r["key"]==key)
         self.assertEqual(json.loads(stored["response"]),ack)
+        receipt = lookup()
+        self.assertEqual(receipt.status_code,200,receipt.text)
+        self.assertEqual(receipt.json(),ack)
+        self.assertEqual(receipt.headers.get("cache-control"),"no-store")
+        self.assertEqual(lookup(headers=self.auth["manager"]).status_code,404)
+        self.assertEqual(lookup(headers=self.auth["manager2"]).status_code,404)
+        self.assertEqual(lookup(request_key="absent-key").status_code,404)
+        self.assertEqual(snapshot(),after)
         self.assertEqual(keyed({"lead_days":3,"contact":"  Synthetic contact  ","name":"  "+payload["name"]+"  "}).json(),ack)
         for fields in ({"name":prefix+"another"}, {"contact":"Changed"}, {"lead_days":4}):
             denied = keyed({**payload, **fields})
@@ -2024,6 +2042,9 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(len({sid,same_name.json()["id"],foreign.json()["id"]}),3)
         self.assertNotIn(foreign.json()["id"],[r["id"] for r in self.get("/suppliers","manager").json()])
         self.assertNotIn(sid,[r["id"] for r in self.get("/suppliers","manager2").json()])
+        self.assertEqual(lookup(headers=self.auth["manager2"]).json(),foreign.json())
+        self.assertEqual(lookup().json(),ack)
+        self.assertEqual(lookup(request_key=another_key).json(),same_name.json())
 
         def denied(expected):
             baseline = snapshot()
@@ -2034,20 +2055,36 @@ class SecurityRegressions(unittest.TestCase):
         with app.db(True) as c:
             c.execute("UPDATE users SET role='staff' WHERE id=?", (uid,))
         denied(403)
+        self.assertEqual(lookup().status_code,403)
         with app.db(True) as c:
             c.execute("UPDATE users SET role='manager',store_id=2 WHERE id=?", (uid,))
         denied(409)
+        self.assertEqual(lookup().status_code,404)
         with app.db(True) as c:
             c.execute("UPDATE users SET store_id=1,active=0 WHERE id=?", (uid,))
         denied(401)
+        self.assertEqual(lookup().status_code,401)
         with app.db(True) as c:
             c.execute("UPDATE users SET active=1 WHERE id=?", (uid,))
         self.assertEqual(keyed().json(),ack)
+        self.assertEqual(lookup().json(),ack)
+        with app.db(True) as c:
+            c.execute("UPDATE suppliers SET active=0,contact=? WHERE id=?",("Changed synthetic contact",sid))
+            c.execute("UPDATE idempotency SET response=? WHERE user_id=? AND operation='supplier-create' AND key=?",
+                      (json.dumps({**ack,"payload":"not permitted"}),uid,key))
+        self.assertEqual(lookup().status_code,404)
+        with app.db(True) as c:
+            c.execute("UPDATE idempotency SET response=? WHERE user_id=? AND operation='supplier-create' AND key=?",
+                      (json.dumps(ack),uid,key))
+        receipt=lookup()
+        self.assertEqual(receipt.status_code,200,receipt.text)
+        self.assertEqual(receipt.json(),ack)
+        self.assertNotIn("Changed synthetic contact",receipt.text)
 
         # The original fields may subsequently be edited, including soft
         # deactivation. A replay returns the original creation receipt but
         # never recreates/rewrites the supplier or its mutable fields.
-        expected = {**payload, "active":1}
+        expected = {**payload, "contact":"Changed synthetic contact", "active":0}
         update = {**expected,"contact":"Updated contact","active":0}
         edited = self.client.patch(f"/api/v1/suppliers/{sid}",headers=auth,json={**update,"expected":expected})
         self.assertEqual(edited.status_code,200,edited.text)
@@ -2062,6 +2099,7 @@ class SecurityRegressions(unittest.TestCase):
         with app.db(True) as c:
             c.execute("UPDATE suppliers SET store_id=2 WHERE id=?", (sid,))
         denied(404)
+        self.assertEqual(lookup().status_code,404)
         with app.db(True) as c:
             c.execute("UPDATE suppliers SET store_id=1 WHERE id=?", (sid,))
         self.assertEqual(keyed().json(),ack)
