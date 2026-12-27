@@ -358,12 +358,22 @@ def suppliers(u=Depends(auth)):
     require(u,"manager")
     with authorized_db(u) as c: return rows(c,"SELECT * FROM suppliers WHERE store_id=? ORDER BY id",(store(u),))
 @app.post("/api/v1/suppliers")
-def supplier_create(p:dict,u=Depends(auth)):
+def supplier_create(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
         v=supplier_fields(p)
-        id=insert_id(c,"INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(sid,v["name"],v["contact"],v["lead_days"]))
-        audit(c,u,sid,"Supplier",id,"Created"); return {"id":id}
+        def run():
+            id=insert_id(c,"INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",(sid,v["name"],v["contact"],v["lead_days"]))
+            audit(c,u,sid,"Supplier",id,"Created")
+            return {"id":id} if key is None else {"id":id,"request_key":key}
+        if key is None:
+            return run() # Preserve the existing unkeyed client contract.
+        if not key.strip(): fail(422,"Idempotency-Key required")
+        result=once(c,u,"supplier-create",key,{"store_id":sid,**v},run)
+        # A replay acknowledges the original creation, not current profile
+        # values. Revalidate the original supplier in the current store.
+        supplier_record(c,result["id"],sid)
+        return result
 
 @app.patch("/api/v1/suppliers/{id}")
 def supplier_update(id:int,p:dict,u=Depends(auth)):
