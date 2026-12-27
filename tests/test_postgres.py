@@ -146,6 +146,149 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(reopened.json()["active"],1)
                 inv=next(x for x in client.get("/api/v1/inventory",headers=mh).json() if x["id"]==product.json()["id"])
                 self.assertEqual(inv["on_hand"],3)
+                # Owner-only preview in the disposable CI database. Seed a real
+                # rejected-only receipt (zero accepted stock) via the legacy API.
+                rejected_po=client.post("/api/v1/purchase-orders",headers=mh,json={
+                    "listing_id":product.json()["id"],"supplier_id":supplier_id,
+                    "qty":2,"cost":700,"eta":"2027-02-01"})
+                self.assertEqual(rejected_po.status_code,200,rejected_po.text)
+                rejected_path="/api/v1/purchase-orders/"+str(rejected_po.json()["id"])
+                self.assertEqual(client.post(rejected_path+"/approve",headers=mh).status_code,200)
+                rejection=client.post(rejected_path+"/receipts",headers={**mh,"Idempotency-Key":"ci-reject-only"},
+                                      json={"accepted":0,"rejected":2,"reason":"CI rejected-only fixture"})
+                self.assertEqual(rejection.status_code,200,rejection.text)
+                self.assertEqual((rejection.json()["received"],rejection.json()["status"]),(0,"Partial"))
+                # Exercise unmoved Draft/Approved lines as well as reconciled
+                # Received and rejected-only Partial; no history is fabricated.
+                for state in ("Draft","Approved"):
+                    pending_po=client.post("/api/v1/purchase-orders",headers=mh,json={
+                        "listing_id":product.json()["id"],"supplier_id":supplier_id,
+                        "qty":4,"cost":800,"eta":"2027-03-01"})
+                    self.assertEqual(pending_po.status_code,200,pending_po.text)
+                    if state=="Approved":
+                        approved=client.post("/api/v1/purchase-orders/"+str(pending_po.json()["id"])+"/approve",headers=mh)
+                        self.assertEqual(approved.status_code,200,approved.text)
+                def unchanged_report():
+                    response=client.get("/api/v1/reports",headers=mh)
+                    self.assertEqual(response.status_code,200,response.text)
+                    report=response.json()
+                    report.pop("refreshed_at",None)
+                    report["inventory"]=sorted(report["inventory"],key=lambda x:x["id"])
+                    return report
+                report_before_preview=unchanged_report()
+                preview=(Path(__file__).parents[1]/"procurement_v2_preview.sql").read_text()
+                # The guard runs before any schema DDL, even on another local DB.
+                with psycopg.connect(make_conninfo(TEST_URL,dbname="postgres"),autocommit=True) as wrong_db:
+                    with self.assertRaisesRegex(psycopg.errors.InsufficientPrivilege,"requires disposable agrigrow_ci"):
+                        wrong_db.execute(preview,prepare=False)
+                    wrong_db.execute("ROLLBACK")
+                with psycopg.connect(TEST_URL,autocommit=True) as owner:
+                    def legacy_snapshot():
+                        # Check full row contents, not just aggregate counts.
+                        return {table:owner.execute(f"SELECT * FROM agrigrow.{table} ORDER BY id").fetchall()
+                                for table in ("pos","receipts","movements","listings","audit")} | {
+                            "idempotency":owner.execute("SELECT * FROM agrigrow.idempotency ORDER BY user_id,operation,key").fetchall()}
+                    before_preview=legacy_snapshot()
+                    def reject_preview(message):
+                        with self.assertRaisesRegex(psycopg.Error,message):
+                            owner.execute(preview,prepare=False)
+                        owner.execute("ROLLBACK")
+                        self.assertEqual(owner.execute("""SELECT to_regclass('agrigrow.po_headers_v2'),
+                            to_regclass('agrigrow.po_header_lines_v2')""").fetchone(),(None,None))
+                        self.assertEqual(owner.execute("""SELECT count(*) FROM pg_constraint
+                            WHERE conrelid='agrigrow.pos'::regclass AND conname LIKE 'po_v2_%'""").fetchone()[0],0)
+                    # Two independently corrupted legacy snapshots must fail
+                    # before DDL/backfill and must not repair any business data.
+                    poid=purchase.json()["id"]
+                    owner.execute("UPDATE agrigrow.pos SET received=2,status='Partial' WHERE id=%s",(poid,))
+                    reject_preview("unreconciled PO receipt history")
+                    self.assertEqual(owner.execute("SELECT received,status FROM agrigrow.pos WHERE id=%s",(poid,)).fetchone(),(2,"Partial"))
+                    owner.execute("UPDATE agrigrow.pos SET received=3,status='Received' WHERE id=%s",(poid,))
+                    receipt_ref=f"REC-{r.json()['receipt_id']}"
+                    owner.execute("UPDATE agrigrow.movements SET delta=3 WHERE source=%s",(receipt_ref,))
+                    reject_preview("unreconciled receipt stock movement")
+                    self.assertEqual(owner.execute("SELECT delta FROM agrigrow.movements WHERE source=%s",(receipt_ref,)).fetchone()[0],3)
+                    owner.execute("UPDATE agrigrow.movements SET delta=2 WHERE source=%s",(receipt_ref,))
+                    self.assertEqual(legacy_snapshot(),before_preview)
+
+                    owner.execute(preview,prepare=False)
+                    self.assertEqual(legacy_snapshot(),before_preview)
+                    expected=owner.execute("""SELECT id,store_id,supplier_id,eta,created,listing_id,1
+                        FROM agrigrow.pos ORDER BY id""").fetchall()
+                    self.assertEqual(len(expected),4)
+                    self.assertEqual(owner.execute("""SELECT h.legacy_po_id,h.store_id,h.supplier_id,h.eta,h.created,l.listing_id,l.line_no
+                        FROM agrigrow.po_headers_v2 h JOIN agrigrow.po_header_lines_v2 l
+                        ON l.header_id=h.id AND l.po_id=h.legacy_po_id ORDER BY h.legacy_po_id""").fetchall(),expected)
+                    snapshots=owner.execute("SELECT * FROM agrigrow.po_headers_v2 ORDER BY id").fetchall()
+                    with self.assertRaisesRegex(psycopg.Error,"preview already exists"):
+                        owner.execute(preview,prepare=False)
+                    owner.execute("ROLLBACK")
+                    self.assertEqual(owner.execute("SELECT * FROM agrigrow.po_headers_v2 ORDER BY id").fetchall(),snapshots)
+                    # Migration creates NO permission for either runtime or
+                    # exposed API roles, including the identity sequence.
+                    for role in ("agrigrow_app","anon","authenticated","service_role"):
+                        for table in ("agrigrow.po_headers_v2","agrigrow.po_header_lines_v2"):
+                            for privilege in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE","REFERENCES","TRIGGER"):
+                                self.assertFalse(owner.execute("SELECT has_table_privilege(%s,%s,%s)",(role,table,privilege)).fetchone()[0])
+                        for privilege in ("SELECT","USAGE","UPDATE"):
+                            self.assertFalse(owner.execute("SELECT has_sequence_privilege(%s,'agrigrow.po_headers_v2_id_seq',%s)",(role,privilege)).fetchone()[0])
+
+                    # Owner-only synthetic future grouped-order shape; roll
+                    # back all fixtures so the ongoing legacy API suite is
+                    # unaffected. No application writes to preview tables.
+                    with owner.transaction(force_rollback=True):
+                        second_store=owner.execute("INSERT INTO agrigrow.stores(name,location) VALUES('CI preview other','Synthetic') RETURNING id").fetchone()[0]
+                        def new_supplier(sid):
+                            return owner.execute("INSERT INTO agrigrow.suppliers(store_id,name,lead_days) VALUES(%s,'CI preview',1) RETURNING id",(sid,)).fetchone()[0]
+                        other_supplier=new_supplier(store)
+                        foreign_supplier=new_supplier(second_store)
+                        def new_listing(sid,sku):
+                            return owner.execute("""INSERT INTO agrigrow.listings(store_id,sku,name,category,unit,price)
+                                VALUES(%s,%s,'CI preview','CI preview','bag',100) RETURNING id""",(sid,sku)).fetchone()[0]
+                        first_lid=new_listing(store,"CI-PV-1")
+                        second_lid=new_listing(store,"CI-PV-2")
+                        foreign_lid=new_listing(second_store,"CI-PV-3")
+                        def new_line(sid,sup,lid):
+                            return owner.execute("""INSERT INTO agrigrow.pos(store_id,supplier_id,listing_id,qty,cost,eta,created)
+                                VALUES(%s,%s,%s,2,100,'2027-01-01','2027-01-01T00:00:00+00:00') RETURNING id""",(sid,sup,lid)).fetchone()[0]
+                        def new_header(sid,sup):
+                            return owner.execute("""INSERT INTO agrigrow.po_headers_v2(store_id,supplier_id,eta,created)
+                                VALUES(%s,%s,'2027-01-01','2027-01-01T00:00:00+00:00') RETURNING id""",(sid,sup)).fetchone()[0]
+                        grouped_header=new_header(store,supplier_id)
+                        other_header=new_header(store,other_supplier)
+                        first_line=new_line(store,supplier_id,first_lid)
+                        second_line=new_line(store,supplier_id,second_lid)
+                        foreign_line=new_line(second_store,foreign_supplier,foreign_lid)
+                        duplicate_listing=new_line(store,supplier_id,first_lid)
+                        third_lid=new_listing(store,"CI-PV-4")
+                        third_line=new_line(store,supplier_id,third_lid)
+                        def link(hid,pid,sid,sup,lid,num):
+                            owner.execute("""INSERT INTO agrigrow.po_header_lines_v2(header_id,po_id,store_id,supplier_id,listing_id,line_no)
+                                VALUES(%s,%s,%s,%s,%s,%s)""",(hid,pid,sid,sup,lid,num))
+                        link(grouped_header,first_line,store,supplier_id,first_lid,1)
+                        link(grouped_header,second_line,store,supplier_id,second_lid,2)
+                        self.assertEqual(owner.execute("""SELECT po_id,line_no FROM agrigrow.po_header_lines_v2
+                            WHERE header_id=%s ORDER BY line_no""",(grouped_header,)).fetchall(),[(first_line,1),(second_line,2)])
+                        for args in (
+                            (grouped_header,foreign_line,second_store,foreign_supplier,foreign_lid,3),
+                            (other_header,first_line,store,supplier_id,first_lid,1),
+                            (grouped_header,duplicate_listing,store,supplier_id,second_lid,3),
+                            (grouped_header,duplicate_listing,store,supplier_id,first_lid,3),
+                            (grouped_header,first_line,store,supplier_id,first_lid,3),
+                            (grouped_header,third_line,store,supplier_id,third_lid,2),
+                            (grouped_header,third_line,store,supplier_id,third_lid,0),
+                        ):
+                            with self.assertRaises(psycopg.IntegrityError), owner.transaction():
+                                link(*args)
+                    self.assertEqual(legacy_snapshot(),before_preview)
+                # Legacy API remains single-line and usable after owner-only
+                # metadata preview: unchanged read/replay and a fresh receipt.
+                self.assertEqual(unchanged_report(),report_before_preview)
+                self.assertEqual(client.get(po_path,headers=mh).json(),historical_po)
+                self.assertEqual(client.post(po_path+"/receipts",headers=h,json=receipt).json(),r.json())
+                after_preview=client.post(rejected_path+"/receipts",headers={**mh,"Idempotency-Key":"ci-after-preview"},json={"accepted":1})
+                self.assertEqual(after_preview.status_code,200,after_preview.text)
+                self.assertEqual((after_preview.json()["received"],after_preview.json()["status"]),(1,"Partial"))
                 # Reauthorize idempotency replays after an assignment change.
                 # All membership changes are synthetic, in the disposable CI DB.
                 order_path="/api/v1/orders/"+str(success["id"])
