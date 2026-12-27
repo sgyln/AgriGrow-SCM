@@ -7784,3 +7784,193 @@ test("late store writes cannot navigate away from a different selection or updat
  await assert.rejects(review.action("mg-admin-reviewed:store"),/review|verif/i);
  assert.equal(storeWrites(review).length,1);
 });
+
+// S14 external supplier handoff is a manager-only print preview of an
+// existing authorized, approved single-line PO; fixtures never leave the VM.
+const poDocumentMarkup=/id="procurementDocument"/;
+const poDocumentPrint=/data-act="po-document-print:401"/;
+const poDocumentOpen=/data-act="po-document:401"/;
+function poDocumentContext(h){
+ const prints=[];
+ h.context.print=()=>prints.push("print");
+ return prints;
+}
+async function poDocumentOpenCurrent(h){
+ await h.action("po:401");
+ return h.action("po-document:401");
+}
+test("approved purchase order document renders an escaped exact-cost preview, rechecks and prints only on explicit manager action",async()=>{
+ const h=await harness("manager"),prints=poDocumentContext(h);
+ const large={...po,qty:2147483647,cost:2147483647,outstanding:2147483645,sku:"SKU <unsafe>",receipt_history:[{...po.receipt_history[0],reason:"Internal receipt note <unsafe>",lot:"Private lot <unsafe>"}]};
+ h.fixture.poDetails={401:large};
+ let markup=await h.action("po:401");
+ assert.match(markup,poDocumentOpen);
+ const before=poDetailReads(h).length;
+ markup=await h.action("po-document:401");
+ assert.equal(poDetailReads(h).length,before+1);
+ assert.equal(h.run("page"),"Purchase order document");
+ assert.equal(h.run("routePath()"),"#/purchase-order-document/401");
+ assert.equal(h.run("navParent()"),"Purchase orders");
+ assert.match(markup,poDocumentMarkup);
+ assert.match(markup,poDocumentPrint);
+ assert.match(markup,/PO-0401/);
+ assert.match(markup,/Rice &lt;unsafe&gt;/);
+ assert.match(markup,/Supply &lt;unsafe&gt;/);
+ assert.match(markup,/SKU &lt;unsafe&gt;/);
+ assert.match(markup,/46,116,860,141,324,206\.09/);
+ assert.match(markup,/2026-12-18|Dec(?:ember)?\s+18,?\s+2026/);
+ assert.doesNotMatch(markup,/Private lot|Internal receipt note|REC-601|manager@example\.invalid|<unsafe>/);
+ assert.equal(prints.length,0);
+ const previewReads=poDetailReads(h).length;
+ await h.action("po-document-print:401");
+ assert.equal(poDetailReads(h).length,previewReads+1);
+ assert.equal(prints.length,1);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+ assert.ok(poDetailReads(h).every(r=>!Object.hasOwn(r.query,"store_id")));
+});
+
+test("purchase order document is role-, lifecycle-, scope- and reconciliation-limited, including direct routes",async()=>{
+ for(const role of ["manager","staff","farmer","admin"]){
+  const h=await harness(role);
+  const direct=h.run('applyRoute("#/purchase-order-document/401")');
+  assert.equal(direct,role==="manager");
+  if(role==="manager"){
+   assert.match(await h.render("Purchase order document"),poDocumentMarkup);
+   assert.equal(poDetailReads(h).length,1);
+   continue;
+  }
+  if(role==="staff")assert.doesNotMatch(await h.action("po:401"),poDocumentOpen);
+  const reads=poDetailReads(h).length;
+  await assert.rejects(h.action("po-document:401"));
+  assert.equal(poDetailReads(h).length,reads);
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+ const h=await harness("manager");
+ const approved={...po,status:"Approved",received:0,outstanding:5,rejected_total:0,receipt_history:[]};
+ const received={...po,status:"Received",received:5,outstanding:0,receipt_history:[{...po.receipt_history[0],id:602,accepted:3,rejected:0},...po.receipt_history]};
+ for(const record of [approved,po,received]){
+  h.fixture.poDetails={401:record};
+  assert.match(await h.action("po:401"),poDocumentOpen);
+  assert.match(await h.action("po-document:401"),poDocumentMarkup);
+ }
+ for(const record of [{...draft,id:401},{...po,store_id:2,product:"Foreign private order"},{...po,id:402},{...po,received:1,outstanding:4,history_reconciled:false}]){
+  h.fixture.poDetails={401:record};
+  assert.doesNotMatch(await h.action("po:401"),poDocumentOpen);
+  h.run('applyRoute("#/purchase-order-document/401")');
+  const denied=await h.render("Purchase order document");
+  assert.doesNotMatch(denied,poDocumentMarkup);
+  assert.doesNotMatch(denied,poDocumentPrint);
+  assert.doesNotMatch(denied,/Foreign private order/);
+ }
+ h.fixture.poDetails={401:approved};
+ h.context.fixtureBefore=draft;
+ h.run('state.procurementApprovalNotices={401:{id:401,actor:user,actorId:user.id,storeId:user.store_id,session:token,before:{...fixtureBefore,id:401},idem:"test-only-key",inFlight:false}}');
+ // A server-applied approval with a current-session unresolved acknowledgement
+ // must be reviewed before producing a supplier document.
+ assert.doesNotMatch(await h.action("po:401"),poDocumentOpen);
+ h.run('applyRoute("#/purchase-order-document/401")');
+ assert.doesNotMatch(await h.render("Purchase order document"),poDocumentMarkup);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("purchase order print invalidates stale, changed, or failed verification and requires an explicit refresh",async()=>{
+ const h=await harness("manager"),prints=poDocumentContext(h);
+ for(const record of [{...po,cost:1501},{...po,product:"Changed product"},{...po,store_id:2,product:"Foreign private order"},{...po,id:402},null,"failure"]){
+  h.fixture.poDetails={401:po};
+  assert.match(await poDocumentOpenCurrent(h),poDocumentMarkup);
+  if(record==="failure")h.fixture.poDetailStatus=503;else h.fixture.poDetails={401:record};
+  const count=poDetailReads(h).length;
+  // Reject the stale snapshot and show only the generic unavailable view.
+  // The next print without an explicit refresh must not start a new read.
+  const unavailable=await h.action("po-document-print:401");
+  assert.equal(poDetailReads(h).length,count+1);
+  assert.equal(prints.length,0);
+  assert.match(unavailable,/role="alert"/);
+  assert.match(unavailable,/data-act="po-document-refresh"/);
+  assert.match(unavailable,/could not be reverified or has changed/);
+  assert.doesNotMatch(unavailable,/id="procurementDocument"|data-act="po-document-print:401"|Foreign private order|Changed product|Sensitive synthetic upstream detail/);
+  assert.equal(h.run("state.procurementDocument==null"),true);
+  delete h.fixture.poDetailStatus;
+  h.fixture.poDetails={401:po};
+  await h.action("po-document-print:401").catch(()=>{});
+  assert.equal(poDetailReads(h).length,count+1);
+  assert.equal(prints.length,0);
+  assert.match(await h.action("po-document-refresh"),poDocumentMarkup);
+  assert.equal(poDetailReads(h).length,count+2);
+ }
+ await h.action("po-document-print:401");
+ assert.equal(prints.length,1);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("delayed purchase order print cannot cross navigation, role, session or selection changes",async()=>{
+ for(const change of ["route","selection","session","same actor token","same actor store","role","duplicate"]){
+  const h=await harness("manager"),prints=poDocumentContext(h);
+  assert.match(await poDocumentOpenCurrent(h),poDocumentMarkup);
+  h.fixture.holdPoDetail=true;
+  const pending=h.action("po-document-print:401");
+  await new Promise(setImmediate);
+  assert.equal(typeof h.fixture.releasePoDetail,"function");
+  if(change==="route")await h.action("po:402");
+  if(change==="selection")h.run('state.procurementId=402');
+  if(change==="session")h.run('user={...user,id:999};token="replacement-session";state={};++renderId');
+  if(change==="same actor token")h.run('token="replacement-session"');
+  if(change==="same actor store")h.run('user.store_id=2');
+  if(change==="role")h.run('user.role="staff"');
+  if(change==="duplicate"){
+   const count=poDetailReads(h).length;
+   await h.action("po-document-print:401").catch(()=>{});
+   assert.equal(poDetailReads(h).length,count);
+  }
+  h.fixture.releasePoDetail();
+  await pending.catch(()=>{});
+  assert.equal(prints.length,change==="duplicate"?1:0,change);
+  if(change==="route")assert.equal(h.run("page"),"Purchase order detail");
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+});
+
+test("purchase order document does not carry a delayed preview into a newer route or session",async()=>{
+ for(const change of ["route","selection","session","same actor token","same actor store","role"]){
+  const h=await harness("manager"),prints=poDocumentContext(h);
+  h.run('applyRoute("#/purchase-order-document/401")');
+  h.fixture.holdPoDetail=true;
+  h.fixture.poDetails={401:{...po,product:"Obsolete private document"}};
+  const pending=h.run("procurementScreen()");
+  await new Promise(setImmediate);
+  assert.equal(typeof h.fixture.releasePoDetail,"function");
+  if(change==="route")await h.action("po:402");
+  if(change==="selection")h.run('state.procurementId=402');
+  if(change==="session")h.run('user={...user,id:999};token="replacement-session";state={};++renderId');
+  if(change==="same actor token")h.run('token="replacement-session"');
+  if(change==="same actor store")h.run('user.store_id=2');
+  if(change==="role")h.run('user.role="staff"');
+  h.fixture.releasePoDetail();
+  assert.doesNotMatch(String(await pending),/Obsolete private document|id="procurementDocument"/,change);
+  assert.equal(prints.length,0);
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+});
+
+test("purchase order print command rejects wrong or unverified selection and obsolete preview before its fresh read",async()=>{
+ const cases=["wrong id","other screen","old token","old actor","old store","role","pending approval"];
+ for(const change of cases){
+  const h=await harness("manager"),prints=poDocumentContext(h);
+  assert.match(await poDocumentOpenCurrent(h),poDocumentMarkup);
+  let action="po-document-print:401";
+  if(change==="wrong id")action="po-document-print:402";
+  if(change==="other screen")await h.action("po:401");
+  if(change==="old token")h.run('token="replacement-session"');
+  if(change==="old actor")h.run('user={...user,id:99}');
+  if(change==="old store")h.run('user.store_id=2');
+  if(change==="role")h.run('user.role="staff"');
+  if(change==="pending approval"){
+   h.context.fixtureBefore={...draft,id:401};
+   h.run('state.procurementApprovalNotices={401:{id:401,actor:user,actorId:user.id,storeId:user.store_id,session:token,before:fixtureBefore,idem:"test-only-key",inFlight:false}}');
+  }
+  const count=poDetailReads(h).length;
+  await h.action(action).catch(()=>{});
+  assert.equal(poDetailReads(h).length,count,change);
+  assert.equal(prints.length,0,change);
+ }
+});

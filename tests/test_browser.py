@@ -4194,6 +4194,13 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(warning).to_have_count(0)
         manager.unroute(draft_pattern, lose_draft)
         self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Draft")
+        self.expect(manager.get_by_role("button", name="View purchase order document", exact=True)).to_have_count(0)
+        manager.goto(self.url + f"/#/purchase-order-document/{po_id}")
+        self.ready(manager, "Purchase order document")
+        self.expect(manager.locator("#procurementDocument")).to_have_count(0)
+        self.expect(manager.get_by_role("button", name="Print / save PDF", exact=True)).to_have_count(0)
+        manager.get_by_role("button", name="Back to purchase order", exact=True).click()
+        self.ready(manager, ref)
         manager.get_by_role("button", name="Approve", exact=True).click()
         self.ready(manager, "Approve " + ref)
         approval_pattern = f"**/api/v1/purchase-orders/{po_id}/approve"
@@ -4214,6 +4221,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Approved")
         self.expect(manager.get_by_role("button", name="Approve", exact=True)).to_have_count(0)
         self.expect(manager.locator("#main")).to_contain_text("Approval response not confirmed")
+        self.expect(manager.get_by_role("button", name="View purchase order document", exact=True)).to_have_count(0)
         approval_snapshot = draft_snapshot()
         self.assertEqual([len(rows) for rows in approval_snapshot], [1, 2])
         retry = manager.get_by_role("button", name="Retry original approval", exact=True)
@@ -4232,12 +4240,102 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(draft_snapshot(), approval_snapshot)
         manager.unroute(approval_pattern, lose_approval)
 
+        # Approved supplier handoff is a read-only, manager-only document. The
+        # native print call is replaced by a counter so real Chromium exercises
+        # the action without launching an OS print dialog or saving a PDF.
+        manager.get_by_role("button", name="View purchase order document", exact=True).click()
+        self.ready(manager, "Purchase order document")
+        document = manager.locator("#procurementDocument")
+        self.expect(document).to_be_visible()
+        for value in (ref, "QA synthetic supplier", "Garden hand sprayer", "2027-01-10", "₱75.00", "₱300.00", "Approved"):
+            self.expect(document).to_contain_text(value)
+        self.expect(document).not_to_contain_text("QA receiving desk")
+        self.assertTrue(manager.url.endswith(f"#/purchase-order-document/{po_id}"))
+        # The deep link is a fresh authorized read, not private data in the URL.
+        manager.reload()
+        self.ready(manager, "Purchase order document")
+        self.expect(document).to_contain_text(ref)
+        self.expect(manager.locator('#sidebar [data-act="nav:Purchase orders"]')).to_have_attribute("aria-current", "page")
+        manager.evaluate("""() => { window.__qaPrintCalls = 0; window.print = () => { window.__qaPrintCalls++; }; }""")
+        print_button = manager.get_by_role("button", name="Print / save PDF", exact=True)
+        detail_pattern = f"**/api/v1/purchase-orders/{po_id}"
+        doc_requests = []
+        def track_document_requests(request):
+            if "/api/v1/" in request.url:
+                doc_requests.append(request.method)
+        manager.on("request", track_document_requests)
+        try:
+            with manager.expect_request(lambda r: r.method == "GET" and urlsplit(r.url).path == f"/api/v1/purchase-orders/{po_id}"):
+                print_button.click()
+            manager.wait_for_function("window.__qaPrintCalls === 1")
+            self.assertTrue(doc_requests)
+            self.assertTrue(all(method == "GET" for method in doc_requests))
+            self.assertEqual(draft_snapshot(), approval_snapshot)
+
+            # In print media, only the handoff article is visible. Navigation,
+            # interactive controls and internal receiving history do not print.
+            manager.emulate_media(media="print")
+            try:
+                self.expect(document).to_be_visible()
+                self.expect(manager.locator("#sidebar")).to_be_hidden()
+                self.expect(manager.locator(".topbar")).to_be_hidden()
+                self.expect(print_button).to_be_hidden()
+                self.expect(document).to_contain_text("₱300.00")
+            finally:
+                manager.emulate_media(media="screen")
+
+            # A failed independent verification must remove the stale preview,
+            # and only an explicit new read can enable printing again.
+            def unavailable_document(route):
+                route.fulfill(status=503, json={"detail": "Synthetic verification unavailable"})
+            manager.route(detail_pattern, unavailable_document)
+            try:
+                print_button.click()
+                self.expect(document).to_have_count(0)
+                self.expect(print_button).to_have_count(0)
+                self.assertEqual(manager.evaluate("window.__qaPrintCalls"), 1)
+            finally:
+                manager.unroute(detail_pattern, unavailable_document)
+            refresh = manager.locator('[data-act^="po-document-refresh"]')
+            self.expect(refresh).to_be_visible()
+            refresh.click()
+            self.ready(manager, "Purchase order document")
+            self.expect(document).to_contain_text(ref)
+
+            # Even a valid, authorized detail response can contain changed
+            # supplier-facing values. Never print an unreviewed replacement.
+            def changed_document(route):
+                result = route.fetch()
+                self.assertEqual(result.status, 200)
+                route.fulfill(response=result, json={**result.json(), "supplier": "Changed QA supplier"})
+            manager.route(detail_pattern, changed_document)
+            try:
+                print_button.click()
+                self.expect(document).to_have_count(0)
+                self.expect(print_button).to_have_count(0)
+                self.assertEqual(manager.evaluate("window.__qaPrintCalls"), 1)
+            finally:
+                manager.unroute(detail_pattern, changed_document)
+            refresh.click()
+            self.ready(manager, "Purchase order document")
+            self.expect(document).to_contain_text("QA synthetic supplier")
+            self.assertEqual(draft_snapshot(), approval_snapshot)
+            self.assertTrue(all(method == "GET" for method in doc_requests))
+        finally:
+            manager.remove_listener("request", track_document_requests)
+
         staff = self.start_role("staff", 768)
+        staff.goto(self.url + f"/#/purchase-order-document/{po_id}")
+        self.ready(staff)
+        self.expect(staff.locator("#procurementDocument")).to_have_count(0)
+        self.expect(staff.get_by_role("button", name="Print / save PDF", exact=True)).to_have_count(0)
+        self.expect(staff.locator("#main")).not_to_contain_text("₱75.00")
         self.go(staff, "Purchase orders", 768)
         staff.get_by_role("button", name="View " + ref, exact=True).click()
         self.ready(staff, ref)
         self.expect(staff.locator("#main")).not_to_contain_text("Unit cost")
         self.expect(staff.get_by_role("button", name="Approve", exact=True)).to_have_count(0)
+        self.expect(staff.get_by_role("button", name="View purchase order document", exact=True)).to_have_count(0)
         staff.get_by_role("button", name="Receive", exact=True).click()
         self.ready(staff, "Receive goods · " + ref)
         staff.get_by_label("Accepted quantity").fill("2")
@@ -4255,6 +4353,18 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(staff.locator(".procurement-summary .pill")).to_have_text("Partial")
         self.expect(staff.locator("#main tbody tr")).to_have_count(1)
         self.expect(staff.locator("#main tbody tr")).to_contain_text("QA-LOT-1")
+
+        # A progressed PO document remains the original ordered quantity and
+        # cost, not a new order for its outstanding units. The external handoff
+        # excludes local inspection details. Check mobile layout and fresh read.
+        manager.set_viewport_size({"width": 390, "height": 900})
+        manager.reload()
+        self.ready(manager, "Purchase order document")
+        self.expect(document).to_contain_text("Partial")
+        self.expect(document).to_contain_text("₱300.00")
+        self.expect(document).not_to_contain_text("QA-LOT-1")
+        self.expect(document).not_to_contain_text("Synthetic damaged items")
+        self.expect(document).not_to_contain_text(partial_ref)
 
         # A synthetic gateway 429 after the real successful final receipt is
         # uncertain. The full order must still expose a safe, identical retry.
