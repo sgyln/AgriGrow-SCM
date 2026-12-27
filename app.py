@@ -904,6 +904,31 @@ def report(c,u,start,end,category,store_id=None,include_movements=True):
 @app.get("/api/v1/reports")
 def reports(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
     with authorized_db(u) as c: return report(c,u,start,end,category,report_store_filter(c,u,request))
+# Manager-only transaction detail, never an administrator aggregate-to-PII
+# escape hatch. Same completed-line population as the daily sales report.
+@app.get("/api/v1/reports/sales-detail")
+def sales_detail(request:Request,date:str,category:str="",u=Depends(auth)):
+    require(u,"manager")
+    if any(k not in ("date","category") or len(request.query_params.getlist(k))!=1
+           for k in request.query_params):
+        fail(422,"Use a single completion date and optional category")
+    try: parse_date(date)
+    except ValueError: fail(422,"Invalid completion date")
+    if len(category)>500 or "\x00" in category: fail(422,"Invalid category")
+    with authorized_db(u) as c:
+        sid=store(u)
+        items=rows(c,"""SELECT o.id AS order_id,o.store_id,substr(o.completed_at,1,10) AS date,
+            ol.id AS line_id,ol.listing_id,ol.name,ol.sku,ol.unit,l.category,
+            ol.qty,ol.returned,ol.price
+            FROM orders o JOIN order_lines ol ON ol.order_id=o.id
+            JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id
+            WHERE o.status='Completed' AND o.store_id=? AND substr(o.completed_at,1,10)=?
+            AND (?='' OR l.category=?)
+            ORDER BY o.id,ol.id LIMIT 501""",(sid,date,category,category))
+        # Never claim partial detail reconciles to a whole-day aggregate.
+        if len(items)>500: fail(422,"Completion date exceeds the supported 500-line detail limit")
+        return {"date":date,"category":category,"store_id":sid,"items":items}
+
 @app.get("/api/v1/reports/export")
 def export(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
     with authorized_db(u) as c: r=report(c,u,start,end,category,report_store_filter(c,u,request),include_movements=False)
