@@ -56,7 +56,7 @@ function mgListingPayload(values,before,rows){
  const threshold=Number(t);
  if(before){
   if(!["0","1"].includes(values.active)||!["sku","name","category","unit"].every(k=>values[k]===before[k]))return null;
-  return {price:p,threshold,active:Number(values.active)};
+  return {price:p,threshold,active:Number(values.active),expected:{price:before.price,threshold:before.threshold,active:before.active}};
  }
  const fields=["name","sku","category","unit"];
  if(!fields.every(k=>mgListingText(values[k])))return null;
@@ -113,8 +113,8 @@ function mgListingWarning(rows){
  const ready=!r.inFlight&&!identityMismatch&&mgListingSnapshotValid(rows);
  const reviewed=ready&&mgListingReviewed(r,rows);
  if(ready)m.listingReviewView={request:r,ready,version:renderId,page,selected:m.selected,rows,baseline:rows.map(x=>({...x}))};
- return `<section class="card fields mg-write-warning"><h2>${r.inFlight?"Listing submission in progress":"Listing change not confirmed"}</h2>
- <p role="status">${r.inFlight?"Wait for the server response before making another listing change.":(r.id===null?"Review the current catalog and retry the original creation using the same request. A matching SKU or values does not prove which request changed it.":"Review the current catalog before another listing change. A matching SKU or values does not prove which request changed it.")+" Do not resubmit automatically. Review is available only in this tab and is lost on reload or sign-out."}</p>
+ return `<section class="card fields mg-write-warning"><h2>${r.inFlight?"Listing submission in progress":r.conflict?"Listing changed since editing":"Listing change not confirmed"}</h2>
+ <p role="status">${r.inFlight?"Wait for the server response before making another listing change.":(r.conflict?"The attempted edit was not applied. Review the current listing and reopen the form.":r.id===null?"Review the current catalog and retry the original creation using the same request. A matching SKU or values does not prove which request changed it.":"Review the current catalog before another listing change. A matching SKU or values does not prove which request changed it.")+" Do not resubmit automatically. Review is available only in this tab and is lost on reload or sign-out."}</p>
  ${mgDetails([["SKU",e(r.sku)],["Submitted product",e(r.before?.name||r.payload.name||"—")],["Submitted category / unit",e((r.before?.category||r.payload.category||"—")+" / "+(r.before?.unit||r.payload.unit||"—"))],["Submitted selling price",mgCatalogMoney(r.payload.price)],["Submitted threshold",fmt(r.payload.threshold)],["Submitted status",e(r.id===null||r.payload.active===1?"Active":"Inactive")],["Current listing",match?e(match.name)+" · "+mgCatalogMoney(match.price)+" · "+e(match.active?"Active":"Inactive"):"No matching listing found"],["Current category / unit",match?e(match.category+" / "+match.unit):"—"],["Current threshold",match?fmt(match.threshold):"—"]])}
  <div class="actions">${match?btn("View current listing","mg-listing:"+match.id,"secondary"):""}${identityMismatch?'<p class="error" role="alert">The current listing identity differs from the original. Refresh the catalog before resolving this review.</p>':""}${ready&&r.id===null&&r.idem?btn("Retry original listing creation","mg-listing-retry","secondary"):""}${reviewed?btn("I reviewed the catalog","mg-listing-reviewed","secondary"):""}</div></section>`;
 }
@@ -292,7 +292,7 @@ async function mgListingForm(){
  const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;const rows=await api("/inventory");if(!current())return null;
  if(!mgListingSnapshotValid(rows))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
  state.inventory=rows;const edit=selected!==null,x=edit?mgId(rows,selected):null;if(edit&&(!x||x.id>mgAdjustmentLimit))throw Error("Listing not found.");
- m.listingFormView={version:renderId,id:selected,rows,before:x};
+ m.listingFormView={version:renderId,id:selected,rows,before:x?{...x}:null,baseline:rows.map(x=>({...x}))};
  const attr="required maxlength=500",number="required min=0 max=2147483647 step=1",locked="readonly";
  const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...rows.map(x=>x.category)])];
  return mgBack("Catalog","Catalog")+title(edit?"Edit listing":"New product listing",edit?"Update the selling price, low-stock threshold and status.":"Create an active listing for your store.")+
@@ -1293,7 +1293,7 @@ function managementBind(){
   }
   listingForm.addEventListener("submit",async ev=>{
    ev.preventDefault();const b=listingForm.querySelector('button[type="submit"]'),err=listingForm.querySelector("[data-mg-error]");
-   if(!onForm()||view.id!==id||b.disabled||mgListingPending()||!mgListingSnapshotValid(view.rows)||!listingForm.reportValidity()||
+   if(!onForm()||view.id!==id||b.disabled||mgListingPending()||!mgListingSameRows(view.rows,view.baseline)||!listingForm.reportValidity()||
       (edit&&(!before||before.id!==id||!mgListingIdentity(mgId(view.rows,id),before))))return;
    const v=Object.fromEntries(new FormData(listingForm)),payload=mgListingPayload(v,before,view.rows);
    if(!payload){err.textContent="Enter valid listing details, a unique SKU for new listings, an exact PHP price and whole threshold.";return;}
@@ -1308,19 +1308,20 @@ function managementBind(){
     if(uncertain&&onForm())page="Catalog";
     if(["Catalog","Listing detail","Listing form"].includes(page))await render(true);
    };
-   const unconfirmed=async()=>{
+   const unconfirmed=async(conflict=false)=>{
     if(!sameWrite())return;
-    r.inFlight=false;toast("Listing change not confirmed. Review the current catalog.");await refresh(true);
+    r.inFlight=false;r.conflict=conflict;toast(conflict?"Listing changed since editing. Review the current catalog.":"Listing change not confirmed. Review the current catalog.");await refresh(true);
    };
    let ack;
    try{ack=await api(edit?"/listings/"+id:"/listings",edit?"PATCH":"POST",r.payload,r.idem);}
    catch(ex){
     if(!sameWrite())return;
-    if(edit?mgWriteDefinitive(ex):[400,403,404,422].includes(ex.status)||ex.status===409&&ex.message==="SKU already exists"){
+    const conflict=edit&&ex.status===409&&ex.message==="Listing changed since you opened the form. Review the current listing before editing again.";
+    if([400,403,404,422].includes(ex.status)||!edit&&ex.status===409&&ex.message==="SKU already exists"){
      delete m.listingWrite;
      if(onForm()){err.textContent="Request rejected. Check the listing details and try again.";controls.forEach((c,i)=>c.disabled=disabled[i]);}
      else await refresh();
-    }else await unconfirmed();
+    }else await unconfirmed(conflict);
     return;
    }
    if(!sameWrite())return;
