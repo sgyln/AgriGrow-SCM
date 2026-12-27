@@ -1766,6 +1766,137 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(new_po.status_code, 200, new_po.text)
         self.assertEqual(new_po.json()["supplier_id"], sid)
 
+    def test_supplier_creation_key_is_durable_normalized_and_authorized(self):
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+
+        prefix = "QA keyed supplier "
+        key = "qa-supplier-create-original"
+        another_key = "qa-supplier-create-distinct"
+        payload = {"name": prefix + "partner", "contact": "Synthetic contact", "lead_days": 3}
+        with app.db(True) as c:
+            uid = app.insert_id(c, "INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",
+                                ("QA keyed supplier actor", "qa-keyed-supplier@demo.test",
+                                 app.password("QA-only-password-2026"), "manager", 1))
+
+        def cleanup():
+            with app.db(True) as c:
+                for row in app.rows(c, "SELECT id FROM suppliers WHERE name LIKE ?", (prefix + "%",)):
+                    c.execute("DELETE FROM audit WHERE entity='Supplier' AND ref=?", (row["id"],))
+                c.execute("DELETE FROM suppliers WHERE name LIKE ?", (prefix + "%",))
+                c.execute("DELETE FROM idempotency WHERE user_id=? OR (operation='supplier-create' AND key IN (?,?))",
+                          (uid, key, another_key))
+                c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                c.execute("DELETE FROM users WHERE id=?", (uid,))
+        self.addCleanup(cleanup)
+
+        logged = self.login("qa-keyed-supplier@demo.test")
+        self.assertEqual(logged.status_code, 200, logged.text)
+        auth = {"Authorization": "Bearer " + logged.json()["token"]}
+        def keyed(data=payload, request_key=key, headers=auth):
+            return self.client.post("/api/v1/suppliers", headers={**headers, "Idempotency-Key": request_key}, json=data)
+
+        def snapshot():
+            with app.db() as c:
+                return {table: app.rows(c, f"SELECT * FROM {table} ORDER BY id")
+                        for table in ("suppliers", "audit", "pos", "receipts", "movements", "listings")} | {
+                    "idempotency": app.rows(c, "SELECT * FROM idempotency ORDER BY user_id,operation,key")}
+
+        before = snapshot()
+        for bad_key in ("", " ", "x" * 151):
+            self.assertEqual(keyed(request_key=bad_key).status_code, 422)
+        for invalid in ({"name":" "}, {"contact":None}, {"lead_days":True}, {"lead_days":-1}, {"active":0}, {"store_id":2}):
+            self.assertEqual(keyed({**payload, **invalid}).status_code, 422)
+        for role, expected in ((None,401),("staff",403),("farmer",403),("admin",403)):
+            self.assertEqual(self.post("/suppliers", role, payload, key).status_code, expected)
+        self.assertEqual(snapshot(), before)
+
+        # Parallel same-key requests both acknowledge exactly one committed
+        # supplier and audit event, even if an original response was lost.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: keyed(), range(2)))
+        for response in results:
+            self.assertEqual(response.status_code, 200, response.text)
+        ack = results[0].json()
+        sid = ack["id"]
+        self.assertEqual(ack, {"id":sid, "request_key":key})
+        self.assertEqual(results[1].json(), ack)
+        after = snapshot()
+        for table in ("pos","receipts","movements","listings"):
+            self.assertEqual(after[table], before[table])
+        for table in ("suppliers","audit","idempotency"):
+            self.assertEqual(len(after[table]), len(before[table])+1, table)
+        self.assertEqual(after["suppliers"][-1], {"id":sid,"store_id":1,**payload,"active":1})
+        self.assertEqual((after["audit"][-1]["entity"],after["audit"][-1]["ref"],after["audit"][-1]["action"]),
+                         ("Supplier",sid,"Created"))
+        stored = next(r for r in after["idempotency"] if r["user_id"]==uid and r["operation"]=="supplier-create" and r["key"]==key)
+        self.assertEqual(json.loads(stored["response"]),ack)
+        self.assertEqual(keyed({"lead_days":3,"contact":"  Synthetic contact  ","name":"  "+payload["name"]+"  "}).json(),ack)
+        for fields in ({"name":prefix+"another"}, {"contact":"Changed"}, {"lead_days":4}):
+            denied = keyed({**payload, **fields})
+            self.assertEqual(denied.status_code, 409, denied.text)
+            self.assertNotIn("id", denied.json())
+        self.assertEqual(snapshot(),after)
+
+        # Independent managers cannot replay another actor's receipt. A
+        # different key intentionally creates a distinct same-name supplier.
+        same_name = keyed(request_key=another_key)
+        foreign = self.post("/suppliers","manager2",payload,key)
+        for response, expected_key in ((same_name,another_key),(foreign,key)):
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(set(response.json()),{"id","request_key"})
+            self.assertEqual(response.json()["request_key"],expected_key)
+        self.assertEqual(len({sid,same_name.json()["id"],foreign.json()["id"]}),3)
+        self.assertNotIn(foreign.json()["id"],[r["id"] for r in self.get("/suppliers","manager").json()])
+        self.assertNotIn(sid,[r["id"] for r in self.get("/suppliers","manager2").json()])
+
+        def denied(expected):
+            baseline = snapshot()
+            response = keyed()
+            self.assertEqual(response.status_code, expected, response.text)
+            self.assertNotIn("id", response.json())
+            self.assertEqual(snapshot(), baseline)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='staff' WHERE id=?", (uid,))
+        denied(403)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='manager',store_id=2 WHERE id=?", (uid,))
+        denied(409)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=1,active=0 WHERE id=?", (uid,))
+        denied(401)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET active=1 WHERE id=?", (uid,))
+        self.assertEqual(keyed().json(),ack)
+
+        # The original fields may subsequently be edited, including soft
+        # deactivation. A replay returns the original creation receipt but
+        # never recreates/rewrites the supplier or its mutable fields.
+        expected = {**payload, "active":1}
+        update = {**expected,"contact":"Updated contact","active":0}
+        edited = self.client.patch(f"/api/v1/suppliers/{sid}",headers=auth,json={**update,"expected":expected})
+        self.assertEqual(edited.status_code,200,edited.text)
+        after_edit = snapshot()
+        self.assertEqual(keyed().json(),ack)
+        self.assertEqual(snapshot(),after_edit)
+        self.assertEqual(next(row for row in self.get("/suppliers","manager").json() if row["id"]==sid),
+                         {"id":sid,"store_id":1,**update})
+
+        # Simulate out-of-band re-scope of a previously created row in the
+        # disposable fixture. A cached receipt must not disclose its ID.
+        with app.db(True) as c:
+            c.execute("UPDATE suppliers SET store_id=2 WHERE id=?", (sid,))
+        denied(404)
+        with app.db(True) as c:
+            c.execute("UPDATE suppliers SET store_id=1 WHERE id=?", (sid,))
+        self.assertEqual(keyed().json(),ack)
+
+        # The existing unkeyed contract remains backward compatible.
+        legacy = self.post("/suppliers","manager",{**payload,"name":prefix+"legacy"})
+        self.assertEqual(legacy.status_code,200,legacy.text)
+        self.assertEqual(set(legacy.json()),{"id"})
+        self.assertNotEqual(legacy.json()["id"],sid)
+
     def test_supplier_legacy_null_contact_can_be_repaired_to_blank(self):
         # Simulate an existing local legacy row, not an API or production
         # capability to write NULL. Blank text and NULL are distinct snapshots.

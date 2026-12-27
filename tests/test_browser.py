@@ -4860,6 +4860,7 @@ class BrowserAcceptance(unittest.TestCase):
         store_id = me.json()["store_id"]
         pattern = "**/api/v1/suppliers"
         writes, receipts, supplier_reads, patches, patch_receipts = [], [], [], [], []
+        create_keys = []
         corrupt_create = [False]
         corrupt_next_read = [False]
         corrupt_after_patch = [True]
@@ -4869,6 +4870,8 @@ class BrowserAcceptance(unittest.TestCase):
             # Remove only this test's synthetic records in the isolated DB.
             with sqlite3.connect(self.fixture_db) as db:
                 db.execute("PRAGMA foreign_keys=ON")
+                for request_key in create_keys:
+                    db.execute("DELETE FROM idempotency WHERE operation='supplier-create' AND key=?", (request_key,))
                 for (sid,) in db.execute(
                         "SELECT id FROM suppliers WHERE name LIKE ?", (prefix + "%",)).fetchall():
                     for (pid,) in db.execute("SELECT id FROM pos WHERE supplier_id=?", (sid,)).fetchall():
@@ -4883,10 +4886,14 @@ class BrowserAcceptance(unittest.TestCase):
             request = route.request
             if request.method == "POST":
                 writes.append(request.post_data_json)
+                request_key = request.headers.get("idempotency-key")
+                self.assertTrue(request_key)
+                create_keys.append(request_key)
                 response = route.fetch()
                 self.assertEqual(response.status, 200)
                 receipt = response.json()
                 receipts.append(receipt)
+                self.assertEqual(receipt["request_key"], request_key)
                 if corrupt_create[0]:
                     # The real second supplier is committed, but the
                     # acknowledgement identifies a known, existing supplier.
@@ -4952,10 +4959,26 @@ class BrowserAcceptance(unittest.TestCase):
             corrupt_create[0] = True
             form = open_create(other_name, prefix + " other desk")
             form.get_by_role("button", name="Create supplier", exact=True).click()
-            review(other_name)
-            self.assertEqual(len(writes), 2)
-            self.assertEqual(writes[1]["name"], other_name)
+            self.ready(manager, "Suppliers")
+            self.expect(warning).to_contain_text("Supplier change not confirmed")
+            self.expect(warning).to_contain_text(other_name)
+            self.expect(main.get_by_role("button", name="Add supplier", exact=True)).to_have_count(0)
+            self.expect(main.get_by_role("button", name="I reviewed supplier records", exact=True)).to_have_count(0)
+            self.expect(main.get_by_role("button", name="Retry original supplier creation", exact=True)).to_be_visible()
+            self.assertEqual(len(writes), 2)  # no automatic retry
             self.assertNotEqual(receipts[0]["id"], receipts[1]["id"])
+            self.assertNotEqual(create_keys[0], create_keys[1])
+            corrupt_create[0] = False
+            main.get_by_role("button", name="Retry original supplier creation", exact=True).click()
+            self.ready(manager, other_name)
+            self.expect(warning).to_have_count(0)
+            self.expect(main.locator(".mg-details")).to_contain_text(prefix + " other desk")
+            self.assertEqual(len(writes), 3)
+            self.assertEqual(writes[1], writes[2])
+            self.assertEqual(create_keys[1], create_keys[2])
+            self.assertEqual(receipts[1], receipts[2])
+            self.assertTrue(any(n == 3 and any(row["id"] == receipts[1]["id"] for row in rows)
+                                for n, _, rows in supplier_reads))
 
             # Set up an actual draft through the scoped local API; the next
             # two supplier edits must not alter its foreign key or quantities.

@@ -100,8 +100,11 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return response(result,fixture.listingWriteStatus??200);
   }
   if(["POST","PATCH"].includes(method)&&/^\/suppliers(?:\/\d+)?$/.test(endpoint)&&fixture.supplierWrite){
-   const result=await fixture.supplierWrite({endpoint,method,payload:JSON.parse(opts.body)});
-   return response(result,fixture.supplierWriteStatus??200);
+   const result=await fixture.supplierWrite({endpoint,method,payload:JSON.parse(opts.body),headers:opts.headers});
+   // Legacy shorthand fixtures represent the valid keyed creation receipt;
+   // explicitly raw fixtures exercise missing/wrong correlation.
+   const ack=method==="POST"&&!fixture.rawSupplierAck&&result&&Object.keys(result).length===1&&Object.hasOwn(result,"id")?{...result,request_key:opts.headers["Idempotency-Key"]}:result;
+   return response(ack,fixture.supplierWriteStatus??200);
   }
   if(method==="POST"&&endpoint==="/purchase-orders"&&fixture.draftWrite){
    const result=await fixture.draftWrite({endpoint,method,payload:JSON.parse(opts.body)});
@@ -7001,9 +7004,9 @@ test("create listing cannot submit a SKU already present in the verified snapsho
  assert.match(ui.error.textContent,/SKU|already/i);
 });
 
-// S11: create currently acknowledges only a newly allocated ID; PATCH returns
-// the complete record. Both require independent matching store-scoped GET
-// evidence, and neither endpoint allows safe automatic retry after ambiguity.
+// S11: keyed create acknowledges a newly allocated ID and original request
+// key; PATCH returns the complete record. Both need independent scoped GET;
+// a creation retry is explicit and preserves the original request.
 const supplierWrites=h=>h.requests.filter(r=>["POST","PATCH"].includes(r.method)&&/^\/suppliers(?:\/\d+)?$/.test(r.endpoint));
 const supplierReads=h=>h.requests.filter(r=>r.endpoint==="/suppliers"&&r.method==="GET");
 const supplierPending=h=>h.run("mgSupplierPending()");
@@ -7067,11 +7070,76 @@ test("supplier create, edit and deactivation require matching acknowledgement an
   assert.equal(write.endpoint,edit?"/suppliers/301":"/suppliers");
   assert.equal(write.method,edit?"PATCH":"POST");
   assert.deepEqual(JSON.parse(write.body),expected);
+  if(edit)assert.equal(write.headers["Idempotency-Key"],undefined);else assert.ok(write.headers["Idempotency-Key"]);
   assert.ok(calls.slice(calls.indexOf(write)+1).some(r=>r.method==="GET"&&r.endpoint==="/suppliers"),"independent supplier GET mandatory");
   assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
   assert.equal(h.run("page"),"Supplier detail");assert.equal(h.run("managementState().selected"),ack.id);
   assert.doesNotMatch(h.context.lastMarkup,/Supplier change not confirmed/);
  }
+});
+
+test("supplier creation recovery replays the exact keyed request after ambiguous or rejected responses",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.fixture.rawSupplierAck=true;
+ h.fixture.supplierWrite=()=>{h.fixture.suppliers=[supplier,supplierCreated];return {id:304};}; // committed but missing correlation
+ const ui=await sendSupplier(h,supplierCreateValues),initial=supplierWrites(h)[0],idem=initial.headers["Idempotency-Key"];
+ assert.ok(idem);assert.equal(supplierPending(h).idem,idem);assert.equal(h.run("Object.isFrozen(mgSupplierPending().payload)"),true);
+ assert.match(h.context.lastMarkup,/Retry original supplier creation/);
+ assert.doesNotMatch(h.context.lastMarkup,/data-act="mg-supplier-reviewed"|data-act="newsupplier"/);
+ await assert.rejects(h.action("mg-supplier-reviewed"),/Review supplier records first/);
+ await ui.send();assert.equal(supplierWrites(h).length,1);
+ h.fixture.supplierWrite=()=>({detail:"Synthetic unavailable"});h.fixture.supplierWriteStatus=403;
+ await h.action("mg-supplier-retry");assert.ok(supplierPending(h));assert.equal(supplierPending(h).inFlight,false);
+ assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ h.fixture.supplierWriteStatus=200;
+ h.fixture.supplierWrite=()=>({id:304,request_key:"wrong-key"});
+ await h.action("mg-supplier-retry");assert.ok(supplierPending(h));assert.doesNotMatch(h.context.lastMarkup,/mg-supplier-reviewed/);
+ h.fixture.supplierWrite=()=>({id:304,request_key:idem});
+ await h.action("mg-supplier-retry");
+ assert.equal(supplierWrites(h).length,4);
+ for(const r of supplierWrites(h)){assert.equal(r.headers["Idempotency-Key"],idem);assert.equal(r.body,initial.body);}
+ assert.ok(!supplierPending(h));assert.equal(h.run("page"),"Supplier detail");assert.equal(h.run("managementState().selected"),304);
+ assert.match(supplierToast(h),supplierSuccess);
+});
+test("supplier keyed retry requires current scope and verified directory and never confirms a changed record",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.fixture.rawSupplierAck=true;
+ h.fixture.supplierWrite=()=>({id:304,request_key:"incorrect"});
+ await sendSupplier(h,supplierCreateValues);
+ const idem=supplierPending(h).idem;
+ h.fixture.suppliers=[{...supplier,store_id:2}];
+ await assert.rejects(h.render("Suppliers"),/supplier.*unavailable/i);
+ await assert.rejects(h.action("mg-supplier-retry"),/Review supplier records first/);
+ assert.equal(supplierWrites(h).length,1);
+ h.fixture.suppliers=[supplier,{...supplierCreated,contact:"Concurrent edit"}];
+ await h.render("Suppliers");
+ h.fixture.supplierWrite=()=>({id:304,request_key:idem});
+ await h.action("mg-supplier-retry");
+ assert.ok(supplierPending(h));assert.equal(supplierPending(h).ackId,304);
+ assert.match(h.context.lastMarkup,/current details may differ/);
+ assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ h.run('user={...user,id:999};token="replacement-session";++renderId;');
+ await h.render("Suppliers");
+ assert.doesNotMatch(h.context.lastMarkup,/mg-supplier-retry|Submitted contact/);
+ await assert.rejects(h.action("mg-supplier-retry"),/Review supplier records first/);
+ assert.equal(supplierWrites(h).length,2);
+});
+
+test("supplier recovery locks concurrent retries and suppresses obsolete-session acknowledgement",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.fixture.supplierWrite=()=>{throw Error("Synthetic lost response");};
+ await sendSupplier(h,supplierCreateValues);
+ const idem=supplierPending(h).idem;
+ h.fixture.rawSupplierAck=true;
+ h.fixture.supplierWrite=()=>new Promise(resolve=>{h.fixture.releaseSupplierWrite=()=>resolve({id:304,request_key:idem});});
+ const retry=h.action("mg-supplier-retry");await new Promise(setImmediate);
+ assert.equal(supplierWrites(h).length,2);assert.equal(supplierPending(h).inFlight,true);
+ await assert.rejects(h.action("mg-supplier-retry"),/Review supplier records first/);
+ assert.equal(supplierWrites(h).length,2);
+ h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+ h.fixture.releaseSupplierWrite();await retry;
+ assert.deepEqual(Object.keys(h.run("state")),[]);
+ assert.doesNotMatch(supplierToast(h),supplierSuccess);
 });
 
 test("supplier PATCH carries the exact prior raw snapshot, not normalized prior values",async()=>{

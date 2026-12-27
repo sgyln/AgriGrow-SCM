@@ -76,8 +76,31 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(client.get("/api/v1/reports/export",headers=mh).status_code,200)
                 self.assertEqual(client.get("/api/v1/reports",headers=fh).status_code,403)
                 # Procurement runs against the same restricted role, in the disposable DB.
-                supplier=client.post("/api/v1/suppliers",headers=mh,json={"name":"CI supplier","lead_days":2})
-                self.assertEqual(supplier.status_code,200,supplier.text)
+                supplier_key="ci-supplier-create"
+                supplier_payload={"name":"CI supplier","lead_days":2}
+                supplier_headers={**mh,"Idempotency-Key":supplier_key}
+                with transaction(app.DB) as db:
+                    creation_before={table: db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                                     for table in ("suppliers","audit","idempotency")}
+                def create_supplier(_=None):
+                    return client.post("/api/v1/suppliers",headers=supplier_headers,json=supplier_payload)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    creates=list(pool.map(create_supplier,range(2)))
+                supplier=creates[0]
+                for response in creates:
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.json(),{"id":supplier.json()["id"],"request_key":supplier_key})
+                self.assertEqual(client.post("/api/v1/suppliers",headers=supplier_headers,
+                    json={"name":"  CI supplier  ","contact":"","lead_days":2}).json(),supplier.json())
+                self.assertEqual(client.post("/api/v1/suppliers",headers=supplier_headers,
+                    json={**supplier_payload,"lead_days":3}).status_code,409)
+                self.assertEqual(client.post("/api/v1/suppliers",headers={**mh,"Idempotency-Key":" "},
+                    json=supplier_payload).status_code,422)
+                self.assertEqual(client.post("/api/v1/suppliers",headers={**fh,"Idempotency-Key":supplier_key},
+                    json=supplier_payload).status_code,403)
+                with transaction(app.DB) as db:
+                    for table,count in creation_before.items():
+                        self.assertEqual(db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"],count+1,table)
                 product=client.post("/api/v1/listings",headers=mh,json={"sku":"CI-PO","name":"CI receipt seeds","category":"Seeds","unit":"bag","price":1000,"threshold":1})
                 self.assertEqual(product.status_code,200,product.text)
                 purchase=client.post("/api/v1/purchase-orders",headers=mh,json={"listing_id":product.json()["id"],"supplier_id":supplier.json()["id"],"qty":3,"cost":500,"eta":"2027-01-01"})
@@ -127,6 +150,10 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(confirmed_supplier["store_id"],store)
                 self.assertEqual(confirmed_supplier["active"],0)
                 self.assertEqual(confirmed_supplier["name"],deactivated_supplier["name"])
+                self.assertEqual(current_supplier(),confirmed_supplier)
+                # Replays acknowledge the same creation after a profile change,
+                # without rewriting data or inserting another audit record.
+                self.assertEqual(create_supplier().json(),supplier.json())
                 self.assertEqual(current_supplier(),confirmed_supplier)
                 self.assertEqual(supplier_audit_count(),original_supplier_audit_count+1)
                 self.assertEqual(client.patch(supplier_path,headers=mh,json=supplier_change).status_code,409)
