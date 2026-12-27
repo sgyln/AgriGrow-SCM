@@ -233,6 +233,91 @@ class PostgresIntegration(unittest.TestCase):
                         for privilege in ("SELECT","USAGE","UPDATE"):
                             self.assertFalse(owner.execute("SELECT has_sequence_privilege(%s,'agrigrow.po_headers_v2_id_seq',%s)",(role,privilege)).fetchone()[0])
 
+                    # Test the proposed v2 pure read projection using actual
+                    # owner-only rows from the disposable preview, not an
+                    # application route or a new runtime capability. Read each
+                    # source independently so the projector verifies membership,
+                    # supplier, listing, receipt and ledger correspondence.
+                    from psycopg.rows import dict_row
+                    from purchasing_v2 import ProjectionError, project_purchase_order
+
+                    def projection_snapshot(hid):
+                        with owner.cursor(row_factory=dict_row) as cur:
+                            header=cur.execute("""SELECT * FROM agrigrow.po_headers_v2
+                                WHERE id=%s""",(hid,)).fetchone()
+                            return dict(
+                                header=header,
+                                supplier=cur.execute("""SELECT id,store_id,name FROM agrigrow.suppliers
+                                    WHERE id=%s""",(header["supplier_id"],)).fetchone(),
+                                memberships=cur.execute("""SELECT * FROM agrigrow.po_header_lines_v2
+                                    WHERE header_id=%s ORDER BY line_no""",(hid,)).fetchall(),
+                                lines=cur.execute("""SELECT p.* FROM agrigrow.pos p
+                                    JOIN agrigrow.po_header_lines_v2 l ON l.po_id=p.id
+                                    WHERE l.header_id=%s ORDER BY p.id""",(hid,)).fetchall(),
+                                listings=cur.execute("""SELECT p.id,p.store_id,p.sku,p.name,p.unit
+                                    FROM agrigrow.listings p JOIN agrigrow.po_header_lines_v2 l ON l.listing_id=p.id
+                                    WHERE l.header_id=%s ORDER BY p.id""",(hid,)).fetchall(),
+                                receipts=cur.execute("""SELECT r.* FROM agrigrow.receipts r
+                                    JOIN agrigrow.po_header_lines_v2 l ON l.po_id=r.po_id
+                                    WHERE l.header_id=%s ORDER BY r.id""",(hid,)).fetchall(),
+                                movements=cur.execute("""SELECT m.id,m.listing_id,m.delta,m.kind,m.source,m.created
+                                    FROM agrigrow.movements m JOIN agrigrow.receipts r ON m.source='REC-' || r.id::text
+                                    JOIN agrigrow.po_header_lines_v2 l ON l.po_id=r.po_id
+                                    WHERE l.header_id=%s ORDER BY m.id""",(hid,)).fetchall())
+                    def assert_staff_redacted(value):
+                        if isinstance(value,dict):
+                            self.assertTrue({"cost","ordered_cost"}.isdisjoint(value))
+                            for child in value.values():
+                                assert_staff_redacted(child)
+                        elif isinstance(value,list):
+                            for child in value:
+                                assert_staff_redacted(child)
+                    seen_states=set()
+                    for hid,pid in owner.execute("""SELECT id,legacy_po_id
+                        FROM agrigrow.po_headers_v2 ORDER BY id""").fetchall():
+                        snapshot=projection_snapshot(hid)
+                        projected=project_purchase_order(role="manager",store_id=store,
+                                                         header_id=hid,**snapshot)
+                        staff_view=project_purchase_order(role="staff",store_id=store,
+                                                          header_id=hid,**snapshot)
+                        state=projected["status"]
+                        seen_states.add(state)
+                        self.assertEqual((projected["id"],projected["legacy_po_id"],projected["line_count"]),
+                                         (hid,pid,1))
+                        self.assertEqual(projected["completed_line_count"],int(state=="Received"))
+                        line=projected["lines"][0]
+                        self.assertEqual(line["id"],pid)
+                        self.assertTrue(line["history_reconciled"])
+                        self.assertEqual(line["outstanding"],line["qty"]-line["received"])
+                        self.assertEqual(line["ordered_cost"],line["qty"]*line["cost"])
+                        self.assertEqual(projected["ordered_cost"],line["ordered_cost"])
+                        self.assertEqual(staff_view["status"],state)
+                        self.assertEqual(staff_view["lines"][0]["receipt_history"],line["receipt_history"])
+                        assert_staff_redacted(staff_view)
+                        movement_by_source={m["source"]:m["id"] for m in snapshot["movements"]}
+                        for received in line["receipt_history"]:
+                            self.assertEqual(received["movement_id"],
+                                             movement_by_source.get(f"REC-{received['id']}"))
+                        if pid==purchase.json()["id"]:
+                            self.assertEqual((state,line["qty"],line["received"],line["outstanding"],
+                                              line["rejected_total"],projected["ordered_cost"]),
+                                             ("Received",3,3,0,1,1500))
+                            self.assertEqual({rr["id"] for rr in line["receipt_history"]},
+                                             {rr["id"] for rr in historical_po["receipt_history"]})
+                            self.assertTrue(all(rr["movement_id"] is not None for rr in line["receipt_history"]))
+                        elif pid==rejected_po.json()["id"]:
+                            self.assertEqual((state,line["received"],line["outstanding"],line["rejected_total"],
+                                              projected["ordered_cost"]),("Partial",0,2,2,1400))
+                            self.assertEqual(len(line["receipt_history"]),1)
+                            self.assertIsNone(line["receipt_history"][0]["movement_id"])
+                        else:
+                            self.assertIn(state,("Draft","Approved"))
+                            self.assertEqual((line["qty"],line["received"],line["outstanding"],
+                                              projected["ordered_cost"]),(4,0,4,3200))
+                            self.assertEqual(line["receipt_history"],[])
+                    self.assertEqual(seen_states,{"Draft","Approved","Partial","Received"})
+                    self.assertEqual(legacy_snapshot(),before_preview)
+
                     # Owner-only synthetic future grouped-order shape; roll
                     # back all fixtures so the ongoing legacy API suite is
                     # unaffected. No application writes to preview tables.
@@ -269,6 +354,33 @@ class PostgresIntegration(unittest.TestCase):
                         link(grouped_header,second_line,store,supplier_id,second_lid,2)
                         self.assertEqual(owner.execute("""SELECT po_id,line_no FROM agrigrow.po_header_lines_v2
                             WHERE header_id=%s ORDER BY line_no""",(grouped_header,)).fetchall(),[(first_line,1),(second_line,2)])
+                        grouped_snapshot=projection_snapshot(grouped_header)
+                        grouped=project_purchase_order(role="manager",store_id=store,
+                                                       header_id=grouped_header,**grouped_snapshot)
+                        self.assertEqual((grouped["id"],grouped["legacy_po_id"],grouped["status"],
+                                          grouped["line_count"],grouped["completed_line_count"],
+                                          grouped["ordered_cost"]),
+                                         (grouped_header,None,"Draft",2,0,400))
+                        self.assertEqual([(line["id"],line["line_no"],line["qty"],line["ordered_cost"])
+                                          for line in grouped["lines"]],
+                                         [(first_line,1,2,200),(second_line,2,2,200)])
+                        assert_staff_redacted(project_purchase_order(role="staff",store_id=store,
+                                                                    header_id=grouped_header,**grouped_snapshot))
+                        with self.assertRaises(ProjectionError):
+                            project_purchase_order(role="manager",store_id=second_store,
+                                                   header_id=grouped_header,**grouped_snapshot)
+                        with self.assertRaises(ProjectionError):
+                            project_purchase_order(role="farmer",store_id=store,
+                                                   header_id=grouped_header,**grouped_snapshot)
+                        missing_line={**grouped_snapshot,"lines":grouped_snapshot["lines"][:-1]}
+                        with self.assertRaises(ProjectionError):
+                            project_purchase_order(role="manager",store_id=store,
+                                                   header_id=grouped_header,**missing_line)
+                        mixed_state={**grouped_snapshot,"lines":[{**grouped_snapshot["lines"][0],"status":"Approved"},
+                                                                 grouped_snapshot["lines"][1]]}
+                        with self.assertRaises(ProjectionError):
+                            project_purchase_order(role="manager",store_id=store,
+                                                   header_id=grouped_header,**mixed_state)
                         for args in (
                             (grouped_header,foreign_line,second_store,foreign_supplier,foreign_lid,3),
                             (other_header,first_line,store,supplier_id,first_lid,1),
