@@ -473,8 +473,8 @@ function mgSupplierResults(rows,f,queue){
  const html=visible.length?mgSupplierTable(visible,queue):`<div class="empty mg-supplier-empty"><strong>${rows.length?"No matching suppliers.":"No suppliers yet."}</strong><p>${rows.length?"Change or clear the filters to see other records.":"Add a supplier to start planning purchase orders."}</p></div>`;
  return {visible,html};
 }
-// Preserve the raw optimistic-concurrency snapshot; legacy null contacts
-// can be displayed but cannot be submitted to the current PATCH contract.
+// Preserve the raw optimistic-concurrency snapshot, including a legacy null
+// contact. Replacement contact is still a validated, normalized string.
 const mgSupplierSnapshot=x=>({name:x.name,contact:x.contact,lead_days:x.lead_days,active:x.active});
 const mgSupplierFields=["name","contact","lead_days","active"];
 const mgSupplierIdentity=(a,b)=>!!a&&!!b&&a.id===b.id&&a.store_id===b.store_id;
@@ -488,7 +488,7 @@ function mgSupplierPayload(v,before){
  if(typeof v.name!=="string"||v.name.length>500||!mgAdjustmentTrim(v.name)||
  typeof v.contact!=="string"||v.contact.length>500||typeof v.lead_days!=="string"||
  !/^\d{1,10}$/.test(v.lead_days)||Number(v.lead_days)>mgAdjustmentLimit||
- (before&&(!["0","1"].includes(v.active)||typeof before.contact!=="string")))return null;
+ (before&&(!["0","1"].includes(v.active)||!(before.contact===null||typeof before.contact==="string"))))return null;
  const payload={name:mgAdjustmentTrim(v.name),contact:mgAdjustmentTrim(v.contact),lead_days:Number(v.lead_days)};
  return before?{...payload,active:Number(v.active),expected:mgSupplierSnapshot(before)}:payload;
 }
@@ -554,11 +554,10 @@ async function mgSupplierForm(){
  const rows=await mgReadSuppliers(current);if(!current())return null;
  const x=edit?mgId(rows,id):null;
  if(edit&&(!x||x.id>mgAdjustmentLimit))throw Error("Supplier not found or editing this reference is not supported.");
- if(edit&&typeof x.contact!=="string")return mgBack("Suppliers","Suppliers")+title("Supplier editing unavailable","The original contact value cannot be preserved by the current edit API. Refresh and review the supplier record.",btn("View supplier","mg-supplier:"+x.id,"secondary"));
  m.supplierExpected=x?mgSupplierSnapshot(x):null;
  m.supplierFormView={version:renderId,id,rows,baseline:rows.map(x=>({...x})),before:x?{...x}:null};
  return mgBack("Suppliers","Suppliers")+title(edit?"Edit supplier":"New supplier",edit?"Update the supplier record for your store.":"Add a purchasing partner to your store.")+
- `<form class="card mg-page mg-editor" id="mg-supplier-form"><h2>Supplier information</h2>${field("Supplier name","name","text",x?.name||"","required maxlength=500")}${field("Contact details","contact","text",x?.contact||"","maxlength=500")}${field("Lead time (days)","lead_days","number",x?.lead_days??5,"required min=0 max=2147483647 step=1")}${edit?select("Supplier status","active",[[1,"Active"],[0,"Inactive"]],x.active)+mgNotice("Setting a supplier inactive prevents new purchase orders; existing orders remain available and display the current supplier name."):""}<div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">${edit?"Save changes":"Create supplier"}</button>${mgBack("Cancel",edit?"Supplier detail":"Suppliers")}</div></form>`;
+ `<form class="card mg-page mg-editor" id="mg-supplier-form"><h2>Supplier information</h2>${field("Supplier name","name","text",x?.name||"","required maxlength=500")}${field("Contact details","contact","text",x?.contact||"","maxlength=500")}${edit&&x.contact===null?mgNotice("Contact not recorded. Enter the contact details, or leave blank to save an empty contact."):""}${field("Lead time (days)","lead_days","number",x?.lead_days??5,"required min=0 max=2147483647 step=1")}${edit?select("Supplier status","active",[[1,"Active"],[0,"Inactive"]],x.active)+mgNotice("Setting a supplier inactive prevents new purchase orders; existing orders remain available and display the current supplier name."):""}<div class="error" role="alert" data-mg-error></div><div class="actions"><button type="submit">${edit?"Save changes":"Create supplier"}</button>${mgBack("Cancel",edit?"Supplier detail":"Suppliers")}</div></form>`;
 }
 // A02 store directory, profile and status review share one validated snapshot.
 // Never turn malformed or stale records into activation actions or counts.
