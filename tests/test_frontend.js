@@ -3032,7 +3032,7 @@ test("listing deactivation is not sent without explicit acknowledgement even if 
  await events.submit({preventDefault(){}});
  const writes=h.requests.filter(r=>r.method==="PATCH");
  assert.equal(writes.length,1);assert.equal(writes[0].endpoint,"/listings/101");
- assert.deepEqual(JSON.parse(writes[0].body),{price:12500,threshold:4,active:0});
+ assert.deepEqual(JSON.parse(writes[0].body),{price:12500,threshold:4,active:0,expected:{price:12500,threshold:4,active:1}});
  assert.match(h.context.lastMarkup,/Listing change not confirmed/);
 });
 
@@ -6777,8 +6777,8 @@ const listingCreateValues={name:"  New QA product <unsafe> ",sku:"  NEW-QA-1  ",
 const listingCreatePayload={name:"New QA product <unsafe>",sku:"NEW-QA-1",category:"Seeds",unit:"bag",price:1234,threshold:5};
 const listingCreated={...listingCreatePayload,id:106,store_id:1,active:1,on_hand:0,reserved:0,available:0};
 const listingEditValues={name:product.name,sku:product.sku,category:product.category,unit:product.unit,price:"126.01",threshold:"7",active:"0",confirm_inactive:"yes"};
-const listingEditPayload={price:12601,threshold:7,active:0};
-const listingEdited={...product,...listingEditPayload};
+const listingEdited={...product,price:12601,threshold:7,active:0};
+const listingEditPayload={price:12601,threshold:7,active:0,expected:{price:product.price,threshold:product.threshold,active:product.active}};
 const listingSuccess=/Listing (?:created|updated|.*acknowledged)|Acknowledg(?:ed|ement)/i;
 async function openListingWrite(h,edit){
  h.fixture.dashboardInventory=[{...product}];
@@ -8153,4 +8153,24 @@ test("listing retry cannot accept a different ID once receipt correlation was es
  await assert.rejects(h.action("mg-listing-reviewed"),/Review the catalog first/);
  listingAck(h,listingCreated,[product,listingCreated]);
  await h.action("mg-listing-retry");assert.ok(!listingPending(h));
+});
+
+test("listing stale edit requires explicit review and a newly bound snapshot",async()=>{
+ const h=await harness("manager");await openListingWrite(h,true);
+ const newer={...product,price:13000};
+ h.fixture.listingWriteStatus=409;
+ listingAck(h,{detail:"Listing changed since you opened the form. Review the current listing before editing again."},[newer]);
+ await sendListing(h,listingEditValues);
+ assert.equal(listingWrites(h).length,1);
+ assert.deepEqual(JSON.parse(listingWrites(h)[0].body),listingEditPayload);
+ assert.match(h.context.lastMarkup,/Listing changed since editing/);
+ assert.match(h.context.lastMarkup,/attempted edit was not applied/);
+ assert.doesNotMatch(listingToast(h),listingSuccess);
+ assert.ok(listingPending(h));assert.match(h.context.lastMarkup,/mg-listing-reviewed/);
+ await h.action("mg-listing-reviewed");assert.ok(!listingPending(h));
+ await h.action("edit:101");
+ assert.equal(h.run("managementState().listingFormView.before.price"),13000);
+ h.run("state.inventory[0].price=14000");
+ await sendListing(h,listingEditValues);
+ assert.equal(listingWrites(h).length,1);
 });

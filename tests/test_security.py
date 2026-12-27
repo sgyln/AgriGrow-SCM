@@ -1904,7 +1904,36 @@ class SecurityRegressions(unittest.TestCase):
         adjustment=self.client.post(f"/api/v1/inventory/{lid}/adjust",headers={**auth,"Idempotency-Key":"qa-listing-key-opening"},
             json={"delta":8,"reason":"QA original receipt survives stock change"})
         self.assertEqual(adjustment.status_code,200,adjustment.text)
-        edited=self.client.patch(f"/api/v1/listings/{lid}",headers=auth,json={"price":2000,"threshold":4})
+        path=f"/api/v1/listings/{lid}"
+        expected={"price":1234,"threshold":3,"active":1}
+        guarded={"price":2000,"threshold":4,"active":1,"expected":expected}
+        unchanged=snapshot()
+        for invalid in (None,{}, {**expected,"price":True},{**expected,"threshold":-1},
+                        {**expected,"active":True},{**expected,"store_id":1}):
+            self.assertEqual(self.client.patch(path,headers=auth,json={**guarded,"expected":invalid}).status_code,422)
+        self.assertEqual(self.client.patch(path,headers=auth,json={**guarded,"on_hand":99}).status_code,422)
+        for role,status in (("manager2",404),("staff",403),("farmer",403),("admin",403)):
+            self.assertEqual(self.client.patch(path,headers=self.auth[role],json=guarded).status_code,status)
+        self.assertEqual(snapshot(),unchanged)
+        # Stock changed since creation, but the editable snapshot did not.
+        # Only one competing edit may commit against the old snapshot.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            competing=list(pool.map(lambda price:self.client.patch(path,headers=auth,json={**guarded,"price":price}),(2000,2001)))
+        self.assertEqual(sorted(r.status_code for r in competing),[200,409])
+        winner=next(r.json() for r in competing if r.status_code==200)
+        self.assertEqual((winner["on_hand"],winner["reserved"],winner["threshold"]),(8,0,4))
+        self.assertIn("Listing changed since",next(r.json()["detail"] for r in competing if r.status_code==409))
+        after_guard=snapshot()
+        self.assertEqual(len(after_guard["audit"]),len(unchanged["audit"])+1)
+        for table in ("movements","notifications","idempotency"):
+            self.assertEqual(after_guard[table],unchanged[table])
+        self.assertEqual(self.client.patch(path,headers=auth,json={**guarded,"active":0}).status_code,409)
+        winning_fields={k:winner[k] for k in expected}
+        noop=self.client.patch(path,headers=auth,json={**winning_fields,"expected":winning_fields})
+        self.assertEqual(noop.status_code,200,noop.text)
+        self.assertEqual(snapshot(),after_guard)
+        # Compatibility for older partial PATCH callers.
+        edited=self.client.patch(path,headers=auth,json={"price":2000,"threshold":4})
         self.assertEqual(edited.status_code,200,edited.text)
         after_edit=snapshot()
         self.assertEqual(create().json(),ack)

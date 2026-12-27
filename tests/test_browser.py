@@ -1482,7 +1482,7 @@ class BrowserAcceptance(unittest.TestCase):
             confirm.check()
             save.click()
             self.ready(manager, prefix + " Low")
-            self.assertEqual(patches, [{"price": 12345, "threshold": 3, "active": 0}])
+            self.assertEqual(patches, [{"price": 12345, "threshold": 3, "active": 0, "expected": {"price": 12345, "threshold": 3, "active": 1}}])
         finally:
             manager.unroute(patch_pattern, observe_patch)
         with sqlite3.connect(self.fixture_db) as db:
@@ -1685,7 +1685,7 @@ class BrowserAcceptance(unittest.TestCase):
             form.get_by_role("button", name="Save changes", exact=True).click()
             deliberate_review(name)
             self.assertEqual(mismatched_reads, [True])
-            self.assertEqual(patches, [{"price": 20001, "threshold": 2, "active": 1}])
+            self.assertEqual(patches, [{"price": 20001, "threshold": 2, "active": 1, "expected": {"price": 12345, "threshold": 4, "active": 1}}])
             self.expect(manager.locator(".mg-details")).to_contain_text("200.01")
 
             # The operator explicitly reviews, then initiates a new
@@ -1704,8 +1704,8 @@ class BrowserAcceptance(unittest.TestCase):
             self.expect(warning).to_have_count(0)
             self.expect(manager.locator(".mg-details")).to_contain_text("210.02")
             self.expect(manager.locator(".mg-details")).to_contain_text("Inactive")
-            self.assertEqual(patches, [{"price": 20001, "threshold": 2, "active": 1},
-                                       {"price": 21002, "threshold": 5, "active": 0}])
+            self.assertEqual(patches, [{"price": 20001, "threshold": 2, "active": 1, "expected": {"price": 12345, "threshold": 4, "active": 1}},
+                                       {"price": 21002, "threshold": 5, "active": 0, "expected": {"price": 20001, "threshold": 2, "active": 1}}])
             self.assertTrue(any(n == 2 and any(r["id"] == listing_id and r["price"] == 21002
                                               for r in rows) for n, rows in verified_reads))
         finally:
@@ -1731,6 +1731,28 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM listings WHERE sku IN (?,?)", (sku, other_sku)).fetchone()[0], 2)
         self.expect(main.locator(".mg-stat").filter(has_text="Reserved").locator("strong")).to_have_text("3")
+        # Simulate a concurrent change in the isolated fixture after the form
+        # loaded. The real HTTP PATCH must reject the stale editable snapshot.
+        manager.get_by_role("button", name="Edit listing", exact=True).click()
+        self.ready(manager, "Edit listing")
+        form = manager.locator("#mg-listing-form")
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("UPDATE listings SET price=22000 WHERE id=?", (listing_id,))
+        form.get_by_label("Selling price (PHP)").fill("230.00")
+        form.get_by_role("button", name="Save changes", exact=True).click()
+        self.ready(manager, "Product catalog")
+        self.expect(warning).to_contain_text("Listing changed since editing")
+        self.expect(warning).to_contain_text("The attempted edit was not applied")
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute("SELECT price,threshold,active FROM listings WHERE id=?", (listing_id,)).fetchone(), (22000, 5, 0))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit WHERE entity='Listing' AND ref=? AND action='Updated'", (listing_id,)).fetchone()[0], 2)
+        manager.get_by_role("button", name="I reviewed the catalog", exact=True).click()
+        self.expect(warning).to_have_count(0)
+        manager.locator(f'[data-act="mg-listing:{listing_id}"]').click()
+        self.ready(manager, name)
+        manager.get_by_role("button", name="Edit listing", exact=True).click()
+        self.ready(manager, "Edit listing")
+        self.expect(manager.locator("#mg-listing-form").get_by_label("Selling price (PHP)")).to_have_value("220.00")
         staff = self.start_role("staff", 768)
         self.go(staff, "Inventory", 768)
         staff.locator(f'[data-act="mg-stock:{listing_id}"]').click()

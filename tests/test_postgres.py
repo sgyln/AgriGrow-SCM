@@ -136,6 +136,21 @@ class PostgresIntegration(unittest.TestCase):
                 with transaction(app.DB) as db:
                     for table,count in listing_before.items():
                         self.assertEqual(db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"],count+1,table)
+                listing_path=f"/api/v1/listings/{product.json()['id']}"
+                expected={"price":1000,"threshold":1,"active":1}
+                change={**expected,"price":1001,"expected":expected}
+                self.assertEqual(client.patch(listing_path,headers=fh,json=change).status_code,403)
+                self.assertEqual(client.patch(listing_path,headers=mh,json={**change,"expected":{**expected,"active":True}}).status_code,422)
+                self.assertEqual(client.patch(listing_path,headers=mh,json=change).status_code,200)
+                with transaction(app.DB) as db:
+                    n=db.execute("SELECT COUNT(*) AS n FROM audit WHERE entity='Listing' AND ref=?",(product.json()["id"],)).fetchone()["n"]
+                stale=client.patch(listing_path,headers=mh,json={**change,"threshold":9})
+                self.assertEqual(stale.status_code,409,stale.text)
+                current={**expected,"price":1001}
+                self.assertEqual(client.patch(listing_path,headers=mh,json={**current,"expected":current}).status_code,200)
+                with transaction(app.DB) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM audit WHERE entity='Listing' AND ref=?",(product.json()["id"],)).fetchone()["n"],n)
+                self.assertEqual(client.patch(listing_path,headers=mh,json={**expected,"expected":current}).status_code,200)
                 purchase=client.post("/api/v1/purchase-orders",headers=mh,json={"listing_id":product.json()["id"],"supplier_id":supplier.json()["id"],"qty":3,"cost":500,"eta":"2027-01-01"})
                 self.assertEqual(purchase.status_code,200,purchase.text)
                 po_path="/api/v1/purchase-orders/"+str(purchase.json()["id"])
