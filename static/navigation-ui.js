@@ -7,7 +7,7 @@ function navParent(){
  if(["Product detail"].includes(page))return "Browse";
  if(["Checkout","Order confirmation"].includes(page))return "Cart";
  if(["Order detail","Order action"].includes(page))return "Orders";
- if(["Purchase order draft","Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page))return "Purchase orders";
+ if(["Purchase order draft","Purchase order detail","Purchase order approval","Purchase order document","Goods receipt","Receipt confirmation"].includes(page))return "Purchase orders";
  if(["Inventory detail","Stock adjustment"].includes(page))return state.management?.origin==="Adjustment review"&&manager()?"Adjustment review":state.management?.origin==="Stock alerts"?"Stock alerts":"Inventory";
  if(["Listing detail","Listing form"].includes(page))return "Catalog";
  if(["Supplier detail","Supplier form"].includes(page))return "Suppliers";
@@ -21,7 +21,7 @@ function routePath(){
  if(page==="Product detail")id=state.farmer?.productId;
  else if(["Order detail","Order action"].includes(page))id=state.orderWorkspace?.orderId;
  else if(page==="Order confirmation")id=state.farmer?.confirmation?.id;
- else if(["Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page))id=state.procurementId;
+ else if(["Purchase order detail","Purchase order approval","Purchase order document","Goods receipt","Receipt confirmation"].includes(page))id=state.procurementId;
  else if(["Inventory detail","Stock adjustment","Listing detail","Listing form","Supplier detail","Supplier form","Store detail","Store status","Account detail","Account status","Audit detail"].includes(page))id=state.management?.selected;
  const slug=page==="Inventory detail"&&manager()&&state.management?.origin==="Adjustment review"?"adjustment-ledger":routeSlug(page);
  return "#/"+slug+(Number.isSafeInteger(Number(id))&&Number(id)>0?"/"+Number(id):"");
@@ -41,6 +41,7 @@ function applyRoute(hash){
  if(["farmer","manager","staff"].includes(user.role)&&["order-detail","order-action"].includes(slug)&&valid){const v=orderUIState();v.orderId=id;v.action=null;v.lineId=null;page="Order detail";return true}
  if(["manager","staff"].includes(user.role)){
   if(["purchase-order-detail","purchase-order-approval","goods-receipt","receipt-confirmation"].includes(slug)&&valid){state.procurementId=id;page="Purchase order detail";return true}
+  if(slug==="purchase-order-document"&&valid&&manager()){state.procurementId=id;page="Purchase order document";return true}
   if(slug==="purchase-order-draft"&&manager()){page="Purchase order draft";return true}
   if(["inventory-detail","stock-adjustment"].includes(slug)&&valid){const v=managementState();v.selected=id;v.origin="Inventory";page="Inventory detail";return true}
   if(manager()){

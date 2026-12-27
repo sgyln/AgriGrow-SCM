@@ -62,3 +62,34 @@
 #procurementDraftPreview .lineitem{min-width:0;flex-wrap:wrap;gap:8px}
 #procurementDraftPreview .lineitem>*{min-width:0;max-width:100%;overflow-wrap:anywhere}
 #procurementDraftPreview .lineitem h2{font-variant-numeric:tabular-nums}
+
+/* External handoff: a legible standalone PO preview, not an internal audit report. */
+.procurement-document{width:100%;max-width:760px;margin:0 auto;padding:clamp(18px,4vw,40px);display:grid;gap:24px;overflow-wrap:anywhere;color:#24342d;background:#fff}
+.procurement-document-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:18px;border-bottom:2px solid #245a42;padding-bottom:18px}
+.procurement-document-header h2{font-size:26px;margin:5px 0}
+.procurement-document-label{font-weight:700;color:#245a42;font-size:14px}
+.procurement-document-status{display:grid;gap:4px;font-size:14px}
+.procurement-document-status span,.procurement-document-facts dt{color:#52635a;font-size:13px;font-weight:600}
+.procurement-document-facts{margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.procurement-document-facts dd{font-weight:650;margin:4px 0 0;overflow-wrap:anywhere}
+.procurement-document-line{display:grid;gap:10px;border-top:1px solid #d5ded8;padding-top:16px}
+.procurement-document-line .procurement-document-facts{margin-top:6px}
+.procurement-document-total{border-top:1px solid #d5ded8;padding-top:14px;margin-top:8px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#245a42;font-size:18px}
+.procurement-document-note{font-size:12px;color:#52635a;line-height:1.5}
+@media(max-width:460px){.procurement-document-facts{grid-template-columns:minmax(0,1fr)}.procurement-document-total{display:grid;font-size:16px}}
+@media print{
+ body:has(#procurementDocument){background:white!important;color:#222}
+ body:has(#procurementDocument) .shell,body:has(#procurementDocument) .content,body:has(#procurementDocument) #main{
+  display:block!important;min-height:0!important;max-width:none!important;width:auto!important;padding:0!important;margin:0!important;overflow:visible!important;
+ }
+ body:has(#procurementDocument) .shell>.sidebar,body:has(#procurementDocument) .shell>.skip-link,
+ body:has(#procurementDocument) .shell>.nav-scrim,body:has(#procurementDocument) .content>.topbar,
+ body:has(#procurementDocument) #main>:not(#procurementDocument),body:has(#procurementDocument) #toast,
+ body:has(#procurementDocument) #modal{display:none!important}
+ #procurementDocument{display:block!important;width:auto!important;max-width:none!important;border:0!important;border-radius:0!important;box-shadow:none!important;padding:0!important;margin:0!important;font-size:11pt;line-height:1.4}
+ #procurementDocument>*+*{margin-top:16pt}
+ #procurementDocument .procurement-document-header,#procurementDocument .procurement-document-facts,
+ #procurementDocument .procurement-document-total{break-inside:avoid}
+ #procurementDocument .procurement-document-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #procurementDocument .procurement-document-header{border-color:#555}
+}

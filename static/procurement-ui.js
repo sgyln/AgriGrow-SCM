@@ -1,7 +1,7 @@
 "use strict";
 // Purchasing screens use the existing single-line PO and receipt contracts.
 // No simulated receipts, supplier records, line items, or ordering decisions.
-const procurementPages=["Purchase orders","Purchase order draft","Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"];
+const procurementPages=["Purchase orders","Purchase order draft","Purchase order detail","Purchase order approval","Purchase order document","Goods receipt","Receipt confirmation"];
 const procurementAllowed=()=>user&&["manager","staff"].includes(user.role);
 const procurementId=()=>Number(state.procurementId);
 const procurementNav=(next,id)=>{if(id!==undefined)state.procurementId=Number(id);page=next;return render(true)};
@@ -242,6 +242,66 @@ function procurementReceiptVerified(detail,ack,request){
  if(history.filter(r=>r.id<=row.id).reduce((n,r)=>n+r.accepted,0)!==ack.received)return false;
  return request.before.receipt_history.every(old=>{const current=byId.get(old.id);return !!current&&["accepted","rejected","lot","expiry","reason","created"].every(k=>current[k]===old[k]);});
 }
+// External supplier handoff is a manager-only read, not a PO send or mutation.
+function procurementDocumentEligible(p,id){
+ return !!user&&manager()&&Number.isSafeInteger(id)&&id>0&&procurementValidDetail(p,id)&&
+  p.history_reconciled&&["Approved","Partial","Received"].includes(p.status)&&!procurementApprovalPending(id);
+}
+function procurementDocumentScope(r){
+ return !!r&&!!user&&manager()&&r.actor===user&&r.actorId===user.id&&r.storeId===user.store_id&&
+  r.session===token&&r.id===procurementId();
+}
+function procurementDocumentCurrent(r){
+ return procurementDocumentScope(r)&&page==="Purchase order document"&&r.render===renderId&&
+  state.procurementDocument===r&&state.procurementRecord===r.record&&
+  state.procurementRecordVersion===renderId&&procurementDocumentEligible(r.record,r.id);
+}
+function procurementDocumentUnavailable(message="The current approved purchase order could not be verified. Refresh before preparing a document."){
+ return title("Purchase order document","Preview for external supplier handoff.",poBack(procurementId()))+
+  '<section class="card fields"><div class="error" role="alert">'+e(message)+'</div>'+
+  btn("Refresh document","po-document-refresh","secondary")+'</section>';
+}
+function procurementDocumentContent(p,storeLabel){
+ const id=p.id;
+ return title("Purchase order document","Review the document before printing or saving a PDF.",
+  '<div class="actions">'+poBack(id)+btn("Refresh document","po-document-refresh","secondary")+btn("Print / save PDF","po-document-print:"+id)+'</div>')+
+  '<p class="muted">Share the document with your supplier outside AgriGrow. Printing does not send the purchase order or change its status.</p>'+
+  `<article id="procurementDocument" class="card procurement-document" aria-labelledby="procurementDocumentTitle">
+  <header class="procurement-document-header"><div><p class="procurement-document-label">AgriGrow SCM</p><h2 id="procurementDocumentTitle">Purchase order</h2><strong>${e(poRef(id))}</strong></div><div class="procurement-document-status"><span>Recorded status</span><strong>${e(p.status)}</strong></div></header>
+  <dl class="procurement-document-facts"><div><dt>Ordering store</dt><dd>${e(storeLabel)}</dd></div><div><dt>Supplier</dt><dd>${e(p.supplier)}</dd></div><div><dt>Order date (PHT)</dt><dd>${e(date(p.created))}</dd></div><div><dt>Expected delivery</dt><dd>${e(p.eta)}</dd></div></dl>
+  <section class="procurement-document-line"><h3>Ordered item</h3><p><strong>${e(p.product)}</strong></p><p>SKU: ${e(p.sku)}</p>
+  <dl class="procurement-document-facts"><div><dt>Ordered quantity</dt><dd>${fmt(p.qty)}</dd></div><div><dt>Unit cost (PHP)</dt><dd>${e(procurementMoney(BigInt(p.cost)))}</dd></div></dl>
+  <div class="procurement-document-total"><strong>Total ordered cost (PHP)</strong><strong>${e(procurementOrderedCost(p))}</strong></div></section>
+  <p class="procurement-document-note">Original ordered quantity and cost, not a new order or an outstanding balance. Quantities use the listing's stock unit; the current purchase order API does not include a unit or pack label.</p>
+  </article>`;
+}
+function procurementDocumentStoreLabel(){
+ const name=typeof user.store_name==="string"?user.store_name.trim():"";
+ return (name?name+" · ":"")+"Store #"+user.store_id;
+}
+async function procurementPrintDocument(id){
+ const r=state.procurementDocument;
+ if(!r||r.id!==id||!procurementDocumentCurrent(r)||r.inFlight)throw Error("Review the current approved purchase order document first.");
+ const captured=state;
+ r.inFlight=true;
+ const button=document.querySelector('[data-act="po-document-print:'+id+'"]');
+ if(button)button.disabled=true;
+ let fresh;
+ try{fresh=await api("/purchase-orders/"+id);}catch{/* invalidate below, without exposing an upstream error */}
+ if(state!==captured||!procurementDocumentCurrent(r))return;
+ r.inFlight=false;
+ // Compare every printed value and the immutable identity. A newly updated
+ // valid record still needs explicit review, rather than a silent print.
+ const unchanged=procurementDocumentEligible(fresh,id)&&procurementPOIdentity(fresh,r.record)&&
+  ["supplier","product","sku","status"].every(k=>fresh[k]===r.record[k])&&procurementDocumentStoreLabel()===r.storeLabel;
+ if(!unchanged){
+  state.procurementDocument=null;
+  state.procurementDocumentFailure={...r,record:null,message:"The document could not be reverified or has changed. Refresh and review it before printing."};
+  await render(true);return;
+ }
+ if(button)button.disabled=false;
+ try{window.print();}catch{toast("Printing is unavailable in this browser.");}
+}
 function procurementDetailUnavailable(){
  return title("Purchase order unavailable","The selected purchase order could not be verified.",btn("Back to purchase orders","nav:Purchase orders","secondary"))+
   '<section class="card fields"><div class="procurement-detail-error error" role="alert"><strong>Purchase order unavailable</strong><p>The current purchase order or receipt history could not be loaded or verified. Retry before taking any action.</p></div><div class="actions">'+btn("Retry detail","po-detail-refresh","secondary")+'</div></section>';
@@ -249,7 +309,7 @@ function procurementDetailUnavailable(){
 function procurementDetailContent(p){
  const id=p.id,reconciled=p.history_reconciled;
  return title(poRef(id),"Purchase order details and receipt history.",`<div class="actions">${btn("Refresh detail","po-detail-refresh","secondary")}${btn("Back to purchase orders","nav:Purchase orders","secondary")}</div>`)+
-  `<div class="procurement-layout">${procurementSummary(p)}<aside class="card fields"><h2>Next steps</h2><p class="muted">${!reconciled?"Review the recorded history before taking any action.":p.status==="Draft"?"Approve this purchase order before goods can be received.":p.status==="Received"?"All ordered units have been accepted.":"Accepted goods increase on-hand stock. Rejected goods remain outstanding."}</p>${procurementApprovalNotice(p)}${procurementReceiptNotice(p)}${!reconciled?'<div class="banner" role="alert">Receipt history does not reconcile with accepted units. Contact your manager before approving or entering receipts. Any pending receipt is retained until the history can be verified.</div>':""}<div class="actions">${reconciled?poActions(p):""}${btn("View stock ledger","ledger:"+p.listing_id,"secondary")}</div></aside></div>
+  `<div class="procurement-layout">${procurementSummary(p)}<aside class="card fields"><h2>Next steps</h2><p class="muted">${!reconciled?"Review the recorded history before taking any action.":p.status==="Draft"?"Approve this purchase order before goods can be received.":p.status==="Received"?"All ordered units have been accepted.":"Accepted goods increase on-hand stock. Rejected goods remain outstanding."}</p>${procurementApprovalNotice(p)}${procurementReceiptNotice(p)}${!reconciled?'<div class="banner" role="alert">Receipt history does not reconcile with accepted units. Contact your manager before approving or entering receipts. Any pending receipt is retained until the history can be verified.</div>':""}<div class="actions">${reconciled?poActions(p):""}${page==="Purchase order detail"&&procurementDocumentEligible(p,id)?btn("View purchase order document","po-document:"+id,"secondary"):""}${btn("View stock ledger","ledger:"+p.listing_id,"secondary")}</div></aside></div>
   <section class="card fields procurement-history"><div class="sectionhead"><div><h2>Goods receipts</h2><p>Posted records from the purchase order.</p></div><div class="actions">${pill(reconciled?"Reconciled":"Unreconciled")}<span class="pill">${fmt(p.receipt_history.length)} receipts</span></div></div>${p.receipt_history.length?table(["Receipt","Posted (PHT)","Accepted","Rejected","Lot","Expiry","Notes"],p.receipt_history.map(r=>[e(procurementRef(r.id)),e(mgTime(r.created)),fmt(r.accepted),fmt(r.rejected),e(r.lot||"—"),e(r.expiry||"—"),e(r.reason||"—")])):'<div class="empty">No recorded receipts.</div>'}<p class="muted">Lot and expiry are recorded metadata; lot-level stock balances and allocation are not available.</p></section>`;
 }
 const procurementMetric=(label,count,note,filter,tone="")=>`<button type="button" class="card mg-stat procurement-shortcut ${tone}" data-act="po-list-filter:${e(filter)}" data-po-filter="${e(filter)}" aria-pressed="false"><span>${e(label)}</span><strong>${fmt(count)}</strong><small>${e(note)}</small></button>`;
@@ -278,8 +338,9 @@ async function procurementScreen(){
  if(!procurementAllowed())throw Error("Purchasing is unavailable for this role.");
  // Clear out-of-scope locks before building row actions, including staff views.
  for(const id of new Set([...Object.keys(state.procurementApprovalNotices||{}),...Object.keys(state.procurementApprovals||{})]))procurementApprovalPending(id);
- state.procurementRecord=null;
+ state.procurementRecord=null;state.procurementDocument=null;
  const captured=state, requestedUser=user, requestedPage=page, requestedRender=renderId;
+ const requestedSession=token,requestedActor=user.id,requestedStore=user.store_id;
  const current=()=>procurementSameSession(captured,requestedUser)&&page===requestedPage&&renderId===requestedRender;
  if(page==="Purchase orders"){
   state.pos=null;state.procurementListVersion=null;const rows=await api("/purchase-orders");if(!current())return null;
@@ -319,12 +380,24 @@ async function procurementScreen(){
  }
  const id=procurementId();
  if(!Number.isSafeInteger(id)||id<=0)throw Error("Select a purchase order first.");
- const selectedCurrent=()=>current()&&procurementId()===id;
+ const documentPage=page==="Purchase order document";
+ if(documentPage&&!manager())throw Error("Only managers can prepare purchase order documents.");
+ const selectedCurrent=()=>current()&&procurementId()===id&&(!documentPage||
+  (manager()&&requestedSession===token&&requestedActor===user.id&&requestedStore===user.store_id));
+ if(documentPage&&procurementDocumentScope(state.procurementDocumentFailure))
+  return procurementDocumentUnavailable(state.procurementDocumentFailure.message);
+ const unavailable=()=>documentPage?procurementDocumentUnavailable():procurementDetailUnavailable();
  let p;
- try{p=await api("/purchase-orders/"+id);}catch(err){return selectedCurrent()?procurementDetailUnavailable():null;}
+ try{p=await api("/purchase-orders/"+id);}catch(err){return selectedCurrent()?unavailable():null;}
  if(!selectedCurrent())return null;
- if(!procurementValidDetail(p,id))return procurementDetailUnavailable();
+ if(!procurementValidDetail(p,id))return unavailable();
  state.procurementRecord=p;state.procurementRecordVersion=requestedRender;
+ if(documentPage){
+  if(!procurementDocumentEligible(p,id))return procurementDocumentUnavailable("Only verified approved purchase orders without an unconfirmed approval can be prepared for external handoff.");
+  const storeLabel=procurementDocumentStoreLabel();
+  state.procurementDocument={id,record:p,actor:user,actorId:user.id,storeId:user.store_id,session:token,render:requestedRender,storeLabel,inFlight:false};
+  return procurementDocumentContent(p,storeLabel);
+ }
  if(page==="Purchase order detail"||!p.history_reconciled)return procurementDetailContent(p);
  if(page==="Purchase order approval"){
   if(procurementApprovalPending(id))return procurementDetailContent(p);
@@ -350,6 +423,17 @@ async function procurementAction(op,val){
  if(!procurementAllowed())return false;
  const id=Number(val);
  if(op==="po-detail-refresh"){if(!["Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page)||!Number.isSafeInteger(procurementId())||procurementId()<=0)throw Error("Open a purchase order to refresh.");await render(true);return true;}
+ if(op==="po-document"){
+  if(page!=="Purchase order detail"||procurementId()!==id||state.procurementRecordVersion!==renderId||
+   !procurementDocumentEligible(state.procurementRecord,id))throw Error("Review the current approved purchase order first.");
+  delete state.procurementDocumentFailure;
+  await procurementNav("Purchase order document",id);return true;
+ }
+ if(op==="po-document-refresh"){
+  if(!manager()||page!=="Purchase order document"||!Number.isSafeInteger(procurementId())||procurementId()<=0)throw Error("Open a purchase order document to refresh.");
+  delete state.procurementDocumentFailure;await render(true);return true;
+ }
+ if(op==="po-document-print"){await procurementPrintDocument(id);return true;}
  if(op==="po-draft-refresh"){
   if(!manager()||page!=="Purchase order draft")return false;
   const recovery=procurementDraftRecovery();if(recovery)recovery.refreshRender=renderId+1;
