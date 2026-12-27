@@ -45,11 +45,11 @@ const biReportMatches=(r,f)=>biSameFilters(r,f)&&r.store_id===(f.store_id??null)
 const biReportReady=()=>page==="Reports"&&["manager","admin"].includes(user?.role)&&state.biReportVersion===renderId&&!!state.report&&biReportMatches(state.report,state.filters);
 // One request at a time even across section/filter changes in the same session.
 // A response for an obsolete report must finish (without downloading) before
-// either export control can start another request.
+// another export control can start another request.
 const biExportBusy=()=>!!state.biExportRequest;
 const biExportNote="CSV exports use applied filters, not unsubmitted edits, and fetch current server data.";
 function biSetExportBusy(busy){
- for(const op of ["export","bi-movements-export","bi-orders-export","bi-procurement-export"]){
+ for(const op of ["export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"]){
   const button=document.querySelector('[data-act="'+op+'"]');
   if(button)button.disabled=busy;
  }
@@ -148,6 +148,7 @@ function biScopedExportReady(section,r=state.report){
 }
 function biOrderExportReady(r=state.report){return biScopedExportReady("orders",r);}
 function biProcurementExportReady(r=state.report){return biScopedExportReady("purchasing",r);}
+function biInventoryExportReady(r=state.report){return biScopedExportReady("inventory",r);}
 function biOrderPanel(r,compact=false){
  const orders=biArray(r.orders), total=biSum(orders,"count");
  const queue=!compact&&biActions()?btn("Open order queue","nav:Orders","secondary"):"";
@@ -173,6 +174,9 @@ function biInventoryCategories(items){
 function biInventoryPanel(r,compact=false){
  const items=biArray(r.inventory), low=items.filter(x=>Number(x.available)<=Number(x.threshold)), out=items.filter(x=>Number(x.available)<=0);
  const scopeNote="Active listings at the time of refresh, not a historical stock balance.";
+ const queue=biActions()?btn("Open inventory","nav:Inventory","secondary"):"";
+ const exportButton=!compact&&biInventoryExportReady(r)?'<button type="button" class="secondary" data-act="bi-inventory-export" '+(biExportBusy()?"disabled":"")+'>Export inventory CSV</button>':"";
+ const actions=queue||exportButton?'<div class="actions">'+queue+exportButton+'</div>':"";
  const rows=user.role==="admin"?biInventoryCategories(items):[...items].sort((a,b)=>Number(a.available> a.threshold)-Number(b.available> b.threshold)||a.name.localeCompare(b.name));
  let content;
  if(!items.length)content=biEmpty("No active listings in scope","There is no current active-listing inventory for this category and store scope.");
@@ -184,10 +188,11 @@ function biInventoryPanel(r,compact=false){
   content=`<div class="bi-table-filter"><label class="field">Find product<input type="search" id="biInventorySearch" placeholder="Search product or unit"></label><label class="field">Stock status<select id="biStockFilter"><option value="all">All stock positions</option><option value="risk">At/below threshold</option><option value="out">Out of stock</option><option value="healthy">Above threshold</option></select></label></div><p id="biInventoryResult" class="bi-note" role="status">${fmt(rows.length)} matching listings</p><div id="biInventoryRows">${biInventoryTable(rows)}</div>`;
  }
  return `<section class="card">
-  ${biHead(compact?"Stock risks":"Inventory position",scopeNote,biActions()?btn("Open inventory","nav:Inventory","secondary"):"")}
+  ${biHead(compact?"Stock risks":"Inventory position",scopeNote,actions)}
   <div class="bi-mini-metrics"><div><span>Active listings</span><strong>${fmt(items.length)}</strong></div><div><span>At/below threshold</span><strong>${fmt(low.length)}</strong></div><div><span>Out of stock</span><strong>${fmt(out.length)}</strong></div></div>
   ${content}
   <p class="bi-note">Low stock includes out-of-stock listings. Date filters do not affect current inventory. Quantities are shown in their recorded units.${user.role==="admin"?" Platform view groups listing counts by category.":""}</p>
+  ${exportButton?'<p class="bi-note">Inventory CSV uses the applied category and store scope and fresh current stock, not a historical balance. '+(user.role==="admin"?"Platform CSV contains category-level listing counts only.":"Local product search and stock-status refinements are not exported.")+'</p>':""}
  </section>`;
 }
 function biInventoryTable(rows){
@@ -420,13 +425,14 @@ function biSwitchTab(val){
 }
 async function biExport(kind="sales"){
  if(!biReportReady())throw Error("Open a current authorized report before exporting.");
- if(!["sales","movements","orders","procurement"].includes(kind))throw Error("Unknown CSV export.");
+ if(!["sales","movements","orders","procurement","inventory"].includes(kind))throw Error("Unknown CSV export.");
  if(biExportBusy())return;
  if(kind==="movements"&&biMovementRows(state.report)===null)throw Error("Refresh a report with valid movement data before exporting.");
  if(kind==="orders"&&!biOrderExportReady())throw Error("Open the current verified Orders report before exporting.");
  if(kind==="procurement"&&!biProcurementExportReady())throw Error("Open the current verified Purchasing report before exporting.");
- const section={orders:"orders",procurement:"purchasing"}[kind];
- const label={sales:"Sales",movements:"Movements",orders:"Orders",procurement:"Procurement"}[kind],path="/api/v1/reports/export"+(kind==="sales"?"":"/"+kind);
+ if(kind==="inventory"&&!biInventoryExportReady())throw Error("Open the current verified Inventory report before exporting.");
+ const section={orders:"orders",procurement:"purchasing",inventory:"inventory"}[kind];
+ const label={sales:"Sales",movements:"Movements",orders:"Orders",procurement:"Procurement",inventory:"Inventory"}[kind],path="/api/v1/reports/export"+(kind==="sales"?"":"/"+kind);
  const filename="agrigrow-"+kind+".csv";
  const captured=state,requestToken=token,report=state.report,version=renderId,filters={...state.filters};
  const identity=biReportIdentity(),sectionVersion=state.biSectionVersion;
@@ -459,9 +465,9 @@ async function biExport(kind="sales"){
  }
 }
 async function biAction(op,val,other){
- if(!["bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export","bi-procurement-export"].includes(op))return false;
+ if(!["bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
- if(["export","bi-movements-export","bi-orders-export","bi-procurement-export"].includes(op)){await biExport(op==="export"?"sales":op==="bi-orders-export"?"orders":op==="bi-procurement-export"?"procurement":"movements");return true;}
+ if(["export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"].includes(op)){await biExport(op==="export"?"sales":op==="bi-orders-export"?"orders":op==="bi-procurement-export"?"procurement":op==="bi-inventory-export"?"inventory":"movements");return true;}
  if(op==="bi-open"||op==="bi-tab"){
   if(!biTabs.some(([id])=>id===val))throw Error("Unknown report section.");
   if(page==="Reports"&&biSwitchTab(val))return true;
