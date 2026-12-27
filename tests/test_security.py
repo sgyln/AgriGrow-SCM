@@ -674,6 +674,108 @@ class SecurityRegressions(unittest.TestCase):
             for invalid_range in ({"start": "2044-07-04"}, {"end": "2044-02-30"}, {"start": "2044-W26-5"}):
                 self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
+    def test_inventory_snapshot_csv_is_scoped_current_and_text_safe(self):
+        # The report and CSV share their active-listing population. Snapshot
+        # quantities must not depend on UTC date filters, and admins must not
+        # receive individual listing names, quantities, SKUs or prices.
+        category, formula_category = "QA inventory snapshot", '+QA inventory, "formula"'
+        formula_name, formula_unit = '=QA inventory, "formula"', "@QA unit"
+        manager_header = ["Product","Category","Unit","On hand","Reserved","Available","Threshold","Stock status"]
+        admin_header = ["Category","Active listings","At/below threshold","Out of stock"]
+        path = "/reports/export/inventory"
+        fixture_listings, fixture_stores = [], []
+        def cleanup():
+            with app.db(True) as c:
+                for lid in fixture_listings:
+                    c.execute("DELETE FROM listings WHERE id=?", (lid,))
+                for sid in fixture_stores:
+                    c.execute("DELETE FROM stores WHERE id=?", (sid,))
+        self.addCleanup(cleanup)
+        with app.db(True) as c:
+            retired = app.insert_id(c,"INSERT INTO stores(name,location,active) VALUES(?,?,0)",("QA retired inventory","Synthetic"))
+            fixture_stores.append(retired)
+            def listing(sid,sku,name,on_hand,reserved,threshold,unit="bag",group=category,active=1):
+                lid=app.insert_id(c,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,reserved,threshold,active) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                  (sid,sku,name,group,unit,987654321,on_hand,reserved,threshold,active))
+                fixture_listings.append(lid)
+                return lid
+            out = listing(1,"QA-INV-OUT","A reserved completely",7,7,0)
+            low = listing(1,"QA-INV-LOW",'B low, "quoted"',12,4,8,"piece")
+            healthy = listing(1,"QA-INV-GOOD","C healthy",9,2,4,"pack")
+            listing(1,"QA-INV-HIDDEN","Inactive private name",100,0,5,active=0)
+            foreign = listing(2,"QA-INV-OTHER","Other private name",5,0,2,"piece")
+            old = listing(retired,"QA-INV-RETIRED","Retired private name",6,6,1)
+            formula = listing(1,"QA-INV-FORMULA",formula_name,4,1,1,formula_unit,formula_category)
+            listing(1,"QA-INV-BLANK","QA uncategorized",1,0,1,group="")
+        filters = {"start":"2046-04-11","end":"2046-04-11","category":category}
+        def expect_csv(role,query,header,expected,ids=None):
+            report=self.get("/reports",role,params=query)
+            self.assertEqual(report.status_code,200,report.text)
+            if ids is not None:
+                self.assertEqual({x["id"] for x in report.json()["inventory"]},set(ids))
+            response=self.get(path,role,params=query)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertIn("text/csv",response.headers["content-type"])
+            self.assertIn("agrigrow-inventory.csv",response.headers["content-disposition"])
+            self.assertEqual(response.headers.get("cache-control"),"no-store")
+            self.assertEqual(list(csv.reader(io.StringIO(response.text))),[header]+expected)
+            for private in ("987654321","QA-INV-","Inactive private name"):
+                self.assertNotIn(private,response.text)
+            return report.json(),response.text
+        own_rows=[["A reserved completely",category,"bag","7","7","0","0","Out of stock"],
+                  ['B low, "quoted"',category,"piece","12","4","8","8","Low stock"],
+                  ["C healthy",category,"pack","9","2","7","4","In stock"]]
+        own_report, own_csv = expect_csv("manager",filters,manager_header,own_rows,[out,low,healthy])
+        self.assertEqual(own_report["low_stock"],2)
+        by_id={x["id"]:x for x in own_report["inventory"]}
+        for row,lid in zip(own_rows,[out,low,healthy]):
+            self.assertEqual([str(by_id[lid][k]) for k in ("on_hand","reserved","available","threshold")],row[3:7])
+        late_report,late_csv=expect_csv("manager",{**filters,"start":"2090-01-01","end":"2090-01-02"},manager_header,own_rows,[out,low,healthy])
+        self.assertEqual(late_csv,own_csv)
+        self.assertEqual(own_report["inventory"],late_report["inventory"])
+        expect_csv("manager2",filters,manager_header,[["Other private name",category,"piece","5","0","5","2","In stock"]],[foreign])
+        for sid,ids,expected in ((1,[out,low,healthy],[category,"3","2","1"]),
+                                 (2,[foreign],[category,"1","0","0"]),
+                                 (retired,[old],[category,"1","1","1"]),
+                                 (None,[out,low,healthy,foreign,old],[category,"5","3","2"])):
+            query = {**filters,"store_id":sid} if sid is not None else filters
+            result,content=expect_csv("admin",query,admin_header,[expected],ids)
+            self.assertEqual(result["low_stock"],int(expected[2]))
+            for private in ("A reserved completely","B low","C healthy","Other private name","Retired private name","bag","piece","pack"):
+                self.assertNotIn(private,content)
+        expect_csv("manager",{**filters,"category":formula_category},manager_header,
+                   [["'"+formula_name,"'"+formula_category,"'"+formula_unit,"4","1","3","1","In stock"]],[formula])
+        expect_csv("admin",{**filters,"category":formula_category},admin_header,
+                   [["'"+formula_category,"1","0","0"]],[formula])
+        for role,header in (("manager",manager_header),("admin",admin_header)):
+            expect_csv(role,{**filters,"category":"No such inventory snapshot category"},header,[],[])
+        # Verify fallback and ordering of multiple administrator categories.
+        # Other fixture categories may exist, so reconcile against report rows.
+        query={**filters,"category":"","store_id":1}
+        report=self.get("/reports","admin",params=query).json()
+        expected={}
+        for x in report["inventory"]:
+            counts=expected.setdefault(x["category"] or "Uncategorized",[0,0,0])
+            counts[0]+=1
+            counts[1]+=int(x["available"]<=x["threshold"])
+            counts[2]+=int(x["available"]<=0)
+        self.assertIn("Uncategorized",expected)
+        sanitized=[[("'"+name if name==formula_category else name),*map(str,counts)]
+                   for name,counts in sorted(expected.items(),key=lambda item:(-item[1][1],item[0].casefold(),item[0]))]
+        expect_csv("admin",query,admin_header,sanitized)
+        self.assertEqual(self.get(path,None,params=filters).status_code,401)
+        for role in ("farmer","farmer2","staff"):
+            self.assertEqual(self.get(path,role,params=filters).status_code,403)
+        for role in ("manager","manager2"):
+            for sid in (1,2,retired):
+                self.assertEqual(self.get(path,role,params={**filters,"store_id":sid}).status_code,403)
+        self.assertEqual(self.get(path,"admin",params={**filters,"store_id":999999}).status_code,404)
+        for invalid in ("","0","-1","+1","01","1.5","1 OR 1=1",str(2**31)):
+            self.assertEqual(self.get(path,"admin",params={**filters,"store_id":invalid}).status_code,422)
+        self.assertEqual(self.get(path,"admin",params=[*filters.items(),("store_id",1),("store_id",2)]).status_code,422)
+        for invalid_range in ({"start":"2046-04-12"},{"end":"2046-02-30"},{"start":"2046-W15-3"}):
+            self.assertEqual(self.get(path,"admin",params={**filters,**invalid_range}).status_code,422)
+
     def test_audit_history_pages_filters_and_detail_are_scoped(self):
         # Synthetic audit records in the temporary DB only. More than 300
         # records exercise history that the backward-compatible list omits.

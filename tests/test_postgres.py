@@ -549,6 +549,81 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(endpoint,headers=ah,params=[*po_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
                     for invalid_range in ({"start":"2044-07-04"},{"end":"2044-02-30"},{"start":"2044-W26-5"}):
                         self.assertEqual(client.get(endpoint,headers=ah,params={**po_filters,**invalid_range}).status_code,422)
+                # Current inventory CSV shares active-listing scope with BI;
+                # validate manager detail versus admin aggregates under the
+                # same restricted runtime role. No new database grants.
+                inventory_category,formula_group="CI inventory snapshot",'+CI inventory, "formula"'
+                formula_name,formula_unit='=CI inventory, "formula"',"@CI inventory unit"
+                manager_header=["Product","Category","Unit","On hand","Reserved","Available","Threshold","Stock status"]
+                admin_header=["Category","Active listings","At/below threshold","Out of stock"]
+                inventory_path="/api/v1/reports/export/inventory"
+                with transaction(app.DB,True) as db:
+                    def inventory_listing(sid,sku,name,on_hand,reserved,threshold,unit="bag",group=inventory_category,active=1):
+                        return app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,reserved,threshold,active) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                             (sid,sku,name,group,unit,987654321,on_hand,reserved,threshold,active))
+                    out=inventory_listing(store,"CI-INV-OUT","A reserved completely",7,7,0)
+                    low=inventory_listing(store,"CI-INV-LOW",'B low, "quoted"',12,4,8,"piece")
+                    healthy=inventory_listing(store,"CI-INV-GOOD","C healthy",9,2,4,"pack")
+                    inventory_listing(store,"CI-INV-HIDDEN","Inactive private name",100,0,5,active=0)
+                    foreign=inventory_listing(report_stores[1],"CI-INV-OTHER","Other private name",5,0,2,"piece")
+                    old=inventory_listing(report_stores[0],"CI-INV-RETIRED","Retired private name",6,6,1)
+                    formula=inventory_listing(store,"CI-INV-FORMULA",formula_name,4,1,1,formula_unit,formula_group)
+                inventory_filters={"start":"2046-04-11","end":"2046-04-11","category":inventory_category}
+                own_inventory=[["A reserved completely",inventory_category,"bag","7","7","0","0","Out of stock"],
+                               ['B low, "quoted"',inventory_category,"piece","12","4","8","8","Low stock"],
+                               ["C healthy",inventory_category,"pack","9","2","7","4","In stock"]]
+                def assert_inventory_export(headers,query,csv_header,expected,ids):
+                    r=client.get("/api/v1/reports",headers=headers,params=query)
+                    self.assertEqual(r.status_code,200,r.text)
+                    report=r.json()
+                    self.assertEqual({x["id"] for x in report["inventory"]},set(ids))
+                    exported=client.get(inventory_path,headers=headers,params=query)
+                    self.assertEqual(exported.status_code,200,exported.text)
+                    self.assertIn("text/csv",exported.headers["content-type"])
+                    self.assertIn("agrigrow-inventory.csv",exported.headers["content-disposition"])
+                    self.assertEqual(exported.headers.get("cache-control"),"no-store")
+                    self.assertEqual(list(csv.reader(io.StringIO(exported.text))),[csv_header]+expected)
+                    for private in ("987654321","CI-INV-","Inactive private name"):
+                        self.assertNotIn(private,exported.text)
+                    return report,exported.text
+                own_snapshot,own_csv=assert_inventory_export(active_mh,inventory_filters,manager_header,own_inventory,[out,low,healthy])
+                self.assertEqual(own_snapshot["low_stock"],2)
+                snapshot_by_id={x["id"]:x for x in own_snapshot["inventory"]}
+                for row,lid in zip(own_inventory,[out,low,healthy]):
+                    self.assertEqual([str(snapshot_by_id[lid][k]) for k in ("on_hand","reserved","available","threshold")],row[3:7])
+                later_snapshot,later_csv=assert_inventory_export(active_mh,{**inventory_filters,"start":"2090-01-01","end":"2090-01-02"},
+                                                                  manager_header,own_inventory,[out,low,healthy])
+                self.assertEqual(later_csv,own_csv)
+                self.assertEqual({x["id"]:x for x in later_snapshot["inventory"]},snapshot_by_id)
+                assert_inventory_export(mh2,inventory_filters,manager_header,
+                                        [["Other private name",inventory_category,"piece","5","0","5","2","In stock"]],[foreign])
+                for sid,ids,expected in ((store,[out,low,healthy],[inventory_category,"3","2","1"]),
+                                         (report_stores[1],[foreign],[inventory_category,"1","0","0"]),
+                                         (report_stores[0],[old],[inventory_category,"1","1","1"]),
+                                         (None,[out,low,healthy,foreign,old],[inventory_category,"5","3","2"])):
+                    query={**inventory_filters,"store_id":sid} if sid is not None else inventory_filters
+                    snapshot,content=assert_inventory_export(ah,query,admin_header,[expected],ids)
+                    self.assertEqual(snapshot["low_stock"],int(expected[2]))
+                    for private in ("A reserved completely","B low","C healthy","Other private name","Retired private name","bag","piece","pack"):
+                        self.assertNotIn(private,content)
+                assert_inventory_export(active_mh,{**inventory_filters,"category":formula_group},manager_header,
+                                        [["'"+formula_name,"'"+formula_group,"'"+formula_unit,"4","1","3","1","In stock"]],[formula])
+                assert_inventory_export(ah,{**inventory_filters,"category":formula_group},admin_header,
+                                        [["'"+formula_group,"1","0","0"]],[formula])
+                for headers,csv_header in ((active_mh,manager_header),(ah,admin_header)):
+                    assert_inventory_export(headers,{**inventory_filters,"category":"No such inventory snapshot category"},csv_header,[],[])
+                self.assertEqual(client.get(inventory_path,params=inventory_filters).status_code,401)
+                for headers in (fh,sh):
+                    self.assertEqual(client.get(inventory_path,headers=headers,params=inventory_filters).status_code,403)
+                for headers in (active_mh,mh2):
+                    for sid in (store,report_stores[0],report_stores[1]):
+                        self.assertEqual(client.get(inventory_path,headers=headers,params={**inventory_filters,"store_id":sid}).status_code,403)
+                self.assertEqual(client.get(inventory_path,headers=ah,params={**inventory_filters,"store_id":999999}).status_code,404)
+                for invalid in ("","0","-1","+1","01","1.5","1 OR 1=1",str(2**31)):
+                    self.assertEqual(client.get(inventory_path,headers=ah,params={**inventory_filters,"store_id":invalid}).status_code,422)
+                self.assertEqual(client.get(inventory_path,headers=ah,params=[*inventory_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
+                for invalid_range in ({"start":"2046-04-12"},{"end":"2046-02-30"},{"start":"2046-W15-3"}):
+                    self.assertEqual(client.get(inventory_path,headers=ah,params={**inventory_filters,**invalid_range}).status_code,422)
                 # Audit paging/filtering uses only SELECT on the same audit
                 # table from the restricted runtime role. Seed a sizeable set
                 # through its preexisting INSERT grant (disposable DB only).

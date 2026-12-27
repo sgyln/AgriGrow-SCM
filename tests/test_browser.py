@@ -5253,6 +5253,221 @@ class BrowserAcceptance(unittest.TestCase):
         verify(manager, manager_expected)
         self.assertEqual(len(downloads), 1, "Only the deliberate fresh procurement CSV was downloaded")
 
+    def test_bi_inventory_csv_applied_snapshot_and_recovery(self):
+        """S22/A05: current stock export reconciles with authorized inventory, by role."""
+        manager = self.start_role("manager", 1024)
+        admin = self.start_role("admin", 390)
+        staff = self.start_role("staff", 768)
+        farmer = self.start_role("farmer", 360)
+        prefix = "QA-INV-CSV-" + secrets.token_hex(4)
+        category, other = prefix + " category", prefix + " unshared"
+        day, next_day = "2097-05-21", "2098-06-22"
+        fixtures = []
+
+        def clean():
+            with sqlite3.connect(self.fixture_db) as db:
+                for lid in fixtures:
+                    db.execute("DELETE FROM listings WHERE id=?", (lid,))
+        self.addCleanup(clean)
+        with sqlite3.connect(self.fixture_db) as db:
+            def listing(store, label, group, unit, stock, reserved, threshold, active=1):
+                lid = db.execute(
+                    "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand,reserved,threshold,active) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (store, prefix + "-" + label, prefix + " " + label, group,
+                     unit, 123456, stock, reserved, threshold, active),
+                ).lastrowid
+                fixtures.append(lid)
+            listing(1, "empty", category, "kg", 4, 4, 1)
+            listing(1, 'low, "pack"', category, "pack", 8, 5, 3)
+            listing(1, "healthy", category, "bag", 8, 1, 3)
+            listing(1, "inactive", category, "piece", 0, 0, 1, 0)
+            listing(1, "other", other, "box", 1, 0, 0)
+            listing(2, "second", category, "piece", 9, 0, 1)
+            listing(2, "inactive second", category, "kg", 3, 3, 1, 0)
+
+        manager_rows = [
+            [prefix + " empty", category, "kg", "4", "4", "0", "1", "Out of stock"],
+            [prefix + ' low, "pack"', category, "pack", "8", "5", "3", "3", "Low stock"],
+            [prefix + " healthy", category, "bag", "8", "1", "7", "3", "In stock"],
+        ]
+        aggregate, second = [[category, "4", "2", "1"]], [[category, "1", "0", "0"]]
+        manager_header = ["Product", "Category", "Unit", "On hand", "Reserved",
+                          "Available", "Threshold", "Stock status"]
+        admin_header = ["Category", "Active listings", "At/below threshold", "Out of stock"]
+        endpoint = "/api/v1/reports/export/inventory"
+        pattern = "**" + endpoint + "?*"
+
+        def button(page):
+            return page.get_by_role("button", name="Export inventory CSV", exact=True)
+
+        def headers(page):
+            return {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
+
+        def tab(page, label="Inventory"):
+            control = page.get_by_role("group", name="Report sections").get_by_role(
+                "button", name=label, exact=True)
+            control.click()
+            self.expect(control).to_have_attribute("aria-pressed", "true")
+            self.no_page_overflow(page)
+
+        def apply(page, group=category, store=None, current_day=day):
+            page.locator('#biReportFilters input[name="start"]').fill(current_day)
+            page.locator('#biReportFilters input[name="end"]').fill(current_day)
+            page.locator('#biReportFilters select[name="category"]').select_option(value=group)
+            if store is not None:
+                page.locator('#biReportFilters select[name="store_id"]').select_option(value=store)
+            page.get_by_role("button", name="Apply filters", exact=True).click()
+            self.ready(page, "Business intelligence")
+            self.expect(page.locator(".bi-scope-bar")).to_contain_text(current_day + " – " + current_day)
+            self.expect(page.locator(".bi-scope-bar")).to_contain_text(group)
+
+        def verify_table(page, expected):
+            panel = page.locator("#biBreakdown")
+            self.expect(panel).to_contain_text("Date filters do not affect current inventory")
+            if expected:
+                self.expect(panel.locator("table")).to_be_visible()
+                self.assertEqual(sorted(row.locator("td").all_inner_texts()
+                                        for row in panel.locator("tbody tr").all()), sorted(expected))
+            else:
+                self.expect(panel).to_contain_text("No active listings in scope")
+
+        def download(page, header, expected, group=category, store=None, current_day=day):
+            params = {"start": current_day, "end": current_day, "category": group}
+            if store is not None:
+                params["store_id"] = str(store)
+            response = page.request.get(self.url + "/api/v1/reports",
+                                        headers=headers(page), params=params)
+            self.assertEqual(response.status, 200)
+            inventory = response.json()["inventory"]
+            if header == manager_header:
+                source_rows = [[x["name"], x["category"], x["unit"], str(x["on_hand"]),
+                                str(x["reserved"]), str(x["available"]), str(x["threshold"]),
+                                "Out of stock" if x["available"] == 0 else
+                                "Low stock" if x["available"] <= x["threshold"] else "In stock"]
+                               for x in inventory]
+            else:
+                groups = {}
+                for x in inventory:
+                    counts = groups.setdefault(x["category"] or "Uncategorized", [0, 0, 0])
+                    counts[0] += 1
+                    counts[1] += int(x["available"] <= x["threshold"])
+                    counts[2] += int(x["available"] == 0)
+                source_rows = [[name, *map(str, counts)] for name, counts in groups.items()]
+            self.assertEqual(sorted(source_rows), sorted(expected))
+            self.expect(button(page)).to_be_enabled()
+            with page.expect_request(pattern) as sent, page.expect_download() as info:
+                button(page).click()
+            self.assertEqual(sent.value.method, "GET")
+            self.assertEqual(parse_qs(urlsplit(sent.value.url).query), {k: [v] for k, v in params.items()})
+            result = info.value
+            self.assertEqual(result.suggested_filename, "agrigrow-inventory.csv")
+            with open(result.path(), newline="", encoding="utf-8") as source:
+                rows = list(csv.reader(source))
+            self.assertEqual(rows[0], header)
+            self.assertEqual(sorted(rows[1:]), sorted(expected))
+            self.expect(page.locator("#biExportStatus")).to_contain_text("Inventory CSV download requested")
+
+        self.assertEqual(manager.request.get(self.url + endpoint).status, 401)
+        for page, suffix in ((staff, ""), (farmer, ""), (manager, "?store_id=2")):
+            self.assertEqual(page.request.get(self.url + endpoint + suffix, headers=headers(page)).status, 403)
+        for page in (manager, admin, staff, farmer):
+            self.expect(button(page)).to_have_count(0)
+        self.expect(staff.locator('#sidebar [data-act="nav:Reports"]')).to_have_count(0)
+        self.expect(farmer.locator('[data-act="nav:Reports"]')).to_have_count(0)
+
+        self.go(manager, "Reports", 1024)
+        apply(manager)
+        self.expect(button(manager)).to_have_count(0)
+        tab(manager)
+        verify_table(manager, manager_rows)
+        self.expect(manager.get_by_role("button", name="Open inventory", exact=True)).to_be_visible()
+        self.expect(manager.locator('#biReportFilters select[name="store_id"]')).to_have_count(0)
+        self.expect(manager.locator("#biBreakdown")).to_contain_text("Local product search and stock-status refinements are not exported.")
+        # Local refinements and unapplied form edits do not change export scope.
+        manager.locator("#biInventorySearch").fill("empty")
+        manager.locator("#biStockFilter").select_option(value="out")
+        self.expect(manager.locator("#biInventoryResult")).to_have_text("1 matching listings")
+        manager.locator('#biReportFilters input[name="start"]').fill(next_day)
+        manager.locator('#biReportFilters input[name="end"]').fill(next_day)
+        manager.locator('#biReportFilters select[name="category"]').select_option(value=other)
+        download(manager, manager_header, manager_rows)
+        self.expect(manager.locator("#biInventoryResult")).to_have_text("1 matching listings")
+        self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value(other)
+        self.expect(manager.locator('#biReportFilters input[name="start"]')).to_have_value(next_day)
+        apply(manager, current_day=next_day)
+        verify_table(manager, manager_rows)
+        download(manager, manager_header, manager_rows, current_day=next_day)
+
+        self.go(admin, "Reports", 390)
+        apply(admin)
+        tab(admin)
+        verify_table(admin, aggregate)
+        self.expect(admin.locator("#biBreakdown")).to_contain_text("Platform CSV contains category-level listing counts only.")
+        self.expect(admin.get_by_role("button", name="Open inventory", exact=True)).to_have_count(0)
+        self.expect(admin.locator("#biInventorySearch")).to_have_count(0)
+        self.expect(admin.locator(".bi-scope-bar")).to_contain_text("All stores (aggregate)")
+        store_selector = admin.locator('#biReportFilters select[name="store_id"]')
+        store_selector.select_option(value="2")
+        download(admin, admin_header, aggregate)
+        self.expect(store_selector).to_have_value("2")
+        admin.get_by_role("button", name="Apply filters", exact=True).click()
+        self.ready(admin, "Business intelligence")
+        self.expect(admin.locator(".bi-scope-bar")).not_to_contain_text("All stores (aggregate)")
+        verify_table(admin, second)
+        download(admin, admin_header, second, store=2)
+        apply(admin, group=other, store="2")
+        verify_table(admin, [])
+        download(admin, admin_header, [], group=other, store=2)
+
+        downloads = []
+        manager.on("download", lambda result: downloads.append(result))
+
+        def failed(route):
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic export failure"}')
+
+        def non_csv(route):
+            route.fulfill(status=200, content_type="application/json", body='{"unexpected":"Not CSV"}')
+
+        for handler, message in ((failed, "CSV export failed"), (non_csv, "No file was downloaded")):
+            manager.route(pattern, handler)
+            try:
+                button(manager).click()
+                self.expect(manager.locator("#biExportStatus")).to_contain_text(message)
+                self.expect(button(manager)).to_be_enabled()
+                self.assertEqual(downloads, [])
+            finally:
+                manager.unroute(pattern, handler)
+
+        pending = []
+        def hold(route):
+            pending.append(route)
+
+        manager.route(pattern, hold)
+        try:
+            with manager.expect_request(pattern):
+                button(manager).click()
+            self.expect(button(manager)).to_be_disabled()
+            sales = manager.get_by_role("button", name="Export sales CSV", exact=True)
+            self.expect(sales).to_be_disabled()
+            tab(manager, "Purchasing")
+            self.expect(manager.get_by_role("button", name="Export procurement CSV", exact=True)).to_be_disabled()
+            self.expect(button(manager)).to_have_count(0)
+            tab(manager)
+            self.expect(button(manager)).to_be_disabled()
+            self.assertEqual(len(pending), 1)
+            pending.pop().continue_()
+            self.expect(button(manager)).to_be_enabled()
+            self.expect(sales).to_be_enabled()
+            self.expect(manager.locator("#biExportStatus")).not_to_contain_text("download requested")
+            self.assertEqual(downloads, [])
+        finally:
+            for route in pending:
+                route.abort()
+            manager.unroute(pattern, hold)
+        download(manager, manager_header, manager_rows, current_day=next_day)
+        self.assertEqual(len(downloads), 1, "Only the deliberate fresh inventory CSV was downloaded")
+
     def test_bi_scoped_report_and_csv_reconciliation(self):
         manager = self.start_role("manager", 1024)
         admin = self.start_role("admin", 390)

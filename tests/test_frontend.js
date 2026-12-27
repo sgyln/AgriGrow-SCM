@@ -133,7 +133,7 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdMe){fixture.holdMe=false;return await new Promise(resolve=>fixture.releaseMe=()=>resolve(result));}
    return result;
   }
-  if(["/reports/export","/reports/export/movements","/reports/export/orders","/reports/export/procurement"].includes(endpoint)){
+  if(["/reports/export","/reports/export/movements","/reports/export/orders","/reports/export/procurement","/reports/export/inventory"].includes(endpoint)){
    const status=fixture.csvStatus??200;
    const result={ok:status>=200&&status<300,status,headers:{get:()=>fixture.invalidCsv?"application/json":"text/csv; charset=utf-8"},blob:async()=>{
     if(fixture.holdExportBlob){fixture.holdExportBlob=false;return await new Promise(resolve=>fixture.releaseExportBlob=()=>resolve({fixture:true}));}
@@ -2119,6 +2119,210 @@ test("procurement CSV requires the same verified Purchasing view identity, repor
   h.run('state.biTab="purchasing"');await h.render("Reports");
   h.fixture.csvStatus=401;h.fixture.holdExport=true;
   const pending=h.run('biExport("procurement")');pending.catch(()=>{});
+  await new Promise(setImmediate);
+  try{
+   assert.equal(typeof h.fixture.releaseExport,"function",label);
+   h.run(mutate);
+  }finally{
+   h.fixture.releaseExport?.();
+   await pending;
+  }
+  assert.equal(h.run("!!user&&!!token"),true,label);
+  assert.deepEqual(h.downloads,[],label);
+  assert.equal(h.run("biExportBusy()"),false,label);
+ }
+});
+
+
+test("inventory CSV exports the current applied scope for managers and platform administrators, not local table refinements",async()=>{
+ const manager=await harness("manager");
+ assert.doesNotMatch(await manager.render("Overview"),/Export inventory CSV/);
+ // The reporting date window contains no transactions; active stock is still
+ // current and independent of the window. Managers cannot select a store.
+ manager.run('state.biRequestedFilters={start:"2026-01-01",end:"2026-01-31",category:"Seeds",store_id:2}');
+ assert.doesNotMatch(await manager.render("Reports"),/Export inventory CSV/);
+ await assert.rejects(manager.run('biExport("inventory")'),/current verified Inventory report/i);
+ for(const section of ["orders","purchasing","movements"]){
+  await manager.action("bi-tab:"+section);
+  assert.doesNotMatch(manager.run('document.querySelector("#biBreakdown").innerHTML'),/Export inventory CSV/);
+ }
+ await manager.action("bi-tab:inventory");
+ const own=manager.run('document.querySelector("#biBreakdown").innerHTML');
+ assert.match(own,/data-act="bi-inventory-export"[^>]*>Export inventory CSV/);
+ assert.match(own,/Open inventory/);
+ assert.match(own,/Rice &lt;unsafe&gt;/);
+ assert.match(own,/Date filters do not affect current inventory/i);
+ assert.match(own,/Local product search and stock-status refinements are not exported\./);
+ assert.match(own,/fresh current stock, not a historical balance\./);
+ // The visible table is narrowed to zero rows by its local search/status;
+ // changing unapplied report fields must also leave the server scope intact.
+ manager.run('document.querySelector("#biInventorySearch").value="absent";document.querySelector("#biStockFilter").value="healthy";document.querySelector("#biInventorySearch").oninput();document.querySelector("#biReportFilters [name=category]").value="Tools";document.querySelector("#biReportFilters [name=start]").value="2027-01-01"');
+ assert.match(manager.run('document.querySelector("#biInventoryResult").textContent'),/^0 matching listings$/);
+ await manager.action("bi-inventory-export");
+ const ownCall=manager.requests.filter(r=>r.endpoint.startsWith("/reports/export"));
+ assert.equal(ownCall.length,1);
+ assert.equal(ownCall[0].endpoint,"/reports/export/inventory");
+ assert.equal(ownCall[0].method,"GET");
+ assert.equal(ownCall[0].headers.Authorization,"Bearer test-only");
+ assert.deepEqual(ownCall[0].query,{start:"2026-01-01",end:"2026-01-31",category:"Seeds"});
+ assert.deepEqual(manager.downloads,["agrigrow-inventory.csv"]);
+ assert.match(manager.run('document.querySelector("#biExportStatus").textContent'),/Inventory CSV download requested/);
+
+ const admin=await harness("admin");
+ admin.fixture.stores=[store,{id:2,name:"Historical store",location:"QA",active:0}];
+ assert.doesNotMatch(await admin.render("Overview"),/Export inventory CSV/);
+ admin.run('state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:2};state.biTab="inventory"');
+ const selected=await admin.render("Reports");
+ assert.match(selected,/Export inventory CSV/);
+ assert.match(selected,/Active listings/);
+ assert.match(selected,/Out of stock/);
+ assert.match(selected,/Platform CSV contains category-level listing counts only\./);
+ assert.doesNotMatch(selected,/id="biInventorySearch"|Open inventory|Rice &lt;unsafe&gt;/);
+ admin.run('document.querySelector("#biReportFilters [name=store_id]").value="1";document.querySelector("#biReportFilters [name=category]").value="Tools"');
+ await admin.action("bi-inventory-export");
+ assert.deepEqual(admin.requests.filter(r=>r.endpoint==="/reports/export/inventory").at(-1).query,{start:"2026-12-01",end:"2026-12-31",category:"Seeds",store_id:"2"});
+ // A valid empty inventory scope retains the header-only CSV affordance.
+ admin.run('state.biRequestedFilters={...biDefaultFilters(),category:"Tools"}');
+ const empty=await admin.render("Reports");
+ assert.match(empty,/No active listings in scope/);
+ assert.match(empty,/Export inventory CSV/);
+ await admin.action("bi-inventory-export");
+ assert.deepEqual(admin.requests.filter(r=>r.endpoint==="/reports/export/inventory").at(-1).query,{start:"2000-01-01",end:"2099-12-31",category:"Tools"});
+ assert.deepEqual(admin.downloads,["agrigrow-inventory.csv","agrigrow-inventory.csv"]);
+ for(const role of ["farmer","staff"]){
+  const denied=await harness(role);
+  await assert.rejects(denied.action("bi-inventory-export"),/unavailable for your role/);
+  assert.equal(denied.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,0);
+ }
+});
+
+test("inventory CSV shares all five export locks and suppresses a stale download after leaving and returning",async()=>{
+ const h=await harness("manager");
+ h.run('state.biTab="inventory"');
+ await h.render("Reports");
+ h.fixture.holdExport=true;
+ const first=h.run('biExport("inventory")');first.catch(()=>{});
+ await new Promise(setImmediate);
+ try{
+  assert.equal(typeof h.fixture.releaseExport,"function");
+  assert.equal(h.run("biExportBusy()"),true);
+  for(const op of ["export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"]){
+   assert.equal(h.run(`document.querySelector('[data-act="${op}"]').disabled`),true,op);
+  }
+  for(const [kind,section] of [["orders","orders"],["movements","movements"],["procurement","purchasing"],["inventory","inventory"]]){
+   await h.action("bi-tab:"+section);
+   assert.match(h.run('document.querySelector("#biBreakdown").innerHTML'),new RegExp('data-act="bi-'+kind+'-export" disabled'));
+   await h.run(`biExport("${kind}")`);
+  }
+  await h.run("biExport()");
+  assert.equal(h.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,1);
+ }finally{
+  h.fixture.releaseExport?.();
+  await first;
+ }
+ assert.deepEqual(h.downloads,[]);
+ assert.equal(h.run("biExportBusy()"),false);
+ assert.equal(h.run('document.querySelector(\'[data-act="bi-inventory-export"]\').disabled'),false);
+ await h.action("bi-inventory-export");
+ assert.deepEqual(h.downloads,["agrigrow-inventory.csv"]);
+ for(const [kind,section] of [["sales","sales"],["orders","orders"],["movements","movements"],["procurement","purchasing"]]){
+  await h.action("bi-tab:"+section);
+  h.fixture.holdExport=true;
+  const pending=h.run(`biExport("${kind}")`);pending.catch(()=>{});
+  await new Promise(setImmediate);
+  try{
+   assert.equal(typeof h.fixture.releaseExport,"function",kind);
+   await h.action("bi-tab:inventory");
+   assert.match(h.run('document.querySelector("#biBreakdown").innerHTML'),/data-act="bi-inventory-export" disabled/);
+   const before=h.requests.length;
+   await h.run('biExport("inventory")');
+   assert.equal(h.requests.length,before);
+  }finally{
+   h.fixture.releaseExport?.();
+   await pending;
+  }
+ }
+ assert.deepEqual(h.downloads.filter(x=>x==="agrigrow-inventory.csv"),["agrigrow-inventory.csv"]);
+});
+
+test("inventory CSV rejects malformed stock reconciliation, mismatched scopes and obsolete or invalid responses",async()=>{
+ const h=await harness("admin");
+ h.fixture.stores=[store,{id:2,name:"Other store",location:"QA",active:1}];
+ h.run('state.biRequestedFilters={...biDefaultFilters(),store_id:2};state.biTab="inventory"');
+ await h.render("Reports");
+ h.fixture.holdExportBlob=true;
+ const old=h.run('biExport("inventory")');old.catch(()=>{});
+ await new Promise(setImmediate);
+ try{
+  assert.equal(typeof h.fixture.releaseExportBlob,"function");
+  h.run('state.biRequestedFilters={start:"2026-01-01",end:"2026-01-31",category:"Seeds",store_id:1}');
+  assert.match(await h.render("Reports"),/data-act="bi-inventory-export" disabled/);
+  await h.run('biExport("inventory")');
+  assert.equal(h.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,1);
+ }finally{
+  h.fixture.releaseExportBlob?.();
+  await old;
+ }
+ assert.deepEqual(h.downloads,[]);
+ assert.equal(h.run("biExportBusy()"),false);
+ for(const invalid of [
+  {inventory:null},
+  {inventory:[{...product,reserved:6}]},
+  {inventory:[{...product,available:2}]},
+  {inventory:[product,product],low_stock:2},
+  {inventory:[{...product,category:"Tools"}]},
+  {low_stock:0}
+ ]){
+  h.fixture.dashboardReport=invalid;
+  await assert.rejects(h.render("Reports"),/invalid or unreconciled totals/);
+  await assert.rejects(h.run('biExport("inventory")'),/current authorized report/);
+ }
+ h.fixture.dashboardReport={};h.fixture.wrongStoreEcho=true;
+ await assert.rejects(h.render("Reports"),/does not match the requested filters/);
+ await assert.rejects(h.run('biExport("inventory")'),/current authorized report/);
+ assert.equal(h.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,1);
+ h.fixture.wrongStoreEcho=false;await h.render("Reports");
+ for(const [settings,message] of [[{invalidCsv:true,csvStatus:200},/No file was downloaded/],[{invalidCsv:false,csvStatus:503},/CSV export failed/],[{csvStatus:403},/CSV export failed/]]){
+  Object.assign(h.fixture,settings);
+  await h.run('biExport("inventory")');
+  assert.deepEqual(h.downloads,[]);
+  assert.match(h.run('document.querySelector("#biExportStatus").textContent'),message);
+  assert.equal(h.run("biExportBusy()"),false);
+ }
+ h.fixture.csvStatus=200;
+ await h.run('biExport("inventory")');
+ assert.deepEqual(h.downloads,["agrigrow-inventory.csv"]);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/reports/export/inventory").at(-1).query.store_id,"1");
+ h.fixture.csvStatus=401;
+ await h.run('biExport("inventory")');
+ assert.equal(h.run("user"),null);
+ assert.equal(h.run("token"),null);
+ assert.deepEqual(h.downloads,["agrigrow-inventory.csv"]);
+});
+
+test("inventory CSV verifies the rendered view identity and never lets an obsolete 401 invalidate a changed session",async()=>{
+ const cases=[
+  ["role",'user.role="admin"'],
+  ["store","user.store_id=2"],
+  ["actor ID","user.id=987"],
+  ["session",'token="replacement-session"'],
+  ["applied filter",'state.filters.start="2025-01-01";state.report.start="2025-01-01"'],
+  ["stock data","state.report.inventory[0].available=12"],
+  ["report replacement","state.report={...state.report}"]
+ ];
+ for(const [label,mutate] of cases){
+  const h=await harness("manager");
+  h.run('state.biTab="inventory"');
+  assert.match(await h.render("Reports"),/Export inventory CSV/,label);
+  h.run(mutate);
+  await assert.rejects(h.run('biExport("inventory")'),/current verified Inventory report/i,label);
+  assert.equal(h.requests.filter(r=>r.endpoint.startsWith("/reports/export")).length,0,label);
+ }
+ for(const [label,mutate] of cases.slice(0,4)){
+  const h=await harness("manager");
+  h.run('state.biTab="inventory"');await h.render("Reports");
+  h.fixture.csvStatus=401;h.fixture.holdExport=true;
+  const pending=h.run('biExport("inventory")');pending.catch(()=>{});
   await new Promise(setImmediate);
   try{
    assert.equal(typeof h.fixture.releaseExport,"function",label);
