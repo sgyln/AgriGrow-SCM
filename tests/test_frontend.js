@@ -8230,3 +8230,64 @@ test("listing storage failure keeps current tab recovery and never automatically
  listingAck(e,null,[product]);await sendListing(e,listingEditValues);
  assert.ok(!e.storage.has("agri_pending_listing_create"));
 });
+
+test("supplier creation reload preserves only scoped recovery metadata and requires explicit original details",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.fixture.rawSupplierAck=true;supplierAck(h,{id:304},[supplier,supplierCreated]);
+ await sendSupplier(h,supplierCreateValues);
+ const first=supplierWrites(h)[0],key="agri_pending_supplier_create",saved=JSON.parse(h.storage.get(key));
+ assert.deepEqual(Object.keys(saved).sort(),["version","actorId","storeId","idem","existingIds"].sort());
+ assert.equal(saved.idem,first.headers["Idempotency-Key"]);assert.deepEqual(saved.existingIds,[301]);
+ assert.doesNotMatch(JSON.stringify(saved),/New QA supplier|New synthetic contact|test-only/);
+ h.run('state={};user={...user};++renderId');
+ assert.match(await h.render("Suppliers"),/Re-enter supplier details/);
+ assert.doesNotMatch(h.context.lastMarkup,/Submitted contact/);
+ assert.equal(supplierWrites(h).length,1);
+ await assert.rejects(h.action("mg-supplier-retry"),/Review supplier records first/);
+ assert.match(await h.action("mg-supplier-reenter"),/Recover supplier creation/);
+ h.fixture.supplierWriteStatus=409;
+ supplierAck(h,{detail:"Idempotency key already used for different data"},[supplier,supplierCreated]);
+ await sendSupplier(h,{...supplierCreateValues,contact:"Incorrect"});
+ assert.equal(supplierPending(h).payload,null);assert.equal(supplierPending(h).idem,saved.idem);
+ assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ await h.action("mg-supplier-reenter");h.fixture.supplierWriteStatus=200;
+ supplierAck(h,{id:304,request_key:saved.idem},[supplier,supplierCreated]);
+ await sendSupplier(h,supplierCreateValues);
+ const writes=supplierWrites(h);assert.equal(writes.length,3);
+ assert.ok(writes.every(w=>w.headers["Idempotency-Key"]===saved.idem));
+ assert.equal(writes[2].body,first.body);
+ assert.ok(!supplierPending(h));assert.ok(!h.storage.has(key));assert.match(supplierToast(h),supplierSuccess);
+});
+
+test("supplier reload ignores malformed or foreign records and clears recovery on review and sign-out",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ supplierAck(h,{id:304},[supplier]);await sendSupplier(h,supplierCreateValues);
+ const key="agri_pending_supplier_create",valid=JSON.parse(h.storage.get(key));
+ assert.equal(valid.ackId,304);assert.ok(!("payload" in valid));
+ for(const invalid of [{...valid,actorId:99},{...valid,storeId:2},{...valid,existingIds:[301,301]},{...valid,ackId:301}]){
+  h.storage.set(key,JSON.stringify(invalid));h.run("state={};++renderId");
+  assert.ok(!supplierPending(h));assert.ok(!h.storage.has(key));
+ }
+ h.storage.set(key,"not-json");h.run("state={};++renderId");
+ assert.match(await h.render("Suppliers"),/Saved supplier creation recovery could not be restored/);
+ h.storage.set(key,JSON.stringify(valid));h.run("state={};++renderId");
+ h.fixture.suppliers=[supplier,supplierCreated];
+ await h.render("Suppliers");await h.action("mg-supplier-reviewed");
+ assert.ok(!h.storage.has(key));assert.ok(!supplierPending(h));
+ assert.equal(supplierWrites(h).length,1);assert.doesNotMatch(supplierToast(h),supplierSuccess);
+ h.storage.set(key,JSON.stringify(valid));h.run("clearSession()");
+ assert.ok(!h.storage.has(key));assert.equal(h.run("user"),null);
+});
+
+test("supplier storage failure retains only in-memory recovery and edits never persist",async()=>{
+ const h=await harness("manager");await openSupplierWrite(h,false);
+ h.run('sessionStorage.setItem=()=>{throw Error("storage unavailable")}');
+ supplierAck(h,null,[supplier]);await sendSupplier(h,supplierCreateValues);
+ assert.equal(supplierWrites(h).length,1);assert.ok(supplierPending(h));
+ assert.match(h.context.lastMarkup,/Recovery could not be saved; keep this page open/);
+ assert.match(h.context.lastMarkup,/Retry original supplier creation/);
+ assert.ok(!h.storage.has("agri_pending_supplier_create"));
+ const e=await harness("manager");await openSupplierWrite(e,true);
+ supplierAck(e,null,[supplier]);await sendSupplier(e,supplierEditValues);
+ assert.ok(!e.storage.has("agri_pending_supplier_create"));
+});

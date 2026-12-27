@@ -6,6 +6,7 @@ than silently skipping the browser gate.
 """
 import os
 import csv
+import json
 import secrets
 import re
 import sqlite3
@@ -5028,9 +5029,28 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(len(writes), 2)  # no automatic retry
             self.assertNotEqual(receipts[0]["id"], receipts[1]["id"])
             self.assertNotEqual(create_keys[0], create_keys[1])
+            manager.reload()
+            self.ready(manager, "Suppliers")
+            self.expect(warning).to_contain_text("For privacy, supplier details were not saved")
+            self.assertEqual(len(writes), 2)
+            saved = manager.evaluate('JSON.parse(sessionStorage.getItem("agri_pending_supplier_create"))')
+            self.assertEqual(set(saved), {"version", "actorId", "storeId", "idem", "existingIds"})
+            self.assertEqual(saved["idem"], create_keys[1])
+            self.assertNotIn(other_name, json.dumps(saved))
+            self.assertNotIn(prefix + " other desk", json.dumps(saved))
             corrupt_create[0] = False
-            main.get_by_role("button", name="Retry original supplier creation", exact=True).click()
+            main.get_by_role("button", name="Re-enter supplier details", exact=True).click()
+            self.ready(manager, "Recover supplier creation")
+            form = main.locator("#mg-supplier-form")
+            self.expect(form.get_by_label("Supplier name")).to_have_value("")
+            self.expect(form.get_by_label("Contact details")).to_have_value("")
+            self.expect(form.get_by_label("Lead time (days)")).to_have_value("")
+            form.get_by_label("Supplier name").fill(other_name)
+            form.get_by_label("Contact details").fill(prefix + " other desk")
+            form.get_by_label("Lead time (days)").fill("3")
+            form.get_by_role("button", name="Retry original creation", exact=True).click()
             self.ready(manager, other_name)
+            self.assertIsNone(manager.evaluate('sessionStorage.getItem("agri_pending_supplier_create")'))
             self.expect(warning).to_have_count(0)
             self.expect(main.locator(".mg-details")).to_contain_text(prefix + " other desk")
             self.assertEqual(len(writes), 3)
