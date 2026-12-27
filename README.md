@@ -8,6 +8,10 @@ Target project: https://lnpawzekulhktogypemj.supabase.co
 
 The API now defaults to Supabase PostgreSQL and fails closed without a server-side `DATABASE_URL`. Apply `supabase_schema.sql`, provision a restricted database login, configure hosting secrets and bootstrap the first admin using the instructions in [SUPABASE_SETUP.md](SUPABASE_SETUP.md). The initial live private schema migration is verified; the application’s restricted runtime connection is not yet configured. Do not expose live workflows before the production gates.
 
+## Multi-line purchasing development preview
+
+[Purchasing v2 contract](PURCHASING_V2_CONTRACT.md) documents the proposed multi-line procurement model, identity/role rules, receipt integrity and release gates. [procurement_v2_preview.sql](procurement_v2_preview.sql) is an owner-only, one-shot compatibility rehearsal for the dedicated disposable PostgreSQL CI database. It does not enable a new API or screen, synchronize future purchases or grant access. Do not apply it to the live Supabase project or as part of normal schema setup. Existing single-line procurement and BI remain unchanged.
+
 ## Run the explicit local development demo on Windows (PowerShell)
 
 1. Clone this repository or extract the ZIP, then install Python 3.12 or a compatible newer version.
