@@ -622,7 +622,7 @@ function mgSupplierReviewCurrent(r){
  (page!=="Supplier detail"||v.selected===m.selected)&&mgSupplierSameRows(v.rows,v.baseline);
 }
 function mgSupplierCreateReviewable(r,rows){
- return r.id!==null||Number.isSafeInteger(r.ackId)&&rows.some(x=>x.id===r.ackId&&x.store_id===r.storeId);
+ return r.id!==null||(!r.restored||r.receiptVerified===true)&&Number.isSafeInteger(r.ackId)&&rows.some(x=>x.id===r.ackId&&x.store_id===r.storeId);
 }
 function mgSupplierWarning(rows){
  const m=managementState(),r=mgSupplierPending();m.supplierReviewView=null;if(!r)return m.supplierRecoveryInvalid?mgNotice("Saved supplier creation recovery could not be restored. Review the supplier directory before creating another record."):"";
@@ -631,11 +631,13 @@ function mgSupplierWarning(rows){
  const ready=!r.inFlight&&mgSupplierValid(rows)&&(r.id===null||matches.length>0);
  const reviewed=ready&&mgSupplierCreateReviewable(r,rows);
  if(ready)m.supplierReviewView={request:r,actor:user,session:token,version:renderId,page,selected:m.selected,rows,baseline:rows.map(x=>({...x}))};
- return `<section class="card fields mg-write-warning"><h2>${r.inFlight?"Supplier submission in progress":r.conflict?"Supplier changed since editing":"Supplier change not confirmed"}</h2>
- <p role="status">${r.inFlight?"Wait for the server response before making another supplier change.":r.conflict?"Review the current supplier record and reopen the edit form before saving again. Your attempted change was not applied.":r.id===null&&!r.payload?"A prior creation is unconfirmed. For privacy, supplier details were not saved. Review the directory, then re-enter the original details to retry using the same request key.":r.id===null?"Review current supplier records and retry the original creation using the same request. Matching values alone do not prove that this request succeeded. Do not automatically resubmit.":"Review current supplier records before another change. Matching values alone do not prove that this request succeeded. Do not automatically resubmit."} ${r.inFlight?"":r.id!==null?"Edit review is lost on reload or sign-out.":r.persistenceFailed?"Recovery could not be saved; keep this page open until reviewed.":"Creation recovery is available after reload in this signed-in tab; supplier details are not stored."}</p>
- ${mgDetails([...(r.payload?[["Submitted name",e(r.payload.name)],["Submitted contact",e(r.payload.contact||"—")],["Submitted lead time",fmt(r.payload.lead_days)+" days"],["Submitted status",e(r.payload.active===0?"Inactive":"Active")]]:[]),["Supplier reference",r.id!==null?e(r.id):r.ackId?e(r.ackId):"Not confirmed"]])}
+ return `<section class="card fields mg-write-warning"><h2>${r.inFlight?(r.lookupInFlight?"Checking creation receipt":"Supplier submission in progress"):r.conflict?"Supplier changed since editing":"Supplier change not confirmed"}</h2>
+ <p role="status">${r.inFlight?"Wait for the server response before making another supplier change.":r.conflict?"Review the current supplier record and reopen the edit form before saving again. Your attempted change was not applied.":r.id===null&&!r.payload?"A prior creation is unconfirmed. For privacy, supplier details were not saved. Check the original creation receipt, or re-enter the original details to retry using the same request key.":r.id===null?"Review current supplier records and retry the original creation using the same request. Matching values alone do not prove that this request succeeded. Do not automatically resubmit.":"Review current supplier records before another change. Matching values alone do not prove that this request succeeded. Do not automatically resubmit."} ${r.inFlight?"":r.id!==null?"Edit review is lost on reload or sign-out.":r.persistenceFailed?"Recovery could not be saved; keep this page open until reviewed.":"Creation recovery is available after reload in this signed-in tab; supplier details are not stored."}</p>
+ ${mgDetails([...(r.payload?[["Submitted name",e(r.payload.name)],["Submitted contact",e(r.payload.contact||"—")],["Submitted lead time",fmt(r.payload.lead_days)+" days"],["Submitted status",e(r.payload.active===0?"Inactive":"Active")]]:[]),["Supplier reference",r.id!==null?e(r.id):r.ackId?(r.restored&&!r.receiptVerified?"Unverified saved reference #"+e(r.ackId):e(r.ackId)):"Not confirmed"]])}
  <h3>Current matching records</h3>${matches.length?table(["Reference","Supplier","Contact","Lead time","Status"],matches.map(x=>[e(x.id),e(x.name),e(x.contact||"—"),fmt(x.lead_days)+" days",pill(x.active?"Active":"Inactive")])):'<p class="muted">No matching record found.</p>'}
  ${r.id===null&&!r.inFlight?'<p class="muted">Supplier names need not be unique. Existing or matching records are not proof of a new creation.</p>':r.id!==null&&!matches.length&&!r.inFlight?'<p class="error" role="alert">The original supplier reference is missing from the verified scope. Refresh before resolving this review.</p>':""}
+ ${r.id===null&&r.lookupStatus==="found"?'<p role="status">Original creation receipt verified against a fresh store directory. Review the current supplier record; original submitted values have not been verified by this lookup.</p>':r.id===null&&r.lookupStatus==="missing"?'<p role="status">No accessible creation receipt was found. This does not prove the original creation failed. You may retry with the original details and same key.</p>':r.id===null&&r.lookupStatus==="unavailable"?'<p role="alert">Creation receipt could not be verified. Refresh or retry the check; the original request remains unconfirmed.</p>':""}
+ ${ready&&r.id===null?btn("Check creation receipt","mg-supplier-receipt","secondary"):""}
  ${ready&&r.id===null?(r.payload?btn("Retry original supplier creation","mg-supplier-retry","secondary"):btn("Re-enter supplier details","mg-supplier-reenter","secondary")):""}
  ${reviewed&&r.id===null?'<p class="muted">The creation receipt identified this reference, but its current details may differ. Review the current record before continuing.</p>':""}
  ${reviewed?btn("I reviewed supplier records","mg-supplier-reviewed","secondary"):""}</section>`;
@@ -1231,6 +1233,31 @@ async function managementAction(op,val,other){
   if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierReviewCurrent(r)||!mgSupplierCreateReviewable(r,state.suppliers))throw Error("Review supplier records first.");
   mgSupplierClear(managementState(),r);await render(true);return true;
  }
+ if(op==="mg-supplier-receipt"){
+  const r=mgSupplierPending(),m=managementState(),captured=state,version=renderId,origin=page,selected=m.selected;
+  if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierReviewCurrent(r)||r.id!==null||typeof r.idem!=="string"||!r.idem)throw Error("Review supplier records first.");
+  const same=()=>state===captured&&state.management===m&&m.supplierWrite===r&&mgSupplierWriteCurrent(r);
+  const onView=()=>same()&&renderId===version&&page===origin&&m.selected===selected;
+  r.inFlight=true;r.lookupInFlight=true;r.lookupStatus=null;m.supplierReviewView=null;
+  for(const action of ["mg-supplier-receipt","mg-supplier-retry","mg-supplier-reenter","mg-supplier-reviewed"]){
+   const button=document.querySelector('[data-act="'+action+'"]');if(button)button.disabled=true;
+  }
+  let ack,rows,status="unavailable";
+  try{
+   ack=await api("/suppliers/creation-receipt","GET",undefined,r.idem);
+   if(onView()&&mgSupplierAcknowledged(ack,r))rows=await api("/suppliers");
+   if(onView()&&mgSupplierAcknowledged(ack,r)&&mgSupplierValid(rows)&&rows.some(x=>x.id===ack.id&&x.store_id===r.storeId))status="found";
+  }catch(ex){if(ex.status===404&&ex.message==="Creation receipt not found")status="missing";}
+  if(!same())return true;
+  const current=onView();
+  r.inFlight=false;r.lookupInFlight=false;
+  if(current){
+   r.lookupStatus=status;
+   if(status==="found"){r.ackId=ack.id;r.receiptVerified=true;mgSupplierPersist(r);}
+  }
+  if(["Suppliers","Supplier detail","Supplier form"].includes(page))await render(true);
+  return true;
+ }
  if(op==="mg-supplier-reenter"){
   const r=mgSupplierPending(),m=managementState();
   if(!manager()||!["Suppliers","Supplier detail"].includes(page)||!mgSupplierReviewCurrent(r)||r.id!==null||r.payload)throw Error("Review supplier records first.");
@@ -1249,7 +1276,7 @@ async function managementAction(op,val,other){
   try{
    ack=await api("/suppliers","POST",r.payload,r.idem);
    if(!same())return true;
-   if(mgSupplierAcknowledged(ack,r)){r.ackId=ack.id;mgSupplierPersist(r);rows=await api("/suppliers");}
+   if(mgSupplierAcknowledged(ack,r)){r.ackId=ack.id;r.receiptVerified=true;mgSupplierPersist(r);rows=await api("/suppliers");}
   }catch(ex){if(same()&&r.restored&&ex.status===409&&ex.message==="Idempotency key already used for different data")r.payload=null;}
   if(!same())return true;
   r.inFlight=false;
@@ -1478,7 +1505,7 @@ function managementBind(){
    }
    if(!sameWrite())return;
    if(!mgSupplierAcknowledged(ack,r)){if(recovery)r.payload=null;await unconfirmed();return;}
-   r.ackId=ack.id;mgSupplierPersist(r);
+   r.ackId=ack.id;if(r.id===null)r.receiptVerified=true;mgSupplierPersist(r);
    let rows;
    try{rows=await api("/suppliers");}
    catch{await unconfirmed();return;}
