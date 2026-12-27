@@ -96,8 +96,9 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    return response(await fixture.storeWrite({endpoint,method,payload:JSON.parse(opts.body)}),fixture.storeWriteStatus??200);
   }
   if(["POST","PATCH"].includes(method)&&/^\/listings(?:\/\d+)?$/.test(endpoint)&&fixture.listingWrite){
-   const result=await fixture.listingWrite({endpoint,method,payload:JSON.parse(opts.body)});
-   return response(result,fixture.listingWriteStatus??200);
+   const result=await fixture.listingWrite({endpoint,method,payload:JSON.parse(opts.body),headers:opts.headers});
+   const ack=method==="POST"&&!fixture.rawListingAck&&result&&typeof result==="object"&&Object.hasOwn(result,"id")?{request_key:opts.headers["Idempotency-Key"],...result}:result;
+   return response(ack,fixture.listingWriteStatus??200);
   }
   if(["POST","PATCH"].includes(method)&&/^\/suppliers(?:\/\d+)?$/.test(endpoint)&&fixture.supplierWrite){
    const result=await fixture.supplierWrite({endpoint,method,payload:JSON.parse(opts.body),headers:opts.headers});
@@ -871,7 +872,7 @@ test("receipt recovery treats 408 and 429 as ambiguous and locks in-flight actio
 
 test("catalog writes with uncertain responses require manager review and escape values",async()=>{
  const h=await harness("manager");
- h.run('managementState().listingWrite={id:null,sku:"SEED-1",payload:{price:12500,threshold:4},inFlight:true}');
+ h.run('managementState().listingWrite={id:null,sku:"SEED-1",actor:user,actorId:user.id,storeId:user.store_id,session:token,payload:{price:12500,threshold:4},inFlight:true}');
  assert.match(await h.render("Catalog"),/Listing submission in progress/);
  assert.doesNotMatch(h.context.lastMarkup,/data-act="newlisting"|mg-listing-reviewed/);
  await assert.rejects(h.action("mg-listing-reviewed"),/Review the catalog first/);
@@ -6830,6 +6831,7 @@ test("listing create, edit and deactivation confirm only exact acknowledgement a
   assert.equal(write.endpoint,edit?"/listings/101":"/listings");
   assert.equal(write.method,edit?"PATCH":"POST");
   assert.deepEqual(JSON.parse(write.body),expected);
+  if(edit)assert.equal(write.headers["Idempotency-Key"],undefined);else assert.ok(write.headers["Idempotency-Key"]);
   assert.ok(calls.slice(calls.indexOf(write)+1).some(r=>r.method==="GET"&&r.endpoint==="/inventory"),"an independent inventory GET is mandatory");
   assert.ok(!listingPending(h));assert.match(listingToast(h),listingSuccess);
   assert.equal(h.run("page"),"Listing detail");assert.equal(h.run("managementState().selected"),ack.id);
@@ -6885,7 +6887,7 @@ test("listing initial definitive rejection releases the form, but 408/429/5xx an
   h.fixture.listingWrite=()=>({detail:"Synthetic listing rejection"});h.fixture.listingWriteStatus=status;
   const ui=await sendListing(h,listingCreateValues);
   assert.equal(listingWrites(h).length,1);
-  if([400,403,409,422].includes(status)){
+  if([400,403,422].includes(status)){
    assert.ok(!listingPending(h),String(status));
    assert.equal(ui.submit.disabled,false);
   }else{
@@ -6903,7 +6905,7 @@ test("listing initial definitive rejection releases the form, but 408/429/5xx an
  }
 });
 
-test("non-idempotent unconfirmed listing requires explicit catalog review and never retries on matching current SKU",async()=>{
+test("unconfirmed listing creation never retries automatically on matching current SKU",async()=>{
  const h=await harness("manager");await openListingWrite(h,false);
  listingAck(h,null,[product,listingCreated]);
  const ui=await sendListing(h,listingCreateValues);
@@ -6911,7 +6913,7 @@ test("non-idempotent unconfirmed listing requires explicit catalog review and ne
  assert.match(h.context.lastMarkup,/matching SKU or values does not prove|does not prove/i);
  assert.match(h.context.lastMarkup,/Do not resubmit automatically/i);
  assert.doesNotMatch(h.context.lastMarkup,/data-act="newlisting"/);
- assert.doesNotMatch(h.context.lastMarkup,/retry (?:same|original) request/i);
+ assert.match(h.context.lastMarkup,/Retry original listing creation/);
  await ui.send();assert.equal(listingWrites(h).length,1);
  assert.match(await h.action("newlisting"),/Review listing changes/);
  assert.equal(listingWrites(h).length,1);
@@ -8105,4 +8107,50 @@ test("stock notices render only for the verified store and never infer orders fr
    assert.doesNotMatch(markup,/Stock alert:|data-act="nav:Stock alerts"/);
   }
  }
+});
+
+test("listing creation retries exactly the same request and validates its receipt",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ h.fixture.rawListingAck=true;listingAck(h,listingCreated,[product,listingCreated]);
+ const ui=await sendListing(h,listingCreateValues),first=listingWrites(h)[0],idem=first.headers["Idempotency-Key"];
+ assert.ok(idem);assert.equal(listingPending(h).idem,idem);assert.equal(h.run("Object.isFrozen(mgListingPending().payload)"),true);
+ assert.match(h.context.lastMarkup,/Retry original listing creation/);
+ assert.doesNotMatch(listingToast(h),listingSuccess);
+ await ui.send();assert.equal(listingWrites(h).length,1);
+ for(const ack of [{...listingCreated,request_key:"different"},null,{...listingCreated,id:101,request_key:idem}]){
+  listingAck(h,ack,[product,listingCreated]);
+  await h.action("mg-listing-retry");
+  assert.ok(listingPending(h));assert.doesNotMatch(listingToast(h),listingSuccess);
+ }
+ h.fixture.listingWriteStatus=409;
+ listingAck(h,{detail:"SKU already exists"},[product,listingCreated]);
+ await h.action("mg-listing-retry");
+ assert.ok(listingPending(h));assert.doesNotMatch(listingToast(h),listingSuccess);
+ h.fixture.listingWriteStatus=200;
+ listingAck(h,{...listingCreated,request_key:idem},[product,listingCreated]);
+ await h.action("mg-listing-retry");
+ assert.ok(!listingPending(h));assert.match(listingToast(h),listingSuccess);assert.equal(h.run("managementState().selected"),106);
+ for(const req of listingWrites(h)){assert.equal(req.body,first.body);assert.equal(req.headers["Idempotency-Key"],idem);}
+});
+test("listing creation recovery with absent SKU requires retry and invalid scope blocks retry",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ listingAck(h,null,[product]);await sendListing(h,listingCreateValues);
+ assert.match(h.context.lastMarkup,/mg-listing-retry/);assert.doesNotMatch(h.context.lastMarkup,/mg-listing-reviewed/);
+ await assert.rejects(h.action("mg-listing-reviewed"),/Review the catalog first/);
+ h.run('state.inventory[0].price+=1');
+ await assert.rejects(h.action("mg-listing-retry"),/Review the catalog first/);
+ assert.equal(listingWrites(h).length,1);
+ await h.render("Catalog");h.run('token="different-session"');
+ await assert.rejects(h.action("mg-listing-retry"),/Review the catalog first/);
+ assert.equal(listingWrites(h).length,1);
+});
+test("listing retry cannot accept a different ID once receipt correlation was established",async()=>{
+ const h=await harness("manager");await openListingWrite(h,false);
+ listingAck(h,listingCreated,[product]);await sendListing(h,listingCreateValues);
+ assert.equal(listingPending(h).ackId,106);
+ listingAck(h,{...listingCreated,id:107},[product,{...listingCreated,id:107}]);
+ await h.action("mg-listing-retry");assert.equal(listingPending(h).ackId,106);assert.doesNotMatch(listingToast(h),listingSuccess);
+ await assert.rejects(h.action("mg-listing-reviewed"),/Review the catalog first/);
+ listingAck(h,listingCreated,[product,listingCreated]);
+ await h.action("mg-listing-retry");assert.ok(!listingPending(h));
 });

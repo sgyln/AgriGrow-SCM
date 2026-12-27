@@ -1828,6 +1828,90 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(new_po.status_code, 200, new_po.text)
         self.assertEqual(new_po.json()["supplier_id"], sid)
 
+    def test_listing_creation_key_is_atomic_and_scope_bound(self):
+        from concurrent.futures import ThreadPoolExecutor
+        marker="QA-LISTING-KEY-20261228"
+        payload={"sku":marker,"name":marker+" seed","category":"Seeds","unit":"bag","price":1234,"threshold":3}
+        key="qa-listing-key-replay"
+        with app.db(True) as c:
+            uid=app.insert_id(c,"INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",
+                ("QA listing actor","qa-keyed-listing@demo.test",app.password("QA-only-password-2026"),"manager",1))
+        def cleanup():
+            with app.db(True) as c:
+                for row in app.rows(c,"SELECT id FROM listings WHERE sku=?",(marker,)):
+                    c.execute("DELETE FROM movements WHERE listing_id=?",(row["id"],))
+                    c.execute("DELETE FROM audit WHERE entity IN ('Listing','Inventory') AND ref=?",(row["id"],))
+                    c.execute("DELETE FROM listings WHERE id=?",(row["id"],))
+                c.execute("DELETE FROM notifications WHERE user_id=? OR message LIKE ?",(uid,"%"+marker+"%"))
+                c.execute("DELETE FROM idempotency WHERE user_id=? OR (operation='listing-create' AND key=?)",(uid,key))
+                c.execute("DELETE FROM sessions WHERE user_id=?",(uid,))
+                c.execute("DELETE FROM users WHERE id=?",(uid,))
+        self.addCleanup(cleanup)
+        logged=self.login("qa-keyed-listing@demo.test")
+        self.assertEqual(logged.status_code,200,logged.text)
+        auth={"Authorization":"Bearer "+logged.json()["token"]}
+        def create(data=payload,k=key,headers=auth):
+            return self.client.post("/api/v1/listings",headers={**headers,"Idempotency-Key":k},json=data)
+        def snapshot():
+            with app.db() as c:
+                return {table:app.rows(c,f"SELECT * FROM {table} ORDER BY id") for table in
+                    ("listings","audit","movements","notifications")} | {"idempotency":app.rows(c,"SELECT * FROM idempotency ORDER BY user_id,operation,key")}
+        before=snapshot()
+        for invalid in (""," ","x"*151):
+            self.assertEqual(create(k=invalid).status_code,422)
+        for data in ({"store_id":2},{"on_hand":5},{"price":True},{"threshold":-1},{"sku":" "}):
+            self.assertEqual(create({**payload,**data}).status_code,422)
+        for role,status in ((None,401),("staff",403),("farmer",403),("admin",403)):
+            self.assertEqual(self.post("/listings",role,payload,key).status_code,status)
+        self.assertEqual(snapshot(),before)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(lambda _:create(),range(2)))
+        for r in results:self.assertEqual(r.status_code,200,r.text)
+        ack=results[0].json();lid=ack["id"]
+        self.assertEqual(results[1].json(),ack)
+        self.assertEqual(ack,{"id":lid,"store_id":1,**payload,"active":1,"on_hand":0,"reserved":0,"available":0,"request_key":key})
+        after=snapshot()
+        for table in ("listings","audit","idempotency"):
+            self.assertEqual(len(after[table]),len(before[table])+1,table)
+        self.assertEqual(after["movements"],before["movements"])
+        notices=[row for row in after["notifications"] if marker in row["message"]]
+        with app.db() as c:
+            recipients={row["id"] for row in app.rows(c,"SELECT id FROM users WHERE store_id=1 AND role IN ('manager','staff') AND active=1")}
+        self.assertEqual({row["user_id"] for row in notices},recipients)
+        self.assertEqual(len(notices),len(recipients))
+        self.assertEqual(create({**payload,"name":"  "+payload["name"]+"  ","sku":" "+marker+" "}).json(),ack)
+        self.assertEqual(create({**payload,"threshold":4}).status_code,409)
+        self.assertEqual(create(k="new-key-same-sku").status_code,409)
+        self.assertEqual(snapshot(),after)
+        # Stored receipt must still reference a listing in the actor's store.
+        with app.db(True) as c:c.execute("UPDATE listings SET store_id=2 WHERE id=?",(lid,))
+        moved=snapshot()
+        self.assertEqual(create().status_code,404)
+        self.assertEqual(snapshot(),moved)
+        with app.db(True) as c:c.execute("UPDATE listings SET store_id=1 WHERE id=?",(lid,))
+        foreign=self.post("/listings","manager2",payload,key)
+        self.assertEqual(foreign.status_code,200,foreign.text)
+        self.assertNotEqual(foreign.json()["id"],lid)
+        self.assertEqual(foreign.json()["store_id"],2)
+        for role,store_id,active,status in (("staff",1,1,403),("manager",2,1,409),("manager",1,0,401)):
+            with app.db(True) as c:c.execute("UPDATE users SET role=?,store_id=?,active=? WHERE id=?",(role,store_id,active,uid))
+            scoped=snapshot()
+            denied=create()
+            self.assertEqual(denied.status_code,status,denied.text)
+            self.assertNotIn("id",denied.json())
+            self.assertEqual(snapshot(),scoped)
+        with app.db(True) as c:c.execute("UPDATE users SET active=1 WHERE id=?",(uid,))
+        adjustment=self.client.post(f"/api/v1/inventory/{lid}/adjust",headers={**auth,"Idempotency-Key":"qa-listing-key-opening"},
+            json={"delta":8,"reason":"QA original receipt survives stock change"})
+        self.assertEqual(adjustment.status_code,200,adjustment.text)
+        edited=self.client.patch(f"/api/v1/listings/{lid}",headers=auth,json={"price":2000,"threshold":4})
+        self.assertEqual(edited.status_code,200,edited.text)
+        after_edit=snapshot()
+        self.assertEqual(create().json(),ack)
+        self.assertEqual(snapshot(),after_edit)
+        current=next(x for x in self.get("/inventory","manager").json() if x["id"]==lid)
+        self.assertEqual((current["on_hand"],current["price"]),(8,2000))
+
     def test_supplier_creation_key_is_durable_normalized_and_authorized(self):
         import json
         from concurrent.futures import ThreadPoolExecutor

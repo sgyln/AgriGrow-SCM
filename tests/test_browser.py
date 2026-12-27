@@ -2182,14 +2182,18 @@ class BrowserAcceptance(unittest.TestCase):
         # A committed creation with an interrupted response must route to
         # a review state, not automatically retry or invent a result.
         pattern = "**/api/v1/listings"
-        creations = []
+        creations, creation_attempts = [], []
         def lose_listing(route):
             if route.request.method != "POST":
                 route.continue_()
                 return
+            creation_attempts.append((route.request.headers.get("idempotency-key"), route.request.post_data))
             response = route.fetch()
             creations.append((response.status, response.json()))
-            route.abort()
+            if len(creations)==1:
+                route.abort()
+            else:
+                route.fulfill(response=response)
         manager.route(pattern, lose_listing)
         manager.get_by_role("button", name="Create listing", exact=True).click()
         self.ready(manager, "Product catalog")
@@ -2204,9 +2208,18 @@ class BrowserAcceptance(unittest.TestCase):
         manager.get_by_role("button", name="View current listing", exact=True).click()
         self.ready(manager, name)
         self.expect(manager.locator(".mg-write-warning")).to_be_visible()
-        manager.get_by_role("button", name="I reviewed the catalog", exact=True).click()
+        manager.get_by_role("button", name="Retry original listing creation", exact=True).click()
         self.ready(manager, name)
         self.expect(warning).to_have_count(0)
+        self.assertEqual(len(creations),2)
+        self.assertEqual(creations[0],creations[1])
+        self.assertTrue(creation_attempts[0][0])
+        self.assertEqual(creation_attempts[0],creation_attempts[1])
+        self.assertEqual(creations[0][1]["request_key"],creation_attempts[0][0])
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM audit WHERE entity='Listing' AND ref=? AND action='Created'",(listing_id,)).fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM notifications WHERE message LIKE ? AND stock_store_id=1",("%"+sku+"%",)).fetchone()[0],
+                             db.execute("SELECT COUNT(*) FROM users WHERE store_id=1 AND role IN ('manager','staff') AND active=1").fetchone()[0])
         manager.unroute(pattern, lose_listing)
         manager.get_by_role("button", name="View inventory", exact=True).click()
         self.ready(manager, name)

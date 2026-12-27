@@ -111,8 +111,31 @@ class PostgresIntegration(unittest.TestCase):
                 with transaction(app.DB) as db:
                     for table,count in creation_before.items():
                         self.assertEqual(db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"],count+1,table)
-                product=client.post("/api/v1/listings",headers=mh,json={"sku":"CI-PO","name":"CI receipt seeds","category":"Seeds","unit":"bag","price":1000,"threshold":1})
-                self.assertEqual(product.status_code,200,product.text)
+                product_payload={"sku":"CI-PO","name":"CI receipt seeds","category":"Seeds","unit":"bag","price":1000,"threshold":1}
+                product_headers={**mh,"Idempotency-Key":"ci-listing-create"}
+                with transaction(app.DB) as db:
+                    listing_before={table:db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                                    for table in ("listings","audit","idempotency","notifications")}
+                def create_product(_):
+                    return client.post("/api/v1/listings",headers=product_headers,json=product_payload)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    products=list(pool.map(create_product,range(2)))
+                product=products[0]
+                for response in products:
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.json(),product.json())
+                self.assertEqual(product.json()["request_key"],"ci-listing-create")
+                self.assertEqual(client.post("/api/v1/listings",headers=product_headers,
+                    json={**product_payload,"sku":" CI-PO "}).json(),product.json())
+                self.assertEqual(client.post("/api/v1/listings",headers=product_headers,
+                    json={**product_payload,"price":1001}).status_code,409)
+                self.assertEqual(client.post("/api/v1/listings",headers={**mh,"Idempotency-Key":"ci-listing-another"},
+                    json=product_payload).status_code,409)
+                self.assertEqual(client.post("/api/v1/listings",headers={**fh,"Idempotency-Key":"ci-listing-create"},
+                    json=product_payload).status_code,403)
+                with transaction(app.DB) as db:
+                    for table,count in listing_before.items():
+                        self.assertEqual(db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"],count+1,table)
                 purchase=client.post("/api/v1/purchase-orders",headers=mh,json={"listing_id":product.json()["id"],"supplier_id":supplier.json()["id"],"qty":3,"cost":500,"eta":"2027-01-01"})
                 self.assertEqual(purchase.status_code,200,purchase.text)
                 po_path="/api/v1/purchase-orders/"+str(purchase.json()["id"])
