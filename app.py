@@ -403,24 +403,39 @@ def po_detail(id:int,u=Depends(auth)):
         if u["role"]=="staff": result.pop("cost",None)
         return result
 @app.post("/api/v1/purchase-orders")
-def create_po(p:dict,u=Depends(auth)):
+def create_po(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
-        # Options were active when the draft editor loaded, but either
-        # source may have been deactivated meanwhile. Recheck both in the
-        # existing authorized write transaction, not from client selections.
+        # Normalize the supported draft fields before correlation. Bind the
+        # request fingerprint to the actor's current store, not a client store ID.
         supplier_id=integer(p.get("supplier_id"),"Supplier",1)
         listing_id=integer(p.get("listing_id"),"Listing",1)
-        supplier=c.execute("SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(supplier_id,sid)).fetchone()
-        l=c.execute("SELECT id FROM listings WHERE id=? AND store_id=? AND active=1",(listing_id,sid)).fetchone()
-        if supplier is None or l is None:
-            # Same response for missing, foreign and inactive sources.
-            fail(404,"Active supplier or product unavailable. Refresh draft data.")
+        qty=integer(p.get("qty"),"Quantity",1)
+        cost=integer(p.get("cost"),"Cost")
         eta=string(p.get("eta"),"Expected date")
         try: parse_date(eta)
         except ValueError: fail(422,"Invalid expected date")
-        id=insert_id(c, "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,eta,created) VALUES(?,?,?,?,?,?,?)",(sid,supplier["id"],l["id"],integer(p.get("qty"),"Quantity",1),integer(p.get("cost"),"Cost"),eta,now()))
-        audit(c,u,sid,"PO",id,"Drafted"); return po(c,id,sid)
+        payload={"store_id":sid,"supplier_id":supplier_id,"listing_id":listing_id,"qty":qty,"cost":cost,"eta":eta}
+        def run():
+            # Recheck active sources only when creating a new record; a
+            # successful keyed replay refers to an existing historical PO.
+            supplier=c.execute("SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(supplier_id,sid)).fetchone()
+            l=c.execute("SELECT id FROM listings WHERE id=? AND store_id=? AND active=1",(listing_id,sid)).fetchone()
+            if supplier is None or l is None:
+                fail(404,"Active supplier or product unavailable. Refresh draft data.")
+            id=insert_id(c, "INSERT INTO pos(store_id,supplier_id,listing_id,qty,cost,eta,created) VALUES(?,?,?,?,?,?,?)",(sid,supplier_id,listing_id,qty,cost,eta,now()))
+            audit(c,u,sid,"PO",id,"Drafted"); return po(c,id,sid)
+        if key is None:
+            return run() # Compatibility for existing unkeyed API clients.
+        if not key.strip(): fail(422,"Idempotency-Key required")
+        result=once(c,u,"po-create",key,payload,run)
+        # Before returning even a cached acknowledgement, require the PO to
+        # remain in the actor's currently authorized store. Historical status
+        # and names may advance; immutable draft identity must still match.
+        current=po(c,result["id"],sid)
+        if any(current[k]!=result[k] for k in (*payload,"created")):
+            fail(409,"Purchase order identity changed. Review the purchase orders.")
+        return result
 @app.post("/api/v1/purchase-orders/{id}/approve")
 def approve(id:int,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
