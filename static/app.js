@@ -6,7 +6,7 @@ const escapeHtml=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;"
 const e=escapeHtml, money=x=>new Intl.NumberFormat("en-PH",{style:"currency",currency:"PHP",maximumFractionDigits:2}).format(Number(x||0)/100), date=x=>x?new Date(x).toLocaleDateString("en-PH",{month:"short",day:"numeric",year:"numeric",timeZone:"Asia/Manila"}):"—";
 const fmt=x=>new Intl.NumberFormat("en-PH").format(x??0);
 const key=()=>globalThis.crypto?.randomUUID?.()||Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
-function clearSession(){token=null;sessionStorage.removeItem("agri_token");user=null;cart=[];state={};++renderId;clearRoute();const t=document.querySelector("#toast");clearTimeout(toast.timer);if(t){t.textContent="";t.className="";}}
+function clearSession(){mgResetListingRecoveryStorage();token=null;sessionStorage.removeItem("agri_token");user=null;cart=[];state={};++renderId;clearRoute();const t=document.querySelector("#toast");clearTimeout(toast.timer);if(t){t.textContent="";t.className="";}}
 async function api(path,method="GET",body,idem){
  const requestToken=token;const res=await fetch("/api/v1"+path,{method,headers:{"Content-Type":"application/json",...(requestToken?{Authorization:"Bearer "+requestToken}:{}),...(idem?{"Idempotency-Key":idem}:{})},body:body===undefined?undefined:JSON.stringify(body)});
  if(requestToken!==token)throw Error("Your session changed. Reload the current screen.");
@@ -80,7 +80,7 @@ async function establishSession(r,flight){
  if(authFlight!==flight||user)return;
  if(typeof r?.token!=="string"||!r.token)throw Error("No sign-in session was returned.");
  const issued=r.token;
- token=issued;sessionStorage.setItem("agri_token",issued);
+ mgResetListingRecoveryStorage();token=issued;sessionStorage.setItem("agri_token",issued);
  try{
   const identity=await api("/me");
   if(authFlight!==flight||token!==issued)return;
@@ -193,6 +193,6 @@ bindRouteNavigation();
  app.innerHTML='<main class="startup"><p role="status">Loading workspace…</p></main>';
  try{const c=await api("/config");config={demo:c?.demo===true,database:typeof c?.database==="string"?c.database:"Database"};}
  catch{configUnavailable=true;}
- if(token){try{user=await api("/me");page=navDefault();if(typeof window!=="undefined")applyRoute(window.location.hash);await render(true,true);return}catch{sessionStorage.removeItem("agri_token");token=null;user=null;login("Your session could not be restored. Sign in again.");return}}
- renderPublicRoute(typeof window!=="undefined"?window.location.hash:"#/sign-in");
+ if(token){try{user=await api("/me");if(user.role==="manager")mgListingPending();else mgResetListingRecoveryStorage();page=navDefault();if(typeof window!=="undefined")applyRoute(window.location.hash);await render(true,true);return}catch{mgResetListingRecoveryStorage();sessionStorage.removeItem("agri_token");token=null;user=null;login("Your session could not be restored. Sign in again.");return}}
+ mgResetListingRecoveryStorage();renderPublicRoute(typeof window!=="undefined"?window.location.hash:"#/sign-in");
 })();
