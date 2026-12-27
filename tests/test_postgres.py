@@ -1015,8 +1015,68 @@ class PostgresIntegration(unittest.TestCase):
                                 for table in ("pos","audit","receipts","movements","listings","suppliers")} | {
                                     "idempotency":app.rows(db,"SELECT * FROM idempotency ORDER BY user_id,operation,key")}
                 draft_payload={"supplier_id":draft_sid,"listing_id":draft_lid,"qty":2,"cost":25,"eta":"2027-03-01"}
-                draft=client.post("/api/v1/purchase-orders",headers=active_mh,json=draft_payload)
-                self.assertEqual(draft.status_code,200,draft.text)
+                request_key="ci-keyed-draft-create"
+                def keyed_draft(data=draft_payload,key=request_key,headers=active_mh):
+                    return client.post("/api/v1/purchase-orders",headers={**headers,"Idempotency-Key":key},json=data)
+                before=source_snapshot()
+                for bad_key in (""," ","x"*151):
+                    self.assertEqual(keyed_draft(key=bad_key).status_code,422)
+                self.assertEqual(source_snapshot(),before)
+                # Two same-key concurrent requests exercise the PostgreSQL
+                # serialized write/replay path under restricted runtime grants.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    same_requests=list(pool.map(lambda _: keyed_draft(),range(2)))
+                for result in same_requests:
+                    self.assertEqual(result.status_code,200,result.text)
+                draft=same_requests[0]
+                self.assertEqual(same_requests[1].json(),draft.json())
+                after=source_snapshot()
+                for table in ("receipts","movements","listings","suppliers"):
+                    self.assertEqual(after[table],before[table])
+                for table in ("pos","audit","idempotency"):
+                    self.assertEqual(len(after[table]),len(before[table])+1,table)
+                self.assertEqual((after["audit"][-1]["entity"],after["audit"][-1]["ref"],after["audit"][-1]["action"]),
+                                 ("PO",draft.json()["id"],"Drafted"))
+                import json
+                stored=next(r for r in after["idempotency"] if r["user_id"]==manager and r["key"]==request_key)
+                self.assertEqual(json.loads(stored["response"]),draft.json())
+                self.assertEqual(keyed_draft(dict(reversed(list(draft_payload.items())))).json(),draft.json())
+                self.assertEqual(keyed_draft({**draft_payload,"eta":" 2027-03-01 "}).json(),draft.json())
+                for field,value in (("supplier_id",other_sid),("listing_id",other_lid),("qty",3),("cost",26),("eta","2027-03-02")):
+                    rejected=keyed_draft({**draft_payload,field:value})
+                    self.assertEqual(rejected.status_code,409,rejected.text)
+                    self.assertNotIn("cost",rejected.json())
+                self.assertEqual(source_snapshot(),after)
+                for headers,expected in (({},401),(fh,403),(sh,403),(ah,403),(mh2,404)):
+                    baseline=source_snapshot()
+                    denied=keyed_draft(headers=headers)
+                    self.assertEqual(denied.status_code,expected,denied.text)
+                    self.assertNotIn("cost",denied.json())
+                    self.assertEqual(source_snapshot(),baseline)
+                # Independent actor with the same key and own source creates a
+                # separate draft, never receiving the previous actor's cached PO.
+                foreign=keyed_draft({**draft_payload,"supplier_id":other_sid,"listing_id":other_lid},headers=mh2)
+                self.assertEqual(foreign.status_code,200,foreign.text)
+                self.assertNotEqual(foreign.json()["id"],draft.json()["id"])
+                def deny_keyed(expected,data=draft_payload):
+                    baseline=source_snapshot()
+                    denied=keyed_draft(data)
+                    self.assertEqual(denied.status_code,expected,denied.text)
+                    self.assertNotIn("cost",denied.json())
+                    self.assertEqual(source_snapshot(),baseline)
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET role='staff' WHERE id=?",(manager,))
+                deny_keyed(403)
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET role='manager',store_id=? WHERE id=?",(report_stores[1],manager))
+                deny_keyed(409)
+                deny_keyed(409,{**draft_payload,"supplier_id":other_sid,"listing_id":other_lid})
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET store_id=?,active=0 WHERE id=?",(store,manager))
+                deny_keyed(401)
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET active=1 WHERE id=?",(manager,))
+                self.assertEqual(keyed_draft().json(),draft.json())
                 draft_path=f"/api/v1/purchase-orders/{draft.json()['id']}"
                 draft_before=client.get(draft_path,headers=active_mh)
                 self.assertEqual(draft_before.status_code,200,draft_before.text)
@@ -1040,6 +1100,10 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(inactive_product.status_code,200,inactive_product.text)
                 self.assertEqual(inactive_product.json()["active"],0)
                 reject_source(active_mh,draft_payload)
+                unchanged=source_snapshot()
+                self.assertEqual(keyed_draft(key="ci-keyed-draft-unavailable").status_code,404)
+                self.assertEqual(keyed_draft().json(),draft.json())
+                self.assertEqual(source_snapshot(),unchanged)
                 self.assertEqual(client.get(draft_path,headers=active_mh).json(),draft_before.json())
                 # Deactivation blocks new orders, not the approval and receiving
                 # of already-created historical purchases.
@@ -1056,6 +1120,9 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertTrue(history["history_reconciled"])
                 self.assertEqual((history["listing_id"],history["qty"],history["received"]),(draft_lid,2,2))
                 reject_source(active_mh,draft_payload)
+                unchanged=source_snapshot()
+                self.assertEqual(keyed_draft().json(),draft.json())
+                self.assertEqual(source_snapshot(),unchanged)
                 active_product=client.patch(listing_path,headers=active_mh,json={"active":1})
                 self.assertEqual(active_product.status_code,200,active_product.text)
                 self.assertEqual(active_product.json()["active"],1)
@@ -1066,6 +1133,10 @@ class PostgresIntegration(unittest.TestCase):
                 inactive_supplier=client.patch(stale_supplier_path,headers=active_mh,json={**inactive,"expected":source})
                 self.assertEqual(inactive_supplier.status_code,200,inactive_supplier.text)
                 reject_source(active_mh,draft_payload)
+                unchanged=source_snapshot()
+                self.assertEqual(keyed_draft().json(),draft.json())
+                self.assertEqual(keyed_draft(key="ci-keyed-draft-unavailable").status_code,404)
+                self.assertEqual(source_snapshot(),unchanged)
                 active_supplier=client.patch(stale_supplier_path,headers=active_mh,json={**source,"expected":inactive})
                 self.assertEqual(active_supplier.status_code,200,active_supplier.text)
                 before=source_snapshot()
@@ -1082,6 +1153,12 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual((after["audit"][-1]["entity"],after["audit"][-1]["ref"],after["audit"][-1]["action"]),
                                  ("PO",new_draft.json()["id"],"Drafted"))
                 self.assertEqual(client.get(draft_path,headers=active_mh).json(),history)
+                fresh=keyed_draft(key="ci-keyed-draft-unavailable")
+                self.assertEqual(fresh.status_code,200,fresh.text)
+                self.assertNotEqual(fresh.json()["id"],draft.json()["id"])
+                final=source_snapshot()
+                self.assertEqual(keyed_draft(key="ci-keyed-draft-unavailable").json(),fresh.json())
+                self.assertEqual(source_snapshot(),final)
                 # Password rotation uses the existing least-privilege grants:
                 # verify current credentials, update only the actor, revoke sessions.
                 fh2=auth("ci-farmer@test.invalid","CI-farmer-test-password")

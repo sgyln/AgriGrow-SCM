@@ -829,25 +829,32 @@ test("purchase order reload replaces earlier rows with a retryable error and res
  assert.ok(h.requests.every(r=>r.method==="GET"));
 });
 
-test("procurement uncertainty blocks additional drafts and preserves manager-only review",async()=>{
+test("procurement uncertainty blocks additional drafts and exposes only manager same-key retry",async()=>{
  const h=await harness("manager");
- h.run('state.procurementDraftNotice={payload:{supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-18"},supplier:"Supply <unsafe>",product:"Rice <unsafe>",inFlight:false}');
- const markup=await h.render("Purchase orders");
+ h.fixture.draftWrite=()=>null;
+ h.fixture.dashboardPurchaseOrders=[draftCreated(),draftCreated({id:500})];
+ await h.action("newpo");
+ await bindProcurementDraft(h).send();
+ const markup=h.context.lastMarkup;
  assert.match(markup,/Draft creation not confirmed/);
  assert.match(markup,/Supply &lt;unsafe&gt;/);
- assert.match(markup,/PO-0401, PO-0402/);
- assert.doesNotMatch(markup,/data-act="newpo"/);
+ assert.match(markup,/PO-0499, PO-0500/);
+ assert.match(markup,/data-act="po-draft-retry"/);
+ assert.doesNotMatch(markup,/data-act="newpo"|po-draft-reviewed/);
  assert.match(await h.action("newpo"),/Review earlier draft/);
  await h.render("Purchase orders");
  h.run("state.procurementDraftNotice.inFlight=true");
- await assert.rejects(h.action("po-draft-reviewed"),/Review the purchase order list/);
+ assert.doesNotMatch(await h.render("Purchase orders"),/data-act="po-draft-retry"/);
+ const before=draftPosts(h).length;
+ await assert.rejects(h.action("po-draft-retry"));
+ assert.equal(draftPosts(h).length,before);
  h.run("state.procurementDraftNotice.inFlight=false");
- await h.action("po-draft-reviewed");
- assert.equal(h.run("state.procurementDraftNotice"),undefined);
- assert.match(h.context.lastMarkup,/data-act="newpo"/);
+ // Mere review never clears an unresolved keyed submission or creates again.
+ assert.equal(await h.run('procurementAction("po-draft-reviewed","")'),false);
+ assert.ok(h.run("state.procurementDraftNotice"));
  const staff=await harness("staff");
- staff.run('state.procurementDraftNotice={payload:{supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-18"},supplier:"Private supplier",product:"Private product"}');
- assert.doesNotMatch(await staff.render("Purchase orders"),/Private supplier|Unit cost|po-draft-reviewed/);
+ staff.run('state.procurementDraftNotice={actor:user,storeId:user.store_id,idem:"fixture-key",payload:{supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-18"},supplier:"Private supplier",product:"Private product"}');
+ assert.doesNotMatch(await staff.render("Purchase orders"),/Private supplier|Unit cost|po-draft-retry/);
 });
 test("receipt recovery treats 408 and 429 as ambiguous and locks in-flight actions",async()=>{
  const h=await harness("staff");
@@ -5549,7 +5556,7 @@ test("purchase order receipt confirmation requires a verified history reference 
 });
 
 // S13 validates both dependency snapshots before exposing any selectable IDs,
-// retains unresolved non-idempotent writes, and verifies the created record
+// retains unresolved keyed writes for explicit same-key retry, and verifies the created record
 // against fresh authenticated detail. All API fixtures stay in the Node VM.
 const draftValues={supplier_id:"301",listing_id:"101",qty:"5",cost:"15.00",eta:"2026-12-28"};
 const draftPayload={supplier_id:301,listing_id:101,qty:5,cost:1500,eta:"2026-12-28"};
@@ -5788,6 +5795,8 @@ test("PO draft stale-source rejection requires explicit verified refresh and pre
  h.fixture.draftWrite=({payload:submitted})=>{assert.deepEqual(submitted,{...payload,listing_id:105});return recovered;};
  await bindProcurementDraft(h,{...values,listing_id:"105"}).send();
  assert.equal(draftPosts(h).length,2);
+ assert.ok(draftPosts(h).every(post=>post.headers["Idempotency-Key"]));
+ assert.notEqual(draftPosts(h)[0].headers["Idempotency-Key"],draftPosts(h)[1].headers["Idempotency-Key"]);
  assert.equal(h.run("page"),"Purchase order detail");
  assert.match(h.context.lastMarkup,/PO-0499/);
  assert.match(h.run('document.querySelector("#toast").textContent'),/draft created/i);
@@ -5817,7 +5826,7 @@ test("PO draft stale-source rejection cannot lock a different screen or replacem
  }
 });
 
-test("PO draft ambiguous POST acknowledgements or detail reads never confirm or automatically repeat creation",async()=>{
+test("PO draft ambiguous POST acknowledgements or detail reads retain original key and require explicit verified recovery",async()=>{
  const scenarios=[
   [null,draftCreated()],
   [draftCreated({id:"499"}),draftCreated()],
@@ -5826,48 +5835,87 @@ test("PO draft ambiguous POST acknowledgements or detail reads never confirm or 
   [draftCreated({cost:1}),draftCreated()],
   [draftCreated({status:"Approved"}),draftCreated()],
   [draftCreated(),draftCreated({qty:4,outstanding:4})],
+  [draftCreated(),draftCreated({created:"2026-12-18T01:00:00Z"})],
   [draftCreated(),draftCreated({history_reconciled:false})],
   [draftCreated(),draftCreated({receipt_history:[{...po.receipt_history[0],accepted:0,rejected:1}],rejected_total:1})],
   [draftCreated(),null]
  ];
- const h=await harness("manager");
  for(const [ack,detail] of scenarios){
+  const h=await harness("manager");
   h.fixture.poDetails={499:detail};
   h.fixture.draftWrite=({payload})=>{assert.deepEqual(payload,draftPayload);return ack};
   h.fixture.dashboardPurchaseOrders=[draftCreated()];
   await h.action("newpo");
-  const before=draftPosts(h).length;
   await bindProcurementDraft(h).send();
-  assert.equal(draftPosts(h).length,before+1);
+  assert.equal(draftPosts(h).length,1);
+  const first=draftPosts(h)[0], idem=first.headers["Idempotency-Key"];
+  assert.ok(idem);
+  assert.equal(h.run("state.procurementDraftNotice.idem"),idem);
   assert.equal(h.run("state.procurementDraftNotice.inFlight"),false);
   assert.match(h.run('document.querySelector("#toast").textContent'),/not confirmed/i);
   assert.match(h.context.lastMarkup,/Draft creation not confirmed/);
   assert.doesNotMatch(h.context.lastMarkup,/data-act="newpo"/);
   assert.match(await h.action("newpo"),/Review earlier draft/);
-  assert.equal(draftPosts(h).length,before+1);
+  assert.equal(draftPosts(h).length,1);
   if(ack===null){
-   // A matching list is merely review context, not successful write proof.
-   // An unavailable/foreign list or obsolete rendered snapshot cannot clear review.
+   // A matching list is merely context, not successful write proof.
+   // An unavailable/foreign list or obsolete snapshot cannot permit retries.
    h.fixture.dashboardPurchaseOrders=[draftCreated({store_id:2})];
    await assert.rejects(h.render("Purchase orders"),/Purchase order data unavailable/i);
-   await assert.rejects(h.action("po-draft-reviewed"),/Review the purchase order list/);
+   await assert.rejects(h.action("po-draft-retry"));
    assert.ok(h.run("state.procurementDraftNotice"));
    h.fixture.dashboardPurchaseOrders=[draftCreated()];
    await h.render("Purchase orders");
    h.run("++renderId");
-   await assert.rejects(h.action("po-draft-reviewed"),/Review the purchase order list/);
+   await assert.rejects(h.action("po-draft-retry"));
    assert.ok(h.run("state.procurementDraftNotice"));
   }
+  await h.render("Catalog");
   await h.render("Purchase orders");
-  await h.action("po-draft-reviewed");
+  assert.equal(draftPosts(h).length,1,"navigation and refresh cannot replay automatically");
+
+  // An explicit retry uses the unchanged key/payload even after a rejection.
+  h.fixture.draftWrite=()=>({detail:"Original request not available"});
+  for(const status of [404,409,422,429,503]){
+   h.fixture.draftWriteStatus=status;
+   await h.action("po-draft-retry");
+   assert.ok(h.run("state.procurementDraftNotice"));
+   assert.equal(h.run("state.procurementDraftNotice.inFlight"),false);
+   assert.match(h.context.lastMarkup,/Draft creation not confirmed/);
+   assert.doesNotMatch(h.context.lastMarkup,/data-act="newpo"/);
+   const retry=draftPosts(h).at(-1);
+   assert.equal(retry.headers["Idempotency-Key"],idem);
+   assert.equal(retry.body,first.body);
+  }
+  delete h.fixture.draftWriteStatus;
+  // The server's original draft acknowledgement may be replayed even after
+  // current state progressed. Fresh verified identity/history proves creation.
+  h.fixture.draftWrite=()=>draftCreated();
+  h.fixture.poDetails={499:draftCreated({status:"Partial",received:2,outstanding:3,
+   rejected_total:1,receipt_history:po.receipt_history})};
+  const readStart=h.requests.length;
+  await h.action("po-draft-retry");
+  const retry=draftPosts(h).at(-1);
+  assert.equal(retry.body,first.body);
+  assert.equal(retry.headers["Idempotency-Key"],idem);
+  assert.ok(h.requests.slice(readStart).some(r=>r.method==="GET"&&r.endpoint==="/purchase-orders/499"));
+  assert.equal(h.run("state.procurementDraftNotice==null"),true);
+  assert.equal(h.run("page"),"Purchase order detail");
+  assert.match(h.context.lastMarkup,/PO-0499/);
+  assert.match(h.context.lastMarkup,/Partial/);
+  assert.match(h.run('document.querySelector("#toast").textContent'),/creation confirmed/i);
  }
- // Definitive write rejection is different from an unverifiable successful response.
+});
+
+test("PO draft first definitive validation rejection is editable, and later distinct valid submission receives new key",async()=>{
+ const h=await harness("manager");
  h.fixture.draftWrite=()=>({detail:"Invalid request"});h.fixture.draftWriteStatus=422;
  await h.action("newpo");
- await bindProcurementDraft(h).send();
+ const failed=bindProcurementDraft(h);
+ await failed.send();
  assert.equal(h.run("state.procurementDraftNotice==null"),true);
+ assert.equal(failed.button.disabled,false);
  delete h.fixture.draftWriteStatus;
- // A matching POST response alone is not enough; observe the fresh detail read.
  h.fixture.poDetails={499:draftCreated()};
  h.fixture.draftWrite=()=>draftCreated();
  await h.action("newpo");
@@ -5878,6 +5926,40 @@ test("PO draft ambiguous POST acknowledgements or detail reads never confirm or 
  assert.equal(h.run("page"),"Purchase order detail");
  assert.match(h.context.lastMarkup,/PO-0499/);
  assert.match(h.run('document.querySelector("#toast").textContent'),/draft created/i);
+ const [first,second]=draftPosts(h);
+ assert.ok(first.headers["Idempotency-Key"]&&second.headers["Idempotency-Key"]);
+ assert.notEqual(first.headers["Idempotency-Key"],second.headers["Idempotency-Key"]);
+});
+
+test("PO draft explicit retry locks duplicate clicks and cannot navigate or display success in an obsolete session",async()=>{
+ for(const change of ["navigation","session"]){
+  const h=await harness("manager");
+  h.fixture.draftWrite=()=>{throw Error("Synthetic timeout")};
+  h.fixture.dashboardPurchaseOrders=[draftCreated()];
+  await h.action("newpo");
+  await bindProcurementDraft(h).send();
+  const first=draftPosts(h)[0];
+  let release;
+  h.fixture.draftWrite=()=>new Promise(resolve=>{release=()=>resolve(draftCreated());});
+  h.fixture.poDetails={499:draftCreated()};
+  const retry=h.action("po-draft-retry");
+  await new Promise(setImmediate);
+  assert.equal(typeof release,"function");
+  assert.equal(h.run("state.procurementDraftNotice.inFlight"),true);
+  await assert.rejects(h.action("po-draft-retry"));
+  assert.equal(draftPosts(h).length,2);
+  assert.equal(draftPosts(h)[1].headers["Idempotency-Key"],first.headers["Idempotency-Key"]);
+  assert.equal(draftPosts(h)[1].body,first.body);
+  if(change==="session")h.run('state={};user={...fixtureUser};token="replacement-session";');
+  await h.render("Catalog");
+  const markup=h.context.lastMarkup;
+  release();await retry;
+  assert.equal(h.run("page"),"Catalog");
+  assert.equal(h.context.lastMarkup,markup);
+  assert.equal(h.run("state.procurementDraftNotice==null"),true);
+  if(change==="session")assert.doesNotMatch(h.run('document.querySelector("#toast").textContent'),/creation confirmed|draft created/i);
+  assert.equal(draftPosts(h).length,2);
+ }
 });
 
 // S14/S15 mutation tests use exact acknowledgement and fresh-detail fixtures.

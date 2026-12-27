@@ -3296,9 +3296,13 @@ class BrowserAcceptance(unittest.TestCase):
                      "QA sack", 27500, 5, 1, active),
                 ).lastrowid
 
+        draft_attempts = []
+
         def remove_fixtures():
             with sqlite3.connect(self.fixture_db) as db:
                 db.execute("PRAGMA foreign_keys=ON")
+                for key, _ in draft_attempts:
+                    db.execute("DELETE FROM idempotency WHERE key=?", (key,))
                 for supplier_id in supplier_ids.values():
                     for (po_id,) in db.execute("SELECT id FROM pos WHERE supplier_id=?", (supplier_id,)):
                         db.execute("DELETE FROM audit WHERE entity='PO' AND ref=?", (po_id,))
@@ -3328,8 +3332,15 @@ class BrowserAcceptance(unittest.TestCase):
 
         stock_before = unchanged_stock()
         requests = []
-        manager.on("request", lambda req: requests.append((req.method, urlsplit(req.url).path))
-                   if "/api/v1/" in req.url else None)
+
+        def observe(req):
+            path = urlsplit(req.url).path
+            if "/api/v1/" in path:
+                requests.append((req.method, path))
+            if req.method == "POST" and path == "/api/v1/purchase-orders":
+                draft_attempts.append((req.headers.get("idempotency-key"), req.post_data))
+
+        manager.on("request", observe)
         main = manager.locator("#main")
         form = main.locator("#procurementDraft")
         preview = main.locator("#procurementDraftPreview")
@@ -3509,12 +3520,13 @@ class BrowserAcceptance(unittest.TestCase):
                          (supplier_ids["own active"], listing_ids["replacement active"]))
 
         # A successful HTTP status with a mismatched acknowledgement is
-        # ambiguous: the real database write happened, but it is not safe to
-        # claim success or permit another draft before reviewing current rows.
+        # ambiguous: the real database write happened, but the client must not
+        # claim success or permit a distinct draft before explicit same-key recovery.
         open_draft()
         draft_values("7", "13.57", "2030-07-04")
         self.expect(preview).to_contain_text("94.99")
         created = []
+        before_uncertain = creation_rows()
 
         def mismatched_ack(route):
             if route.request.method != "POST":
@@ -3524,7 +3536,12 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(response.status, 200)
             record = response.json()
             created.append(record["id"])
-            route.fulfill(response=response, json={**record, "cost": record["cost"] + 1})
+            # Only the first reply is damaged. The retry exercises the same
+            # keyed backend contract and returns the original persisted ack.
+            if len(created) == 1:
+                route.fulfill(response=response, json={**record, "cost": record["cost"] + 1})
+            else:
+                route.fulfill(response=response)
 
         pattern = "**/api/v1/purchase-orders"
         manager.route(pattern, mismatched_ack)
@@ -3539,15 +3556,33 @@ class BrowserAcceptance(unittest.TestCase):
             attempted = get(f"/purchase-orders/{created[0]}")
             self.assertEqual((attempted["qty"], attempted["cost"], attempted["eta"]),
                              (7, 1357, "2030-07-04"))
-            main.get_by_role("button", name="I reviewed the purchase orders", exact=True).click()
+            after_uncertain = creation_rows()
+            self.assertEqual([len(after) - len(before) for before, after in zip(before_uncertain, after_uncertain)],
+                             [1, 1], "one real PO and one audit event")
+            # Ordinary list refresh cannot replay the pending submission.
+            main.get_by_role("button", name="Refresh", exact=True).click()
             self.ready(manager, "Purchase orders")
+            self.expect(warning).to_be_visible()
+            self.assertEqual(len(created), 1)
+            self.assertEqual(creation_rows(), after_uncertain)
+            main.get_by_role("button", name="Retry original draft", exact=True).click()
+            self.ready(manager, f"PO-{created[0]:04d}")
+            self.assertEqual(created, [created[0], created[0]])
+            self.expect(main.locator(".procurement-summary .pill")).to_have_text("Draft")
+            self.assertEqual(creation_rows(), after_uncertain)
+            self.assertIn(("GET", f"/api/v1/purchase-orders/{created[0]}"), requests)
+            self.go(manager, "Purchase orders", 1024)
             self.expect(warning).to_have_count(0)
             self.expect(main.get_by_role("button", name="Create purchase order", exact=True)).to_be_visible()
         finally:
             manager.unroute(pattern, mismatched_ack)
 
         self.assertEqual([(method, path) for method, path in requests if method != "GET"],
-                         [("POST", "/api/v1/purchase-orders")] * 3)
+                         [("POST", "/api/v1/purchase-orders")] * 4)
+        self.assertTrue(all(key for key, _ in draft_attempts))
+        self.assertEqual(len(draft_attempts), 4)
+        self.assertEqual(len({key for key, _ in draft_attempts}), 3)
+        self.assertEqual(draft_attempts[2], draft_attempts[3])
         self.assertEqual(unchanged_stock(), stock_before)
 
         # The manager-only draft route is not an entry point for other roles.
@@ -4114,18 +4149,21 @@ class BrowserAcceptance(unittest.TestCase):
         manager.get_by_label("Unit cost (PHP)").fill("75")
         self.expect(manager.locator("#procurementDraftPreview")).to_contain_text("300")
 
-        # The draft API is NOT idempotent. Drop a real successful response;
-        # the UI must report uncertainty and show current matching records,
-        # never silently submit a second identical draft.
+        # Lose a real successful keyed draft response. Recovery is explicit,
+        # and both attempts must be byte-identical with one persisted PO/audit.
         draft_pattern = "**/api/v1/purchase-orders"
-        draft_response = []
+        draft_response, draft_attempts = [], []
         def lose_draft(route):
             if route.request.method != "POST":
                 route.continue_()
                 return
+            draft_attempts.append((route.request.headers.get("idempotency-key"), route.request.post_data))
             result = route.fetch()
             draft_response.append((result.status, result.json()))
-            route.abort()
+            if len(draft_attempts) == 1:
+                route.abort()
+            else:
+                route.fulfill(response=result)
         manager.route(draft_pattern, lose_draft)
         manager.get_by_role("button", name="Save draft", exact=True).click()
         self.ready(manager, "Purchase orders")
@@ -4138,14 +4176,23 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(warning).to_contain_text(ref)
         self.expect(manager.get_by_role("button", name="Create purchase order", exact=True)).to_have_count(0)
         self.expect(manager.locator("#procurementTable tbody tr").filter(has_text="QA synthetic supplier")).to_have_count(1)
-        manager.get_by_role("button", name="I reviewed the purchase orders", exact=True).click()
-        self.ready(manager, "Purchase orders")
-        self.expect(warning).to_have_count(0)
-        self.expect(manager.get_by_role("button", name="Create purchase order", exact=True)).to_be_visible()
-        manager.unroute(draft_pattern, lose_draft)
-
-        manager.get_by_role("button", name="View " + ref, exact=True).click()
+        def draft_snapshot():
+            with sqlite3.connect(self.fixture_db) as db:
+                return (db.execute("SELECT * FROM pos WHERE supplier_id=(SELECT supplier_id FROM pos WHERE id=?) ORDER BY id",
+                                   (po_id,)).fetchall(),
+                        db.execute("SELECT * FROM audit WHERE entity='PO' AND ref=? ORDER BY id", (po_id,)).fetchall())
+        snapshot = draft_snapshot()
+        self.assertEqual([len(rows) for rows in snapshot], [1, 1])
+        self.assertEqual(len(draft_attempts), 1)
+        manager.get_by_role("button", name="Retry original draft", exact=True).click()
         self.ready(manager, ref)
+        self.assertEqual(len(draft_attempts), 2)
+        self.assertTrue(draft_attempts[0][0])
+        self.assertEqual(draft_attempts[0], draft_attempts[1])
+        self.assertEqual(draft_response[0], draft_response[1])
+        self.assertEqual(draft_snapshot(), snapshot)
+        self.expect(warning).to_have_count(0)
+        manager.unroute(draft_pattern, lose_draft)
         self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Draft")
         manager.get_by_role("button", name="Approve", exact=True).click()
         self.ready(manager, "Approve " + ref)

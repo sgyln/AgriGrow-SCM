@@ -195,6 +195,11 @@ class SecurityRegressions(unittest.TestCase):
                 for store in (1, 2)
             ]
 
+        request_key = "qa-keyed-draft-create"
+        with app.db(True) as c:
+            uid = app.insert_id(c, "INSERT INTO users(name,email,hash,role,store_id) VALUES(?,?,?,?,?)",
+                                ("QA keyed draft actor", "qa-keyed-draft@demo.test", app.password("QA-only-password-2026"), "manager", 1))
+
         def cleanup():
             with app.db(True) as c:
                 ids = [r["id"] for r in app.rows(c, "SELECT id FROM pos WHERE supplier_id IN (?,?) OR listing_id IN (?,?)",
@@ -203,7 +208,9 @@ class SecurityRegressions(unittest.TestCase):
                     c.execute("DELETE FROM receipts WHERE po_id=?", (id_,))
                     c.execute("DELETE FROM audit WHERE entity='PO' AND ref=?", (id_,))
                     c.execute("DELETE FROM pos WHERE id=?", (id_,))
-                c.execute("DELETE FROM idempotency WHERE key=?", ("qa-draft-recheck-history",))
+                c.execute("DELETE FROM idempotency WHERE key IN (?,?,?)", ("qa-draft-recheck-history", request_key, "qa-keyed-draft-unavailable"))
+                c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                c.execute("DELETE FROM users WHERE id=?", (uid,))
                 c.execute("DELETE FROM movements WHERE listing_id IN (?,?)", (lid, foreign_lid))
                 c.execute("DELETE FROM audit WHERE entity='Listing' AND ref IN (?,?)", (lid, foreign_lid))
                 c.execute("DELETE FROM audit WHERE entity='Supplier' AND ref IN (?,?)", (sid, foreign_sid))
@@ -218,9 +225,79 @@ class SecurityRegressions(unittest.TestCase):
                     "idempotency": app.rows(c, "SELECT * FROM idempotency ORDER BY user_id,operation,key")}
 
         payload = {"supplier_id": sid, "listing_id": lid, "qty": 2, "cost": 25, "eta": "2027-03-01"}
-        created = self.post("/purchase-orders", "manager", payload)
-        self.assertEqual(created.status_code, 200, created.text)
+        logged = self.login("qa-keyed-draft@demo.test")
+        self.assertEqual(logged.status_code, 200, logged.text)
+        actor_headers = {"Authorization": "Bearer " + logged.json()["token"]}
+        def keyed(data=payload, key=request_key, headers=actor_headers):
+            return self.client.post("/api/v1/purchase-orders", headers={**headers,"Idempotency-Key":key}, json=data)
+
+        before = snapshot()
+        for bad_key in ("", " ", "x"*151):
+            self.assertEqual(keyed(key=bad_key).status_code, 422)
+        self.assertEqual(snapshot(), before)
+        # Simultaneous identical requests must converge on exactly one durable
+        # Draft acknowledgement and one audit/idempotency row.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: keyed(), range(2)))
+        for result in results:
+            self.assertEqual(result.status_code, 200, result.text)
+        created = results[0]
+        self.assertEqual(results[1].json(), created.json())
+        after = snapshot()
+        for table in ("receipts", "movements", "listings", "suppliers"):
+            self.assertEqual(after[table], before[table])
+        for table in ("pos", "audit", "idempotency"):
+            self.assertEqual(len(after[table]), len(before[table])+1, table)
+        self.assertEqual((after["audit"][-1]["entity"], after["audit"][-1]["ref"], after["audit"][-1]["action"]),
+                         ("PO", created.json()["id"], "Drafted"))
+        stored = next(r for r in after["idempotency"] if r["user_id"] == uid and r["key"] == request_key)
+        import json
+        self.assertEqual(json.loads(stored["response"]), created.json())
         history_path = f"/purchase-orders/{created.json()['id']}"
+        # Reordering request fields must not invalidate the canonical fingerprint.
+        self.assertEqual(keyed(dict(reversed(list(payload.items())))).json(), created.json())
+        self.assertEqual(keyed({**payload, "eta":" 2027-03-01 "}).json(), created.json())
+        changed = (("supplier_id", foreign_sid), ("listing_id", foreign_lid), ("qty", 3),
+                   ("cost", 26), ("eta", "2027-03-02"))
+        for field, value in changed:
+            response = keyed({**payload, field:value})
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertNotIn("cost", response.json())
+        for role, status in ((None,401),("staff",403),("farmer",403),("admin",403)):
+            response = self.post("/purchase-orders", role, payload, request_key)
+            self.assertEqual(response.status_code, status, response.text)
+            self.assertNotIn("cost", response.json())
+        self.assertEqual(snapshot(), after)
+
+        # The same key is independently scoped to a different authorised
+        # actor; a foreign request cannot replay this actor's cached payload.
+        self.assertEqual(self.post("/purchase-orders", "manager2", payload, request_key).status_code, 404)
+        self.assertEqual(snapshot(), after)
+        actor2 = self.post("/purchase-orders", "manager2", {**payload,"supplier_id":foreign_sid,"listing_id":foreign_lid}, request_key)
+        self.assertEqual(actor2.status_code, 200, actor2.text)
+        self.assertNotEqual(actor2.json()["id"], created.json()["id"])
+
+        def denied(status, data=payload):
+            baseline = snapshot()
+            response = keyed(data)
+            self.assertEqual(response.status_code, status, response.text)
+            self.assertNotIn("cost", response.json())
+            self.assertEqual(snapshot(), baseline)
+
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='staff' WHERE id=?", (uid,))
+        denied(403)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='manager',store_id=2 WHERE id=?", (uid,))
+        denied(409)
+        denied(409, {**payload,"supplier_id":foreign_sid,"listing_id":foreign_lid})
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=1,active=0 WHERE id=?", (uid,))
+        denied(401)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET active=1 WHERE id=?", (uid,))
+        self.assertEqual(keyed().json(), created.json())
         initial = self.get(history_path, "manager").json()
         self.assertEqual((initial["supplier_id"], initial["listing_id"], initial["status"], initial["received"]),
                          (sid, lid, "Draft", 0))
@@ -245,6 +322,11 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual((deactivated.status_code, deactivated.json()["active"]), (200, 0))
         self.assertEqual(self.stock(lid)["active"], 0)
         reject("manager", payload)
+        unchanged = snapshot()
+        unavailable = keyed(key="qa-keyed-draft-unavailable")
+        self.assertEqual(unavailable.status_code, 404, unavailable.text)
+        self.assertEqual(keyed().json(), created.json())
+        self.assertEqual(snapshot(), unchanged)
         self.assertEqual(self.get(history_path, "manager").json(), initial)
 
         # A stale product selection cannot create another draft, but original
@@ -259,6 +341,9 @@ class SecurityRegressions(unittest.TestCase):
         self.assertTrue(historical["history_reconciled"])
         self.assertEqual((historical["listing_id"], historical["qty"], historical["received"]), (lid, 2, 2))
         reject("manager", payload)
+        unchanged = snapshot()
+        self.assertEqual(keyed().json(), created.json())
+        self.assertEqual(snapshot(), unchanged)
 
         # Reactivate the product: an inactive supplier must still independently
         # block new purchases. Restore the supplier, then create at zero cost.
@@ -271,6 +356,10 @@ class SecurityRegressions(unittest.TestCase):
         response = self.client.patch(supplier_path, headers=self.auth["manager"], json={**inactive, "expected": source})
         self.assertEqual(response.status_code, 200, response.text)
         reject("manager", payload)
+        unchanged = snapshot()
+        self.assertEqual(keyed().json(), created.json())
+        self.assertEqual(keyed(key="qa-keyed-draft-unavailable").status_code, 404)
+        self.assertEqual(snapshot(), unchanged)
         response = self.client.patch(supplier_path, headers=self.auth["manager"], json={**source, "expected": inactive})
         self.assertEqual(response.status_code, 200, response.text)
         before = snapshot()
@@ -287,6 +376,14 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual((after["audit"][-1]["entity"], after["audit"][-1]["ref"], after["audit"][-1]["action"]),
                          ("PO", valid.json()["id"], "Drafted"))
         self.assertEqual(self.get(history_path, "manager").json(), historical)
+        # Failed requests do not reserve a key. After repairing sources the
+        # same unused key permits one fresh Draft and no stock mutation.
+        fresh = keyed(key="qa-keyed-draft-unavailable")
+        self.assertEqual(fresh.status_code, 200, fresh.text)
+        self.assertNotEqual(fresh.json()["id"], created.json()["id"])
+        final = snapshot()
+        self.assertEqual(keyed(key="qa-keyed-draft-unavailable").json(), fresh.json())
+        self.assertEqual(snapshot(), final)
 
     def test_purchase_receipt_detail_validation_reconciliation_and_replay_scope(self):
         before = self.stock()["on_hand"]
