@@ -406,8 +406,16 @@ def po_detail(id:int,u=Depends(auth)):
 def create_po(p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
-        supplier=one(c,"SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(integer(p.get("supplier_id"),"Supplier",1),sid))
-        l=listing(c,integer(p.get("listing_id"),"Listing",1),sid)
+        # Options were active when the draft editor loaded, but either
+        # source may have been deactivated meanwhile. Recheck both in the
+        # existing authorized write transaction, not from client selections.
+        supplier_id=integer(p.get("supplier_id"),"Supplier",1)
+        listing_id=integer(p.get("listing_id"),"Listing",1)
+        supplier=c.execute("SELECT id FROM suppliers WHERE id=? AND store_id=? AND active=1",(supplier_id,sid)).fetchone()
+        l=c.execute("SELECT id FROM listings WHERE id=? AND store_id=? AND active=1",(listing_id,sid)).fetchone()
+        if supplier is None or l is None:
+            # Same response for missing, foreign and inactive sources.
+            fail(404,"Active supplier or product unavailable. Refresh draft data.")
         eta=string(p.get("eta"),"Expected date")
         try: parse_date(eta)
         except ValueError: fail(422,"Invalid expected date")
