@@ -312,14 +312,31 @@ def ledger(id:int,u=Depends(auth)):
     with authorized_db(u) as c:
         listing(c,id,store(u)); return rows(c,"SELECT * FROM movements WHERE listing_id=? ORDER BY id DESC",(id,))
 @app.post("/api/v1/listings")
-def create_listing(p:dict,u=Depends(auth)):
+def create_listing(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
-        try:
-            id=insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,threshold) VALUES(?,?,?,?,?,?,?)",(sid,string(p.get("sku"),"SKU"),string(p.get("name"),"Name"),string(p.get("category"),"Category"),string(p.get("unit"),"Unit"),integer(p.get("price"),"Price"),integer(p.get("threshold"),"Threshold")))
-        except (sqlite3.IntegrityError, DatabaseIntegrityError): fail(409,"SKU already exists")
-        audit(c,u,sid,"Listing",id,"Created")
-        after=listing(c,id,sid); notify_stock_transition(c,None,after); return after
+        allowed={"sku","name","category","unit","price","threshold"}
+        # Existing unkeyed clients retain their response and input contract.
+        if key is not None and set(p)-allowed: fail(422,"Unsupported listing fields")
+        v={k:string(p.get(k),label) for k,label in (("sku","SKU"),("name","Name"),("category","Category"),("unit","Unit"))}
+        v.update(price=integer(p.get("price"),"Price"),threshold=integer(p.get("threshold"),"Threshold"))
+        def run():
+            try:
+                id=insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,threshold) VALUES(?,?,?,?,?,?,?)",
+                    (sid,v["sku"],v["name"],v["category"],v["unit"],v["price"],v["threshold"]))
+            except (sqlite3.IntegrityError, DatabaseIntegrityError): fail(409,"SKU already exists")
+            audit(c,u,sid,"Listing",id,"Created")
+            after=listing(c,id,sid); notify_stock_transition(c,None,after)
+            return after if key is None else {**after,"request_key":key}
+        if key is None: return run()
+        if not key.strip(): fail(422,"Idempotency-Key required")
+        result=once(c,u,"listing-create",key,{"store_id":sid,**v},run)
+        # The receipt preserves the original zero-stock creation snapshot,
+        # never today's balance. Reauthorize the referenced listing on replay.
+        current=listing(c,result["id"],sid)
+        if any(current[k]!=result[k] for k in ("store_id","sku","name","category","unit")):
+            fail(409,"Original listing identity changed")
+        return result
 @app.patch("/api/v1/listings/{id}")
 def update_listing(id:int,p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
