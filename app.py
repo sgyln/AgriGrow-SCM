@@ -437,13 +437,21 @@ def create_po(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency
             fail(409,"Purchase order identity changed. Review the purchase orders.")
         return result
 @app.post("/api/v1/purchase-orders/{id}/approve")
-def approve(id:int,u=Depends(auth)):
+def approve(id:int,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
     with authorized_db(u,True) as c:
+        # Scope and authorize the current order before looking up any replay.
+        # Identity excludes mutable status/receipt counts and display names.
         p=po(c,id,sid)
-        if p["status"]!="Draft": fail(409,"Only drafts can be approved")
-        c.execute("UPDATE pos SET status='Approved' WHERE id=?",(id,)); audit(c,u,sid,"PO",id,"Approved")
-        return po(c,id,sid)
+        payload={k:p[k] for k in ("id","store_id","supplier_id","listing_id","qty","cost","eta","created")}
+        def run():
+            if p["status"]!="Draft": fail(409,"Only drafts can be approved")
+            c.execute("UPDATE pos SET status='Approved' WHERE id=?",(id,)); audit(c,u,sid,"PO",id,"Approved")
+            return po(c,id,sid)
+        if key is None:
+            return run() # Preserve the unkeyed contract for existing clients.
+        if not key.strip(): fail(422,"Idempotency-Key required")
+        return once(c,u,"po-approve",key,payload,run)
 @app.post("/api/v1/purchase-orders/{id}/receipts")
 def receive(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     sid=store(u)
