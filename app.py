@@ -36,10 +36,30 @@ def move(c,u,l,delta,kind,source,reason=""):
     c.execute("UPDATE listings SET on_hand=on_hand+? WHERE id=?",(delta,l["id"]))
     c.execute("INSERT INTO movements(listing_id,delta,kind,source,actor,reason,created) VALUES(?,?,?,?,?,?,?)",(l["id"],delta,kind,source,u["name"],reason,now()))
 def notify(c,uid,msg): c.execute("INSERT INTO notifications(user_id,message,created) VALUES(?,?,?)",(uid,msg,now()))
+
+def stock_alert_level(row):
+    if not row or row["active"]!=1: return 0
+    return 2 if row["available"]==0 else 1 if row["available"]<=row["threshold"] else 0
+
+def notify_stock_transition(c,before,after):
+    # Only entering a monitored alert band or worsening low -> zero emits an
+    # event. Use the committed operation's before/after availability, not an
+    # independent stale client read. Call only inside a serialized write.
+    level=stock_alert_level(after)
+    if level<=stock_alert_level(before): return
+    sid=after["store_id"]
+    status="Out of stock" if level==2 else "Low stock"
+    message=f"Stock alert: {after['name']} ({after['sku']}) — {status}; {after['available']} {after['unit']} available (threshold {after['threshold']})."
+    c.execute("""INSERT INTO notifications(user_id,message,created,stock_store_id)
+        SELECT u.id,?,?,u.store_id FROM users u JOIN stores s ON s.id=u.store_id
+        WHERE u.store_id=? AND u.role IN ('manager','staff') AND u.active=1 AND s.active=1""",
+        (message,now(),sid))
+
 def init():
     if backend() == "supabase":
         with db() as c:
             c.execute("SELECT id FROM stores LIMIT 1")
+            c.execute("SELECT stock_store_id FROM notifications LIMIT 1")
         return
     DB.parent.mkdir(parents=True,exist_ok=True)
     with db(True) as c:
@@ -55,10 +75,12 @@ def init():
         CREATE TABLE IF NOT EXISTS order_lines(id INTEGER PRIMARY KEY,order_id INTEGER REFERENCES orders(id),listing_id INTEGER REFERENCES listings(id),name TEXT,sku TEXT,unit TEXT,qty INTEGER CHECK(qty>0),price INTEGER,returned INTEGER DEFAULT 0 CHECK(returned>=0 AND returned<=qty));
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,listing_id INTEGER REFERENCES listings(id),delta INTEGER,kind TEXT,source TEXT,actor TEXT,reason TEXT,created TEXT);
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,store_id INTEGER,actor TEXT,entity TEXT,ref INTEGER,action TEXT,reason TEXT,created TEXT);
-        CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),message TEXT,created TEXT,read INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER REFERENCES users(id),message TEXT,created TEXT,read INTEGER DEFAULT 0,stock_store_id INTEGER REFERENCES stores(id));
         CREATE TABLE IF NOT EXISTS idempotency(user_id INTEGER,operation TEXT,key TEXT,fingerprint TEXT,response TEXT,PRIMARY KEY(user_id,operation,key));
         CREATE TABLE IF NOT EXISTS auth_attempts(key TEXT PRIMARY KEY,count INTEGER NOT NULL CHECK(count>=0),window_start INTEGER NOT NULL);
         """)
+        if not any(col["name"]=="stock_store_id" for col in c.execute("PRAGMA table_info(notifications)")):
+            c.execute("ALTER TABLE notifications ADD COLUMN stock_store_id INTEGER REFERENCES stores(id)")
         if c.execute("SELECT COUNT(*) FROM users").fetchone()[0]: return
         c.executemany("INSERT INTO stores(id,name,location) VALUES(?,?,?)",[(1,"AgriGrow Bacolod","Bacolod City"),(2,"Harvest Point","Silay City")])
         for name,email,role,sid in [("Maria Santos","manager@demo.test","manager",1),("Juan Reyes","farmer@demo.test","farmer",None),("Alex Cruz","staff@demo.test","staff",1),("System Admin","admin@demo.test","admin",None),("Lina Flores","manager2@demo.test","manager",2)]:
@@ -296,7 +318,8 @@ def create_listing(p:dict,u=Depends(auth)):
         try:
             id=insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,threshold) VALUES(?,?,?,?,?,?,?)",(sid,string(p.get("sku"),"SKU"),string(p.get("name"),"Name"),string(p.get("category"),"Category"),string(p.get("unit"),"Unit"),integer(p.get("price"),"Price"),integer(p.get("threshold"),"Threshold")))
         except (sqlite3.IntegrityError, DatabaseIntegrityError): fail(409,"SKU already exists")
-        audit(c,u,sid,"Listing",id,"Created"); return listing(c,id,sid)
+        audit(c,u,sid,"Listing",id,"Created")
+        after=listing(c,id,sid); notify_stock_transition(c,None,after); return after
 @app.patch("/api/v1/listings/{id}")
 def update_listing(id:int,p:dict,u=Depends(auth)):
     require(u,"manager"); sid=store(u)
@@ -306,7 +329,8 @@ def update_listing(id:int,p:dict,u=Depends(auth)):
         active=p.get("active",l["active"])
         if type(active)!=int or active not in (0,1): fail(422,"Invalid active status")
         c.execute("UPDATE listings SET price=?,threshold=?,active=? WHERE id=?",(price,threshold,active,id))
-        audit(c,u,sid,"Listing",id,"Updated"); return listing(c,id,sid)
+        audit(c,u,sid,"Listing",id,"Updated")
+        after=listing(c,id,sid); notify_stock_transition(c,l,after); return after
 @app.post("/api/v1/inventory/{id}/adjust")
 def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
@@ -320,7 +344,7 @@ def adjustment(id:int,p:dict,u=Depends(auth),key:str|None=Header(None,alias="Ide
             reason=string(p.get("reason"),"Reason")
             if l["available"]+delta<0: fail(409,"Adjustment would consume reserved stock")
             move(c,u,l,delta,"Adjustment","Manual",reason); audit(c,u,sid,"Inventory",id,"Adjusted",reason)
-            return listing(c,id,sid)
+            after=listing(c,id,sid); notify_stock_transition(c,l,after); return after
         return once(c,u,f"adjust:{id}",key,p,run)
 SUPPLIER_FIELDS=("name","contact","lead_days","active")
 def supplier_record(c,id,sid):
@@ -523,6 +547,7 @@ def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempote
             for l,qty in ls:
                 c.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,?,?)",(id,l["id"],l["name"],l["sku"],l["unit"],qty,l["price"]))
                 c.execute("UPDATE listings SET reserved=reserved+? WHERE id=?",(qty,l["id"]))
+                notify_stock_transition(c,l,listing(c,l["id"],sid))
             audit(c,u,sid,"Order",id,"Submitted"); notify(c,u["id"],f"Order ORD-{id:04d} submitted.")
             return order(c,id,u)
         return once(c,u,"submit_order",key,p,run)
@@ -577,12 +602,24 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
             audit(c,u,sid,"Order",id,action,reason); notify(c,o["farmer_id"],f"Order ORD-{id:04d}: {action} ({target}).")
             return order(c,id,u)
         return once(c,u,f"order:{id}:{action}",key,p,run)
+def notification_scope(u):
+    # Historical store events are no longer visible/actionable after a
+    # recipient changes store or leaves a store role. General notices retain
+    # the original recipient-only contract.
+    return (u["id"],u["store_id"] if u["role"] in ("manager","staff") else None)
+
 @app.get("/api/v1/notifications")
 def notifications(u=Depends(auth)):
-    with authorized_db(u) as c: return rows(c,"SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC",(u["id"],))
+    with authorized_db(u) as c:
+        result=rows(c,"SELECT id,user_id,message,created,read,stock_store_id FROM notifications WHERE user_id=? AND (stock_store_id IS NULL OR stock_store_id=?) ORDER BY id DESC",notification_scope(u))
+        for n in result:
+            sid=n.pop("stock_store_id")
+            if sid is not None: n.update(kind="stock_alert",store_id=sid)
+        return result
 @app.post("/api/v1/notifications/read")
 def mark_read(u=Depends(auth)):
-    with authorized_db(u,True) as c: c.execute("UPDATE notifications SET read=1 WHERE user_id=?",(u["id"],))
+    with authorized_db(u,True) as c:
+        c.execute("UPDATE notifications SET read=1 WHERE user_id=? AND (stock_store_id IS NULL OR stock_store_id=?)",notification_scope(u))
     return {"ok":True}
 @app.get("/api/v1/audit")
 def audits(u=Depends(auth)):
