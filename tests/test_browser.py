@@ -4267,7 +4267,7 @@ class BrowserAcceptance(unittest.TestCase):
         try:
             with manager.expect_request(lambda r: r.method == "GET" and urlsplit(r.url).path == f"/api/v1/purchase-orders/{po_id}"):
                 print_button.click()
-            manager.wait_for_function("window.__qaPrintCalls === 1")
+            manager.wait_for_function("() => window.__qaPrintCalls === 1")
             self.assertTrue(doc_requests)
             self.assertTrue(all(method == "GET" for method in doc_requests))
             self.assertEqual(draft_snapshot(), approval_snapshot)
