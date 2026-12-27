@@ -100,3 +100,7 @@
 .bi-outlook-unavailable p{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
 @media(max-width:1100px){.bi-report-overview{grid-template-columns:1fr}.bi-report-actions{justify-content:flex-start}}
 @media(max-width:570px){.bi-report-secondary{grid-template-columns:1fr}.bi-report-secondary>div{padding:10px 12px}.bi-report-metrics .bi-metric:last-child strong{font-size:19px}}
+
+/* Sales transaction detail appears only after an explicit selected-date action. */
+.bi-sales-detail:not(:empty){min-width:0;max-width:100%;border-top:1px solid var(--border);margin-top:20px;padding-top:16px}
+.bi-sales-detail:focus-visible{outline:2px solid var(--green);outline-offset:4px;border-radius:4px}

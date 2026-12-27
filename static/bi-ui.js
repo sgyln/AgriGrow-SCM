@@ -134,7 +134,8 @@ function biSalesPanel(r){
  return `<section class="card">
   ${biHead("Daily net sales","Completed order lines less accepted returns; grouped by recorded UTC completion date.")}
   ${biSalesBars(r)}
-  ${trend.length?`<details class="bi-details" open><summary>Daily source totals · ${fmt(trend.length)} dates</summary>${table(["Completion date (UTC)","Net sales (PHP)","Net units"],trend.map(x=>[e(x.date),biMoney(x.sales),fmt(x.units)]))}<p class="bi-note">Total: <strong>${biMoney(r.sales)}</strong> across ${fmt(biSum(trend,"units"))} recorded listing units. Mixed listing units are not converted to weight or volume.</p></details>`:""}
+  ${trend.length?`<details class="bi-details" open><summary>Daily source totals · ${fmt(trend.length)} dates</summary>${table(["Completion date (UTC)","Net sales (PHP)","Net units",...(biActions()?["Detail"]:[])],trend.map(x=>[e(x.date),biMoney(x.sales),fmt(x.units),...(biActions()?[btn("View lines","bi-sales-detail:"+x.date,"secondary","View sales lines for "+x.date)]:[])]))}<p class="bi-note">Total: <strong>${biMoney(r.sales)}</strong> across ${fmt(biSum(trend,"units"))} recorded listing units. Mixed listing units are not converted to weight or volume.</p></details>`:""}
+  ${biActions()?'<div id="biSalesDetail" class="bi-sales-detail" tabindex="-1" aria-live="polite"></div>':""}
   <p class="bi-note">Returns reduce the original completion-date total; this is not cash collected or an accounting statement. Export sales CSV requests the latest daily source rows using the applied filters. Refresh the report before comparing if transactions have changed.</p>
  </section>`;
 }
@@ -149,6 +150,61 @@ function biScopedExportReady(section,r=state.report){
 function biOrderExportReady(r=state.report){return biScopedExportReady("orders",r);}
 function biProcurementExportReady(r=state.report){return biScopedExportReady("purchasing",r);}
 function biInventoryExportReady(r=state.report){return biScopedExportReady("inventory",r);}
+// One selected UTC completion date; transaction detail contains no customer,
+// payment, contact or address data. Require exact reconciliation to the
+// verified, applied report before exposing any lines or claiming a total.
+function biSalesDetailValid(result,view){
+ const integer=n=>Number.isSafeInteger(n)&&n>=0,id=n=>integer(n)&&n>0;
+ const keys=["order_id","store_id","date","line_id","listing_id","name","sku","unit","category","qty","returned","price"];
+ if(!result||Object.keys(result).length!==4||result.date!==view.date||result.category!==view.filters.category||result.store_id!==view.store||
+  !Array.isArray(result.items)||!result.items.length||result.items.length>500)return false;
+ const seen=new Set(),pairs=new Set();let sales=0n,units=0n;
+ for(const x of result.items){
+  if(!x||Object.keys(x).length!==keys.length||!keys.every(k=>Object.hasOwn(x,k))||!id(x.order_id)||!id(x.line_id)||!id(x.listing_id)||
+   x.store_id!==view.store||x.date!==view.date||seen.has(x.line_id)||pairs.has(x.order_id+":"+x.listing_id)||
+   !["name","sku","unit","category"].every(k=>typeof x[k]==="string"&&x[k].trim())||
+   (view.filters.category&&x.category!==view.filters.category)||!id(x.qty)||!integer(x.returned)||x.returned>x.qty||!integer(x.price))return false;
+  seen.add(x.line_id);pairs.add(x.order_id+":"+x.listing_id);
+  const net=BigInt(x.qty-x.returned);units+=net;sales+=net*BigInt(x.price);
+ }
+ return sales===BigInt(view.sales)&&units===BigInt(view.units);
+}
+function biSalesDetailCurrent(view){
+ if(user?.role!=="manager"||state.biSalesDetailRequest!==view||!biScopedExportReady("sales",view.report)||
+  !biReportIdentityCurrent(view)||view.version!==renderId||view.sectionVersion!==state.biSectionVersion||!biSameFilters(view.filters,state.filters))return false;
+ const day=state.report.trend.find(x=>x.date===view.date);
+ return day?.sales===view.sales&&day?.units===view.units;
+}
+async function biSalesDetail(date){
+ if(user?.role!=="manager"||!biScopedExportReady("sales"))throw Error("Open the current verified Sales report first.");
+ const day=state.report.trend.find(x=>x.date===date);
+ if(!day)throw Error("Select a completion date in the current Sales report.");
+ const panel=document.querySelector("#biSalesDetail");if(!panel)throw Error("Open the current verified Sales report first.");
+ const previous=state.biSalesDetailRequest;
+ if(previous?.pending&&previous.date===date&&biSalesDetailCurrent(previous))return;
+ const view={...biReportIdentity(),report:state.report,version:renderId,sectionVersion:state.biSectionVersion,
+  filters:{...state.filters},date,sales:day.sales,units:day.units,pending:true};
+ state.biSalesDetailRequest=view;
+ const clos=btn("Close detail","bi-sales-close","secondary");
+ const heading=biHead("Sales lines · "+date,"UTC completion date · "+(view.filters.category||"All categories"),clos);
+ panel.innerHTML=heading+'<p role="status">Loading sales lines…</p>';
+ try{
+  const result=await api("/reports/sales-detail?"+new URLSearchParams({date,category:view.filters.category}));
+  if(!biSalesDetailCurrent(view))return;
+  if(!biSalesDetailValid(result,view))throw Error("Sales lines do not reconcile to the selected report. Refresh the report before retrying.");
+  panel.innerHTML=heading+table(["Order","Line","Product / SKU","Current category","Unit","Ordered","Returned","Net units","Unit price","Net sales"],result.items.map(x=>[
+   "ORD-"+String(x.order_id).padStart(4,"0"),e(x.line_id),e(x.name)+" · "+e(x.sku),e(x.category),e(x.unit),fmt(x.qty),fmt(x.returned),fmt(x.qty-x.returned),biMoney(x.price),biMoney((x.qty-x.returned)*x.price)
+  ]))+'<p class="bi-note">Reconciled to selected daily total: <strong>'+biMoney(view.sales)+'</strong> · '+fmt(view.units)+' net listing units. Prices are order-time snapshots; accepted returns reduce the original completion date. Category is the current listing category. No customer details are included.</p>';
+ }catch(ex){
+  if(!biSalesDetailCurrent(view))return;
+  const message=ex.status===422&&ex.message==="Completion date exceeds the supported 500-line detail limit"?"Sales detail is unavailable for this date. The supported limit is 500 lines.":
+   !ex.status&&ex.message==="Sales lines do not reconcile to the selected report. Refresh the report before retrying."?ex.message:"Sales detail could not be loaded. Retry or refresh the report.";
+  panel.innerHTML=heading+biEmpty("Sales detail unavailable",message)+btn("Retry sales detail","bi-sales-detail:"+date,"secondary");
+ }finally{
+  view.pending=false;
+  if(biSalesDetailCurrent(view))panel.focus();
+ }
+}
 function biOrderPanel(r,compact=false){
  const orders=biArray(r.orders), total=biSum(orders,"count");
  const queue=!compact&&biActions()?btn("Open order queue","nav:Orders","secondary"):"";
@@ -409,13 +465,14 @@ async function biScreen(){
  if(!current())return "";
  if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
  if(!biReportCore(report,filters))throw Error("The report response contains invalid or unreconciled totals. Refresh to try again.");
- state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
+ delete state.biSalesDetailRequest;state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
  state.biScopedExportView={...identity,report,version,filters:{...filters}};
  return biReportView(report,filters,stores);
 }
 function biSwitchTab(val){
  if(!biReportReady())return false;
  if(biSections()!==val)state.biSectionVersion=(state.biSectionVersion||0)+1;
+ delete state.biSalesDetailRequest;
  state.biTab=val;
  const panel=document.querySelector("#biBreakdown");
  if(!panel)return false;
@@ -465,8 +522,16 @@ async function biExport(kind="sales"){
  }
 }
 async function biAction(op,val,other){
- if(!["bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"].includes(op))return false;
+ if(!["bi-sales-detail","bi-sales-close","bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
+ if(op==="bi-sales-detail"){await biSalesDetail(val);return true;}
+ if(op==="bi-sales-close"){
+  if(user.role!=="manager"||!biScopedExportReady("sales"))throw Error("Open the current verified Sales report first.");
+  const previous=state.biSalesDetailRequest;delete state.biSalesDetailRequest;
+  const panel=document.querySelector("#biSalesDetail");if(panel)panel.innerHTML="";
+  if(previous)document.querySelector('[data-act="bi-sales-detail:'+previous.date+'"]')?.focus();
+  return true;
+ }
  if(["export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"].includes(op)){await biExport(op==="export"?"sales":op==="bi-orders-export"?"orders":op==="bi-procurement-export"?"procurement":op==="bi-inventory-export"?"inventory":"movements");return true;}
  if(op==="bi-open"||op==="bi-tab"){
   if(!biTabs.some(([id])=>id===val))throw Error("Unknown report section.");
