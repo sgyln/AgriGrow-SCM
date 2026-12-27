@@ -6065,6 +6065,24 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator("#biBreakdown tbody tr")).to_contain_text(f"₱{manager_cents/100:,.2f}")
         self.assertEqual(export(manager), expected_manager_csv)
 
+        # Drill-through is a fresh manager-scoped GET, bound to the applied
+        # category even when the visible filter control has an unsaved edit.
+        manager.locator('#biReportFilters select[name="category"]').select_option(value="Tools")
+        for width in (390, 1024):
+            manager.set_viewport_size({"width": width, "height": 900})
+            manager.get_by_role("button", name="View sales lines for "+day1, exact=True).click()
+            detail = manager.locator("#biSalesDetail")
+            self.expect(detail).to_contain_text("Reconciled to selected daily total")
+            self.expect(detail).to_contain_text(f"ORD-{one['id']:04d}")
+            self.expect(detail).to_contain_text(f"₱{manager_cents/100:,.2f}")
+            self.expect(detail).not_to_contain_text(f"ORD-{two['id']:04d}")
+            self.expect(detail).not_to_contain_text("Synthetic BI scenario")
+            self.expect(detail.locator("tbody tr")).to_have_count(1)
+            self.no_page_overflow(manager)
+            detail.get_by_role("button", name="Close detail", exact=True).click()
+            self.expect(detail.locator("table")).to_have_count(0)
+        manager.locator('#biReportFilters select[name="category"]').select_option(value="Seeds")
+
         # Tab switches retain unapplied form values, while the export
         # continues to use the applied (explicitly displayed) filters.
         manager.locator('#biReportFilters select[name="category"]').select_option(value="Tools")

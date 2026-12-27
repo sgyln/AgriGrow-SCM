@@ -146,6 +146,11 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdExport){fixture.holdExport=false;return await new Promise(resolve=>fixture.releaseExport=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/reports/sales-detail"){
+   const result=response(fixture.salesDetail,fixture.salesDetailStatus??200);
+   if(fixture.holdSalesDetail){fixture.holdSalesDetail=false;return await new Promise(resolve=>fixture.releaseSalesDetail=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/reports"){
    if(fixture.reportFailure)return response({detail:"Report unavailable"},503);
    // Default synthetic transactions are in Seeds on 2026-12-17; honor
@@ -8290,4 +8295,77 @@ test("supplier storage failure retains only in-memory recovery and edits never p
  const e=await harness("manager");await openSupplierWrite(e,true);
  supplierAck(e,null,[supplier]);await sendSupplier(e,supplierEditValues);
  assert.ok(!e.storage.has("agri_pending_supplier_create"));
+});
+
+const salesDetailLine={order_id:201,store_id:1,date:"2026-12-17",line_id:501,listing_id:101,name:"Rice <unsafe>",sku:"RICE-1",unit:"bag",category:"Seeds",qty:3,returned:1,price:12500};
+const salesDetailFixture={date:"2026-12-17",category:"Seeds",store_id:1,items:[salesDetailLine]};
+const salesDetailReads=h=>h.requests.filter(r=>r.endpoint==="/reports/sales-detail");
+const salesDetailMarkup=h=>h.run('document.querySelector("#biSalesDetail").innerHTML');
+async function openSalesDetail(h){
+ h.run('state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds"}');
+ return h.render("Reports");
+}
+test("manager sales detail uses applied filters, reconciles exact net line totals and can close",async()=>{
+ const h=await harness("manager");
+ assert.match(await openSalesDetail(h),/View sales lines for 2026-12-17/);
+ assert.equal(salesDetailReads(h).length,0);
+ h.fixture.salesDetail=salesDetailFixture;
+ h.run('document.querySelector("#biReportFilters [name=category]").value="Tools"');
+ await h.action("bi-sales-detail:2026-12-17");
+ assert.deepEqual(salesDetailReads(h)[0].query,{date:"2026-12-17",category:"Seeds"});
+ assert.equal(salesDetailReads(h)[0].method,"GET");
+ const markup=salesDetailMarkup(h);
+ assert.match(markup,/ORD-0201/);assert.match(markup,/Rice &lt;unsafe&gt;/);assert.match(markup,/₱125\.00/);assert.match(markup,/₱250\.00/);
+ assert.match(markup,/Reconciled to selected daily total/);
+ assert.doesNotMatch(markup,/<unsafe>|NaN/);
+ await h.action("bi-sales-close");assert.equal(salesDetailMarkup(h),"");
+ await assert.rejects(h.action("bi-sales-detail:2026-12-18"),/Select a completion date/);
+ assert.equal(salesDetailReads(h).length,1);
+ for(const role of ["admin","staff","farmer"]){
+  const a=await harness(role);
+  if(role==="admin")assert.doesNotMatch(await openSalesDetail(a),/bi-sales-detail:/);
+  await assert.rejects(a.action("bi-sales-detail:2026-12-17"),/unavailable for your role|current verified Sales report/);
+  assert.equal(salesDetailReads(a).length,0);
+ }
+});
+
+test("sales detail rejects wrong scope, duplicate, stale totals, unsafe shape and private fields",async()=>{
+ const h=await harness("manager");await openSalesDetail(h);
+ for(const [label,fixture] of [
+  ["scope",{...salesDetailFixture,store_id:2}],
+  ["category",{...salesDetailFixture,category:"Tools"}],
+  ["date",{...salesDetailFixture,date:"2026-12-18"}],
+  ["wrong line store",{...salesDetailFixture,items:[{...salesDetailLine,store_id:2}]}],
+  ["wrong line day",{...salesDetailFixture,items:[{...salesDetailLine,date:"2026-12-18"}]}],
+  ["wrong line category",{...salesDetailFixture,items:[{...salesDetailLine,category:"Tools"}]}],
+  ["duplicate",{...salesDetailFixture,items:[salesDetailLine,salesDetailLine]}],
+  ["unreconciled",{...salesDetailFixture,items:[{...salesDetailLine,returned:2}]}],
+  ["invalid return",{...salesDetailFixture,items:[{...salesDetailLine,returned:4}]}],
+  ["private extra field",{...salesDetailFixture,items:[{...salesDetailLine,contact:"private contact"}]}],
+  ["unsafe price",{...salesDetailFixture,items:[{...salesDetailLine,price:Number.MAX_SAFE_INTEGER+1}]}],
+  ["missing rows",{...salesDetailFixture,items:[]}]
+ ]){
+  h.fixture.salesDetail=fixture;await h.action("bi-sales-detail:2026-12-17");
+  assert.match(salesDetailMarkup(h),/Sales detail unavailable/,label);
+  assert.doesNotMatch(salesDetailMarkup(h),/ORD-0201|Reconciled to selected daily total|private contact/,label);
+ }
+ h.fixture.salesDetailStatus=422;h.fixture.salesDetail={detail:"Completion date exceeds the supported 500-line detail limit"};await h.action("bi-sales-detail:2026-12-17");
+ assert.match(salesDetailMarkup(h),/500 lines/);
+ h.fixture.salesDetailStatus=200;h.fixture.salesDetail=salesDetailFixture;
+ await h.action("bi-sales-detail:2026-12-17");assert.match(salesDetailMarkup(h),/Reconciled/);
+});
+
+test("sales detail ignores duplicate clicks and obsoleted responses across close, tabs, refresh and session change",async()=>{
+ const h=await harness("manager");await openSalesDetail(h);h.fixture.salesDetail=salesDetailFixture;
+ for(const change of [()=>h.action("bi-sales-close"),()=>h.action("bi-tab:orders"),()=>h.render("Reports"),()=>h.run('token="new-session"')]){
+  h.run('token="test-only";state.biTab="sales"');await openSalesDetail(h);
+  h.fixture.holdSalesDetail=true;
+  const before=salesDetailReads(h).length,flight=h.action("bi-sales-detail:2026-12-17");
+  await new Promise(setImmediate);
+  await h.action("bi-sales-detail:2026-12-17");
+  assert.equal(salesDetailReads(h).length,before+1);
+  await change();const markup=salesDetailMarkup(h);
+  h.fixture.releaseSalesDetail();await flight;
+  assert.equal(salesDetailMarkup(h),markup);assert.doesNotMatch(markup,/Reconciled/);
+ }
 });

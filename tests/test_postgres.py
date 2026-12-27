@@ -768,6 +768,25 @@ class PostgresIntegration(unittest.TestCase):
                     report_order(report_stores[1],"Completed",last_time,[foreign,foreign_mixed],next_time)
                     report_order(report_stores[0],"Cancelled",last_time,[retired])
 
+                sales_day="2043-06-03"
+                sales_path="/api/v1/reports/sales-detail"
+                sales_params={"date":sales_day,"category":order_category}
+                for headers,sid,lid in ((active_mh,store,second),(mh2,report_stores[1],foreign)):
+                    detail=client.get(sales_path,headers=headers,params=sales_params)
+                    self.assertEqual(detail.status_code,200,detail.text)
+                    value=detail.json()
+                    self.assertEqual((value["date"],value["category"],value["store_id"]),(sales_day,order_category,sid))
+                    self.assertEqual(len(value["items"]),1)
+                    line=value["items"][0]
+                    self.assertEqual((line["listing_id"],line["store_id"],line["date"],line["qty"],line["returned"],line["price"]),(lid,sid,sales_day,1,0,100))
+                    self.assertNotIn("contact",line)
+                    report=client.get("/api/v1/reports",headers=headers,params={"start":sales_day,"end":sales_day,"category":order_category})
+                    self.assertEqual(report.json()["trend"],[{"date":sales_day,"sales":100,"units":1}])
+                    self.assertEqual(client.get(sales_path,headers=headers,params={**sales_params,"store_id":sid}).status_code,422)
+                for headers in (ah,fh,sh):
+                    self.assertEqual(client.get(sales_path,headers=headers,params=sales_params).status_code,403)
+                self.assertEqual(client.get(sales_path,params=sales_params).status_code,401)
+
                 order_filters={"start":order_day,"end":order_day,"category":order_category}
                 order_csv="/api/v1/reports/export/orders"
                 def assert_order_export(headers,query,expected):
