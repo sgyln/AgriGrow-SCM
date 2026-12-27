@@ -102,6 +102,19 @@ class PostgresIntegration(unittest.TestCase):
                 unchanged_supplier=client.patch(supplier_path,headers=mh,json={**original_supplier,"expected":original_supplier})
                 self.assertEqual(unchanged_supplier.status_code,200,unchanged_supplier.text)
                 self.assertEqual(supplier_audit_count(),original_supplier_audit_count)
+                # Canonical PostgreSQL contact is NOT NULL. A valid legacy
+                # snapshot with raw NULL must conflict with the stored blank
+                # text, not be normalized into authorization to overwrite it.
+                stale_null={**original_supplier,"contact":None}
+                stale_edit=client.patch(supplier_path,headers=mh,json={**supplier_change,"expected":stale_null})
+                self.assertEqual(stale_edit.status_code,409,stale_edit.text)
+                self.assertEqual(client.patch(supplier_path,headers=mh,json={**supplier_change,"contact":None}).status_code,422)
+                for invalid_contact in ([],{},True,0,"x"*501):
+                    invalid=client.patch(supplier_path,headers=mh,json={**supplier_change,
+                        "expected":{**original_supplier,"contact":invalid_contact}})
+                    self.assertEqual(invalid.status_code,422,invalid.text)
+                self.assertEqual(supplier_snapshot(current_supplier()),original_supplier)
+                self.assertEqual(supplier_audit_count(),original_supplier_audit_count)
                 # Both editors start from the same exact row: one transaction
                 # commits and the other cannot overwrite it with stale data.
                 def supplier_edit(days):

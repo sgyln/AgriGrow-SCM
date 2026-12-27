@@ -4256,7 +4256,13 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(manager, "Purchase order document")
         self.expect(document).to_contain_text(ref)
         self.expect(manager.locator('#sidebar [data-act="nav:Purchase orders"]')).to_have_attribute("aria-current", "page")
-        manager.evaluate("""() => { window.__qaPrintCalls = 0; window.print = () => { window.__qaPrintCalls++; }; }""")
+        manager.evaluate("""() => {
+            window.__qaPrintCalls = 0;
+            window.print = () => {
+                window.__qaPrintCalls++;
+                document.documentElement.dataset.qaPrintCalls = String(window.__qaPrintCalls);
+            };
+        }""")
         print_button = manager.get_by_role("button", name="Print / save PDF", exact=True)
         detail_pattern = f"**/api/v1/purchase-orders/{po_id}"
         doc_requests = []
@@ -4267,7 +4273,9 @@ class BrowserAcceptance(unittest.TestCase):
         try:
             with manager.expect_request(lambda r: r.method == "GET" and urlsplit(r.url).path == f"/api/v1/purchase-orders/{po_id}"):
                 print_button.click()
-            manager.wait_for_function("() => window.__qaPrintCalls === 1")
+            # Locator assertion polls the test stub's DOM marker without the
+            # string evaluation that wait_for_function attempts in the page.
+            self.expect(manager.locator("html")).to_have_attribute("data-qa-print-calls", "1")
             self.assertTrue(doc_requests)
             self.assertTrue(all(method == "GET" for method in doc_requests))
             self.assertEqual(draft_snapshot(), approval_snapshot)
@@ -4711,13 +4719,22 @@ class BrowserAcceptance(unittest.TestCase):
         po_id = int(ref.split("-")[1])
         self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Draft")
 
+        # Simulate a pre-existing nullable legacy record exclusively in this
+        # test's disposable SQLite fixture. The historical PO remains linked.
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("UPDATE suppliers SET contact=NULL WHERE id=?", (supplier_id,))
+        self.assertIsNone(supplier()["contact"])
         self.go(manager, "Suppliers", 1024)
         manager.get_by_role("button", name="Details for " + name, exact=True).click()
         self.ready(manager, name)
         manager.get_by_role("button", name="Edit supplier", exact=True).click()
         self.ready(manager, "Edit supplier")
         self.expect(manager.get_by_label("Supplier name")).to_have_value(name)
+        self.expect(manager.get_by_label("Contact details")).to_have_value("")
+        self.expect(manager.locator("#mg-supplier-form")).to_contain_text(re.compile("contact not recorded", re.I))
+        self.expect(manager.locator("#mg-supplier-form")).to_contain_text(re.compile("blank", re.I))
         self.expect(manager.get_by_label("Lead time (days)")).to_have_value("2")
+        self.assertIsNone(supplier()["contact"])
         manager.get_by_label("Supplier name").fill(updated)
         manager.get_by_label("Contact details").fill("Synthetic updated desk")
         manager.get_by_label("Lead time (days)").fill("4")
@@ -4728,7 +4745,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator(".mg-details")).to_contain_text("4 days")
         self.expect(manager.locator("#main").get_by_text("Inactive", exact=True)).to_be_visible()
         self.expect(manager.locator("#main tbody tr").filter(has_text=ref)).to_have_count(1)
-        self.assertEqual(supplier()["active"], 0)
+        self.assertEqual((supplier()["active"], supplier()["contact"]), (0, "Synthetic updated desk"))
 
         # A deactivated supplier is excluded from new drafts, but the old
         # order remains linked to precisely the same supplier ID.
@@ -4764,8 +4781,11 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(staff.get_by_role("button", name="Edit supplier", exact=True)).to_have_count(0)
         self.expect(staff.locator("#main")).not_to_contain_text("Synthetic updated desk")
 
-        # A fresh write by another tab changes the expected snapshot. The
-        # original form must not silently replace that concurrent change.
+        # Recreate a legacy NULL only in the disposable fixture. A fresh write
+        # by another tab normalizes it to an empty string. The original form
+        # must treat NULL and "" as different optimistic-concurrency snapshots.
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("UPDATE suppliers SET contact=NULL WHERE id=?", (supplier_id,))
         self.go(manager, "Suppliers", 1024)
         manager.get_by_role("button", name="Details for " + updated, exact=True).click()
         self.ready(manager, updated)
@@ -4773,7 +4793,10 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(manager, "Edit supplier")
         previous = supplier()
         expected = {field: previous[field] for field in ("name", "contact", "lead_days", "active")}
-        concurrent = dict(expected, contact="Synthetic concurrent desk")
+        self.assertIsNone(expected["contact"])
+        self.expect(manager.get_by_label("Contact details")).to_have_value("")
+        self.expect(manager.locator("#mg-supplier-form")).to_contain_text(re.compile("contact not recorded", re.I))
+        concurrent = dict(expected, contact="")
         second = manager.request.patch(supplier_url + f"/{supplier_id}", headers=headers,
                                        data={**concurrent, "expected": expected})
         self.assertEqual(second.status, 200)
@@ -4782,8 +4805,8 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(manager, "Suppliers")
         warning = manager.locator(".mg-write-warning")
         self.expect(warning).to_contain_text("Supplier changed since editing")
-        self.expect(warning).to_contain_text("Synthetic concurrent desk")
-        self.assertEqual(supplier()["contact"], "Synthetic concurrent desk")
+        self.expect(warning).to_contain_text("Your attempted change was not applied")
+        self.assertEqual(supplier()["contact"], "")
         manager.get_by_role("button", name="I reviewed supplier records", exact=True).click()
         self.ready(manager, "Suppliers")
 
@@ -4793,7 +4816,9 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(manager, updated)
         manager.get_by_role("button", name="Edit supplier", exact=True).click()
         self.ready(manager, "Edit supplier")
-        self.expect(manager.get_by_label("Contact details")).to_have_value("Synthetic concurrent desk")
+        self.expect(manager.get_by_label("Contact details")).to_have_value("")
+        self.expect(manager.locator("#mg-supplier-form")).not_to_contain_text(re.compile("contact not recorded", re.I))
+        manager.get_by_label("Contact details").fill("Synthetic concurrent desk")
         manager.get_by_label("Supplier status").select_option(label="Active")
         pattern = f"**/api/v1/suppliers/{supplier_id}"
         writes = []

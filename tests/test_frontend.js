@@ -7259,13 +7259,54 @@ test("supplier same-name records may coexist; only the fresh newly acknowledged 
  assert.equal(h.run("managementState().selected"),304);
 });
 
-test("supplier edit on legacy null contact is unavailable with an honest message and no mutation",async()=>{
- const h=await harness("manager");h.fixture.suppliers=[{...supplier,contact:null}];
- let markup;try{markup=await h.action("editsupplier:301");}
- catch(err){assert.match(err.message,/supplier|contact|unavailable/i);return;}
- assert.doesNotMatch(markup,/id="mg-supplier-form"/);
- assert.match(markup,/contact|unavailable|cannot/i);
- assert.equal(supplierWrites(h).length,0);
+test("supplier legacy null contact can be repaired to a normalized string or blank using the exact raw snapshot",async()=>{
+ for(const [value,normalized] of [["  Revised synthetic contact  ","Revised synthetic contact"],["  ",""]]){
+  const h=await harness("manager");h.fixture.suppliers=[{...supplier,contact:null}];
+  const markup=await h.action("editsupplier:301");
+  assert.match(markup,/id="mg-supplier-form"/);
+  assert.match(markup,/name="contact" type="text" value=""/);
+  assert.match(markup,/contact not recorded/i);
+  assert.match(markup,/blank/i);
+  assert.equal(supplierWrites(h).length,0,"opening the form must not repair records implicitly");
+  const fields={...supplierEditFields,contact:normalized},ack={...supplier,...fields};
+  supplierAck(h,ack,[ack]);
+  const start=h.requests.length;
+  await sendSupplier(h,{...supplierEditValues,contact:value});
+  const calls=h.requests.slice(start),write=calls.find(r=>r.method==="PATCH");
+  assert.equal(supplierWrites(h).length,1);
+  assert.deepEqual(JSON.parse(write.body),{...fields,expected:{...supplierSnapshot,contact:null}});
+  assert.ok(calls.slice(calls.indexOf(write)+1).some(r=>r.method==="GET"&&r.endpoint==="/suppliers"));
+  assert.ok(!supplierPending(h));assert.match(supplierToast(h),supplierSuccess);
+  assert.equal(h.run("page"),"Supplier detail");
+ }
+});
+
+test("supplier stale null contact does not equal blank and acknowledgement retaining null never confirms repair",async()=>{
+ for(const variant of ["conflict","ack","fresh"]){
+  const h=await harness("manager"),legacy={...supplier,contact:null};
+  h.fixture.suppliers=[legacy];
+  assert.match(await h.action("editsupplier:301"),/id="mg-supplier-form"/);
+  const fields={...supplierEditFields,contact:""},ack={...supplier,...fields};
+  if(variant==="conflict"){
+   supplierAck(h,{detail:"Supplier changed since you opened the form. Review the current supplier before editing again."},[{...legacy,contact:""}]);
+   h.fixture.supplierWriteStatus=409;
+  }else supplierAck(h,variant==="ack"?{...ack,contact:null}:ack,[variant==="fresh"?{...ack,contact:null}:ack]);
+  const ui=await sendSupplier(h,{...supplierEditValues,contact:""});
+  assert.equal(supplierWrites(h).length,1);
+  assert.equal(JSON.parse(supplierWrites(h)[0].body).expected.contact,null);
+  assert.equal(JSON.parse(supplierWrites(h)[0].body).contact,"");
+  assert.ok(supplierPending(h));assert.equal(supplierPending(h).inFlight,false);
+  assert.doesNotMatch(supplierToast(h),supplierSuccess);
+  assert.match(h.context.lastMarkup,variant==="conflict"?/Supplier changed since editing/:/Supplier change not confirmed/);
+  await ui.send();assert.equal(supplierWrites(h).length,1);
+  if(variant==="conflict"){
+   await h.action("mg-supplier-reviewed");
+   const markup=await h.action("editsupplier:301");
+   assert.match(markup,/name="contact" type="text" value=""/);
+   assert.doesNotMatch(markup,/contact not recorded/i);
+   assert.equal(h.run("managementState().supplierExpected.contact"),"");
+  }
+ }
 });
 
 test("supplier create cannot claim an existing ID even when the fresh record matches the attempted fields",async()=>{

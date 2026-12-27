@@ -1709,6 +1709,28 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(po.status_code, 200, po.text)
         po_path = f"/purchase-orders/{po.json()['id']}"
 
+        # A historical SQLite row can have a raw NULL contact, unlike the
+        # canonical PostgreSQL schema. Preserve its optimistic snapshot and
+        # let the same-store manager repair it without losing PO continuity.
+        legacy = {**original, "contact": None}
+        legacy_change = {**updated, "expected": legacy}
+        self.assertEqual(patch_supplier(legacy_change).status_code, 409)
+        with app.db(True) as c:
+            c.execute("UPDATE suppliers SET contact=NULL WHERE id=? AND store_id=?", (sid, 1))
+        self.assertEqual(snapshot(supplier()), legacy)
+        self.assertEqual(self.get(po_path, "manager").json()["supplier_id"], sid)
+        self.assertEqual(patch_supplier(change).status_code, 409)
+        for role, code in ((None, 401), ("staff", 403), ("farmer", 403), ("admin", 403), ("manager2", 404)):
+            with self.subTest(legacy_role=role):
+                self.assertEqual(patch_supplier(legacy_change, role).status_code, code)
+        for invalid in ([], {}, True, 0, "x" * 501):
+            with self.subTest(invalid_snapshot_contact=invalid):
+                self.assertEqual(patch_supplier({**legacy_change, "expected": {**legacy, "contact": invalid}}).status_code, 422)
+        self.assertEqual(patch_supplier({**legacy_change, "contact": None}).status_code, 422)
+        self.assertEqual(snapshot(supplier()), legacy)
+        self.assertEqual(supplier_audit(), audit_after_create)
+
+        change = legacy_change
         edited = patch_supplier(change)
         self.assertEqual(edited.status_code, 200, edited.text)
         self.assertEqual(snapshot(edited.json()), updated)
@@ -1743,6 +1765,40 @@ class SecurityRegressions(unittest.TestCase):
         new_po = self.post("/purchase-orders", "manager", purchase)
         self.assertEqual(new_po.status_code, 200, new_po.text)
         self.assertEqual(new_po.json()["supplier_id"], sid)
+
+    def test_supplier_legacy_null_contact_can_be_repaired_to_blank(self):
+        # Simulate an existing local legacy row, not an API or production
+        # capability to write NULL. Blank text and NULL are distinct snapshots.
+        with app.db(True) as c:
+            sid = app.insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",
+                                (1, "Legacy blank contact QA", None, 1))
+        path = f"/api/v1/suppliers/{sid}"
+        raw = {"name": "Legacy blank contact QA", "contact": None, "lead_days": 1, "active": 1}
+        blank = {**raw, "contact": ""}
+        def current():
+            row = next(x for x in self.get("/suppliers", "manager").json() if x["id"] == sid)
+            return {k: row[k] for k in raw}
+        def audit_for_supplier():
+            with app.db() as c:
+                return app.rows(c, "SELECT * FROM audit WHERE entity='Supplier' AND ref=? ORDER BY id", (sid,))
+        def edit(payload):
+            return self.client.patch(path, headers=self.auth["manager"], json=payload)
+        self.assertEqual(current(), raw)
+        before = audit_for_supplier()
+        invalid = edit({**blank, "expected": blank})
+        self.assertEqual(invalid.status_code, 409, invalid.text)
+        self.assertEqual(current(), raw)
+        self.assertEqual(audit_for_supplier(), before)
+        repaired = edit({**blank, "expected": raw})
+        self.assertEqual(repaired.status_code, 200, repaired.text)
+        self.assertEqual((repaired.json()["id"], repaired.json()["store_id"]), (sid, 1))
+        self.assertEqual(current(), blank)
+        after = audit_for_supplier()
+        self.assertEqual(len(after), len(before) + 1)
+        self.assertEqual(edit({**blank, "lead_days": 2, "expected": raw}).status_code, 409)
+        self.assertEqual(edit({**blank, "expected": blank}).status_code, 200)
+        self.assertEqual(current(), blank)
+        self.assertEqual(audit_for_supplier(), after)
 
     def test_oversized_path_ids_and_invalid_status_rejected(self):
         invalid_id = 2**100
