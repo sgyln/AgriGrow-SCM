@@ -26,9 +26,55 @@ function procurementDraftWarning(rows){
  ${r.inFlight?"":btn("Retry original draft","po-draft-retry","secondary")}</section>`;
 }
 function procurementSameSession(captured,userAtStart){return state===captured&&user===userAtStart&&procurementAllowed()}
+// Approval recovery uses an immutable Draft identity and the original key.
+// Keys remain in this in-memory session; neither a refreshed status nor a
+// rejection of a replay identifies which request approved the purchase order.
+function procurementApprovalPending(id){
+ const r=state.procurementApprovalNotices?.[id];
+ if(!r||!manager()||r.actor!==user||r.actorId!==user.id||r.storeId!==user.store_id||r.session!==token){
+  if(state.procurementApprovalNotices)delete state.procurementApprovalNotices[id];
+  if(state.procurementApprovals)delete state.procurementApprovals[id];
+  return null;
+ }
+ return r;
+}
+function procurementApprovalRetryable(p,r){
+ return !!r&&r.id===p?.id&&typeof r.idem==="string"&&!!r.idem&&procurementValidDetail(r.before,r.id)&&
+  r.before.history_reconciled&&r.before.status==="Draft"&&procurementValidDetail(p,r.id)&&p.history_reconciled&&procurementPOIdentity(p,r.before);
+}
 function procurementApprovalNotice(p){
- if(!manager()||!state.procurementApprovalNotices?.[p.id])return "";
- return `<div class="banner procurement-approval-notice" role="alert"><strong>Approval response not confirmed.</strong><p>Review the current verified status: ${e(p.status)}. It does not prove which request changed the order. ${p.status==="Draft"?"Review this order before making another approval request.":"No further approval is needed."}</p>${p.history_reconciled&&!state.procurementApprovals?.[p.id]?btn("I reviewed this order","po-approval-reviewed:"+p.id,"secondary"):""}</div>`;
+ const r=procurementApprovalPending(p.id);if(!r)return "";
+ const verified=procurementApprovalRetryable(p,r);
+ return `<div class="banner procurement-approval-notice" role="alert"><strong>${r.inFlight?"Approval request in progress.":"Approval response not confirmed."}</strong><p>Current recorded status: ${e(p.status)}. The status alone does not prove which request changed the order. ${r.inFlight?"Wait for the server response.":!verified?"The original request is retained. Refresh to verify the purchase order identity and reconciled history before retrying.":r.retryRejected?"The retry was rejected. The original request is retained; retry only that request.":"Retry the original approval to confirm the same request. Recovery is available in this session only."}</p>${verified&&!r.inFlight?btn("Retry original approval","po-approval-retry:"+p.id,"secondary"):""}</div>`;
+}
+function procurementApprovalSame(captured,r){
+ return procurementSameSession(captured,r.actor)&&manager()&&r.actorId===user.id&&r.storeId===user.store_id&&r.session===token&&captured.procurementApprovalNotices?.[r.id]===r;
+}
+async function procurementApprovalAttempt(captured,r){
+ const same=()=>procurementApprovalSame(captured,r);
+ if(!same())return {type:"obsolete"};
+ let ack;
+ try{ack=await api("/purchase-orders/"+r.id+"/approve","POST",undefined,r.idem);}
+ catch(error){return same()?{type:"rejected",error}:{type:"obsolete"};}
+ if(!same())return {type:"obsolete"};
+ if(!procurementApprovalAcknowledged(ack,r.before))return {type:"uncertain"};
+ let detail;
+ try{detail=await api("/purchase-orders/"+r.id);}
+ catch{return {type:same()?"uncertain":"obsolete"};}
+ if(!same())return {type:"obsolete"};
+ if(!procurementApprovalRetryable(detail,r)||detail.status==="Draft")return {type:"uncertain"};
+ return {type:"confirmed"};
+}
+function procurementApprovalUnlock(captured,r){
+ r.inFlight=false;
+ delete captured.procurementApprovals[r.id];
+}
+async function procurementApprovalRefresh(id,requestedRender,message){
+ // Do not redirect from a newer selection, replace an unrelated form, or
+ // deliver a possibly misleading success toast after the user has moved on.
+ const onDetail=["Purchase order detail","Purchase order approval"].includes(page)&&procurementId()===id;
+ if(onDetail&&renderId===requestedRender){toast(message);await procurementNav("Purchase order detail",id);}
+ else if(onDetail||page==="Purchase orders")await render(true);
 }
 function procurementReceiptNotice(p){
  const pending=state.procurementPendings?.[p.id];
@@ -212,7 +258,7 @@ function procurementOverview(rows,today){
  return `<div class="procurement-list-overview"><div class="mg-stats" role="group" aria-label="Filter purchase orders">${procurementMetric("Open orders",open.length,"Approved or partially received","open")}${procurementMetric("Drafts",rows.filter(p=>p.status==="Draft").length,"Awaiting approval","Draft","procurement-draft-tone")}${procurementMetric("Overdue",overdue.length,"Open, past expected delivery","overdue","procurement-late-tone")}${procurementMetric("Received",rows.filter(p=>p.status==="Received").length,"Fully accepted · all time","Received")}</div><p class="muted procurement-list-note">Store-wide counts · overdue as of ${e(today)} (Philippine date). Select a card to filter.</p></div>`;
 }
 function procurementTable(rows,today){
- return table(["Reference","Supplier / item","Order date","Expected delivery","Ordered","Accepted","Outstanding",...(manager()?["Ordered cost"]:[]),"Status","Action"],rows.map(p=>[`<strong>${e(poRef(p.id))}</strong>`,`<strong>${e(p.supplier)}</strong><div class="muted">${e(p.product)} · ${e(p.sku)}</div>`,e(date(p.created)),e(p.eta),fmt(p.qty),fmt(p.received),fmt(p.qty-p.received),...(manager()?[e(procurementOrderedCost(p))]:[]),`<div class="procurement-status">${pill(p.status)}${procurementOverdue(p,today)?'<span class="pill bad">Overdue</span>':""}</div>`,`<div class="actions">${btn("Details","po:"+p.id,"secondary","View "+poRef(p.id))}${poActions(p)}</div>`]));
+ return table(["Reference","Supplier / item","Order date","Expected delivery","Ordered","Accepted","Outstanding",...(manager()?["Ordered cost"]:[]),"Status","Action"],rows.map(p=>[`<strong>${e(poRef(p.id))}</strong>`,`<strong>${e(p.supplier)}</strong><div class="muted">${e(p.product)} · ${e(p.sku)}</div>`,e(date(p.created)),e(p.eta),fmt(p.qty),fmt(p.received),fmt(p.qty-p.received),...(manager()?[e(procurementOrderedCost(p))]:[]),`<div class="procurement-status">${pill(p.status)}${procurementOverdue(p,today)?'<span class="pill bad">Overdue</span>':""}${procurementApprovalPending(p.id)&&!state.procurementApprovals?.[p.id]?'<span class="pill warn">Approval unconfirmed</span>':""}</div>`,`<div class="actions">${btn("Details","po:"+p.id,"secondary","View "+poRef(p.id))}${poActions(p)}</div>`]));
 }
 function procurementListContent(rows,all,today){
  if(rows.length)return procurementTable(rows,today);
@@ -230,6 +276,8 @@ function procurementFiltered(){
 async function procurementScreen(){
  if(!procurementPages.includes(page))return null;
  if(!procurementAllowed())throw Error("Purchasing is unavailable for this role.");
+ // Clear out-of-scope locks before building row actions, including staff views.
+ for(const id of new Set([...Object.keys(state.procurementApprovalNotices||{}),...Object.keys(state.procurementApprovals||{})]))procurementApprovalPending(id);
  state.procurementRecord=null;
  const captured=state, requestedUser=user, requestedPage=page, requestedRender=renderId;
  const current=()=>procurementSameSession(captured,requestedUser)&&page===requestedPage&&renderId===requestedRender;
@@ -279,7 +327,7 @@ async function procurementScreen(){
  state.procurementRecord=p;state.procurementRecordVersion=requestedRender;
  if(page==="Purchase order detail"||!p.history_reconciled)return procurementDetailContent(p);
  if(page==="Purchase order approval"){
-  if(manager()&&state.procurementApprovalNotices?.[id])return procurementDetailContent(p);
+  if(procurementApprovalPending(id))return procurementDetailContent(p);
   if(!manager()||p.status!=="Draft")return title(poRef(id),"This purchase order is not awaiting manager approval.",poBack(id))+procurementSummary(p);
   if(state.procurementApprovals?.[id])return title(poRef(id),"Approval request is in progress.",poBack(id))+procurementSummary(p);
   return title("Approve "+poRef(id),"Review this order before opening it for receiving.",poBack(id))+`<div class="procurement-layout">${procurementSummary(p)}<form id="procurementApprove" class="card fields"><h2>Approval</h2><p>Approving the purchase order enables authorized staff to receive goods. Approval does not change stock.</p><div class="error" role="alert" id="procurementApproveError"></div><button type="submit">Approve purchase order</button>${poBack(id)}</form></div>`;
@@ -307,11 +355,24 @@ async function procurementAction(op,val){
   const recovery=procurementDraftRecovery();if(recovery)recovery.refreshRender=renderId+1;
   await render(true);return true;
  }
- if(op==="po-approval-reviewed"){
-  const p=state.procurementRecord;
+ if(op==="po-approval-retry"){
+  const p=state.procurementRecord,r=procurementApprovalPending(id);
   if(!manager()||!["Purchase order detail","Purchase order approval"].includes(page)||procurementId()!==id||
-   state.procurementRecordVersion!==renderId||!procurementValidDetail(p,id)||!p.history_reconciled||!state.procurementApprovalNotices?.[id]||state.procurementApprovals?.[id])throw Error("Review the current purchase order first.");
-  delete state.procurementApprovalNotices[id];await procurementNav("Purchase order detail",id);return true;
+   state.procurementRecordVersion!==renderId||!procurementApprovalRetryable(p,r)||r.inFlight||state.procurementApprovals?.[id])throw Error("Review the current purchase order first.");
+  const captured=state,requestedRender=renderId;
+  r.inFlight=true;(captured.procurementApprovals||={})[id]=true;
+  const retry=document.querySelector('[data-act="po-approval-retry:'+id+'"]');if(retry)retry.disabled=true;
+  const result=await procurementApprovalAttempt(captured,r);
+  if(!procurementApprovalSame(captured,r))return true;
+  procurementApprovalUnlock(captured,r);
+  if(result.type==="confirmed"){
+   delete captured.procurementApprovalNotices[id];
+   await procurementApprovalRefresh(id,requestedRender,"Purchase order approved");
+  }else{
+   r.retryRejected=result.type==="rejected"&&procurementDefinitive(result.error);
+   await procurementApprovalRefresh(id,requestedRender,r.retryRejected?"Approval retry rejected. Original request remains unconfirmed.":"Approval response not confirmed. Retry the original request from the verified detail.");
+  }
+  return true;
  }
  if(op==="po-draft-retry"){
   const r=procurementDraftPending();
@@ -400,25 +461,39 @@ function procurementBind(){
 
  const approve=document.querySelector("#procurementApprove");
  const boundRecord=state.procurementRecord,boundId=procurementId(),boundState=state,boundActor=user,boundRender=renderId;
+ const boundApprovalActorId=user?.id,boundApprovalStore=user?.store_id,boundApprovalSession=token;
  const formCurrent=(form,expected)=>form.isConnected&&page===expected&&renderId===boundRender&&procurementSameSession(boundState,boundActor)&&procurementId()===boundId&&state.procurementRecord===boundRecord&&boundRecord?.history_reconciled===true;
  if(approve)approve.addEventListener("submit",async ev=>{
-  ev.preventDefault();const b=approve.querySelector("button[type=submit]"),id=boundId;
-  if(!formCurrent(approve,"Purchase order approval")||b.disabled||!manager()||boundRecord.status!=="Draft"||state.procurementApprovals?.[id]||state.procurementApprovalNotices?.[id])return;b.disabled=true;
-  const captured=state, requestedUser=user, same=()=>procurementSameSession(captured,requestedUser);
+  ev.preventDefault();
+  const b=approve.querySelector("button[type=submit]"),err=approve.querySelector("#procurementApproveError"),id=boundId;
+  if(!formCurrent(approve,"Purchase order approval")||b.disabled||!manager()||state.procurementRecordVersion!==renderId||
+   boundApprovalActorId!==user.id||boundApprovalStore!==user.store_id||boundApprovalSession!==token||
+   !procurementValidDetail(boundRecord,id)||boundRecord.status!=="Draft"||procurementApprovalPending(id)||state.procurementApprovals?.[id])return;
+  const captured=state,requestedRender=renderId;
+  const before=Object.freeze({...boundRecord,receipt_history:Object.freeze(boundRecord.receipt_history.map(row=>Object.freeze({...row})))});
+  const r={id,actor:user,actorId:user.id,storeId:user.store_id,session:token,before,idem:key(),inFlight:true};
+  (captured.procurementApprovalNotices||={})[id]=r;
   (captured.procurementApprovals||={})[id]=true;
-  const refresh=async()=>{if(approve.isConnected||procurementPages.includes(page)&&procurementId()===id&&page!=="Purchase orders"&&page!=="Purchase order draft")await procurementNav("Purchase order detail",id);else if(page==="Purchase orders")await render(true)};
-  const uncertain=async()=>{if(!same())return;delete captured.procurementApprovals[id];(captured.procurementApprovalNotices||={})[id]=true;toast("Approval response not confirmed. Review the current purchase order status.");await refresh();};
-  let ack;
-  try{ack=await api("/purchase-orders/"+id+"/approve","POST");}
-  catch(ex){if(!same())return;if(!procurementDefinitive(ex)){await uncertain();return;}delete captured.procurementApprovals[id];toast("Approval rejected. Review the current purchase order.");await refresh();return;}
-  if(!same())return;
-  if(!procurementApprovalAcknowledged(ack,boundRecord)){await uncertain();return;}
-  let detail;
-  try{detail=await api("/purchase-orders/"+id);}
-  catch{await uncertain();return;}
-  if(!same())return;
-  if(!procurementValidDetail(detail,id)||!detail.history_reconciled||!procurementPOIdentity(detail,boundRecord)||detail.status==="Draft"){await uncertain();return;}
-  delete captured.procurementApprovals[id];toast("Purchase order approved");await refresh();
+  b.disabled=true;err.textContent="";
+  const result=await procurementApprovalAttempt(captured,r);
+  if(!procurementApprovalSame(captured,r))return;
+  procurementApprovalUnlock(captured,r);
+  if(result.type==="confirmed"){
+   delete captured.procurementApprovalNotices[id];
+   await procurementApprovalRefresh(id,requestedRender,"Purchase order approved");
+   return;
+  }
+  // Initial conflict is ambiguous; retain the original request. A fresh
+  // definitive non-conflict rejection has not confirmed an approval.
+  if(result.type==="rejected"&&procurementDefinitive(result.error)&&result.error.status!==409){
+   delete captured.procurementApprovalNotices[id];
+   const message="Approval rejected. Review the current purchase order.";
+   if(result.error.status===422&&formCurrent(approve,"Purchase order approval")){
+    err.textContent=message;b.disabled=false;toast(message);return;
+   }
+   await procurementApprovalRefresh(id,requestedRender,message);return;
+  }
+  await procurementApprovalRefresh(id,requestedRender,"Approval response not confirmed. Retry the original request from the verified detail.");
  });
 
  const receipt=document.querySelector("#procurementReceipt");
