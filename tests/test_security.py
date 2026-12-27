@@ -179,6 +179,115 @@ class SecurityRegressions(unittest.TestCase):
                     response = self.post("/purchase-orders", "manager", {**payload, field: value})
                     self.assert_client_error(response, f"{field}={value!r}")
 
+    def test_purchase_draft_rechecks_active_scoped_sources(self):
+        # These fixtures live only in this class's disposable SQLite database.
+        # Real manager requests create the draft, then deactivate its previously
+        # selected product. A stale new draft must not write ANY business rows.
+        with app.db(True) as c:
+            sid, foreign_sid = [
+                app.insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",
+                              (store, f"QA draft supplier {store}", "", 2))
+                for store in (1, 2)
+            ]
+            lid, foreign_lid = [
+                app.insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand) VALUES(?,?,?,?,?,?,?)",
+                              (store, "QA-DRAFT-RECHECK", f"QA draft product {store}", "Seeds", "bag", 500, 0))
+                for store in (1, 2)
+            ]
+
+        def cleanup():
+            with app.db(True) as c:
+                ids = [r["id"] for r in app.rows(c, "SELECT id FROM pos WHERE supplier_id IN (?,?) OR listing_id IN (?,?)",
+                                                  (sid, foreign_sid, lid, foreign_lid))]
+                for id_ in ids:
+                    c.execute("DELETE FROM receipts WHERE po_id=?", (id_,))
+                    c.execute("DELETE FROM audit WHERE entity='PO' AND ref=?", (id_,))
+                    c.execute("DELETE FROM pos WHERE id=?", (id_,))
+                c.execute("DELETE FROM idempotency WHERE key=?", ("qa-draft-recheck-history",))
+                c.execute("DELETE FROM movements WHERE listing_id IN (?,?)", (lid, foreign_lid))
+                c.execute("DELETE FROM audit WHERE entity='Listing' AND ref IN (?,?)", (lid, foreign_lid))
+                c.execute("DELETE FROM audit WHERE entity='Supplier' AND ref IN (?,?)", (sid, foreign_sid))
+                c.execute("DELETE FROM listings WHERE id IN (?,?)", (lid, foreign_lid))
+                c.execute("DELETE FROM suppliers WHERE id IN (?,?)", (sid, foreign_sid))
+        self.addCleanup(cleanup)
+
+        def snapshot():
+            with app.db() as c:
+                return {table: app.rows(c, f"SELECT * FROM {table} ORDER BY id")
+                        for table in ("pos", "audit", "receipts", "movements", "listings", "suppliers")} | {
+                    "idempotency": app.rows(c, "SELECT * FROM idempotency ORDER BY user_id,operation,key")}
+
+        payload = {"supplier_id": sid, "listing_id": lid, "qty": 2, "cost": 25, "eta": "2027-03-01"}
+        created = self.post("/purchase-orders", "manager", payload)
+        self.assertEqual(created.status_code, 200, created.text)
+        history_path = f"/purchase-orders/{created.json()['id']}"
+        initial = self.get(history_path, "manager").json()
+        self.assertEqual((initial["supplier_id"], initial["listing_id"], initial["status"], initial["received"]),
+                         (sid, lid, "Draft", 0))
+
+        def reject(role, data, expected=404):
+            before = snapshot()
+            rejected = self.post("/purchase-orders", role, data)
+            self.assertEqual(rejected.status_code, expected, rejected.text)
+            if expected == 404:
+                self.assertEqual(rejected.json(), {"detail": "Active supplier or product unavailable. Refresh draft data."})
+            self.assertEqual(snapshot(), before)
+
+        for role, code in ((None, 401), ("staff", 403), ("farmer", 403), ("admin", 403), ("manager2", 404)):
+            with self.subTest(role=role):
+                reject(role, payload, code)
+        for field, value in (("supplier_id", foreign_sid), ("listing_id", foreign_lid),
+                             ("supplier_id", 2147483647), ("listing_id", 2147483647)):
+            with self.subTest(field=field, value=value):
+                reject("manager", {**payload, field: value})
+
+        deactivated = self.client.patch(f"/api/v1/listings/{lid}", headers=self.auth["manager"], json={"active": 0})
+        self.assertEqual((deactivated.status_code, deactivated.json()["active"]), (200, 0))
+        self.assertEqual(self.stock(lid)["active"], 0)
+        reject("manager", payload)
+        self.assertEqual(self.get(history_path, "manager").json(), initial)
+
+        # A stale product selection cannot create another draft, but original
+        # orders and their receipt history must retain the existing workflow.
+        approved = self.post(history_path + "/approve", "manager", {})
+        self.assertEqual((approved.status_code, approved.json()["status"]), (200, "Approved"))
+        received = self.post(history_path + "/receipts", "staff", {"accepted": 2}, "qa-draft-recheck-history")
+        self.assertEqual(received.status_code, 200, received.text)
+        self.assertEqual((received.json()["status"], received.json()["received"]), ("Received", 2))
+        self.assertEqual((self.stock(lid)["active"], self.stock(lid)["on_hand"]), (0, 2))
+        historical = self.get(history_path, "manager").json()
+        self.assertTrue(historical["history_reconciled"])
+        self.assertEqual((historical["listing_id"], historical["qty"], historical["received"]), (lid, 2, 2))
+        reject("manager", payload)
+
+        # Reactivate the product: an inactive supplier must still independently
+        # block new purchases. Restore the supplier, then create at zero cost.
+        reactivated = self.client.patch(f"/api/v1/listings/{lid}", headers=self.auth["manager"], json={"active": 1})
+        self.assertEqual((reactivated.status_code, reactivated.json()["active"]), (200, 1))
+        supplier = next(s for s in self.get("/suppliers", "manager").json() if s["id"] == sid)
+        source = {k: supplier[k] for k in ("name", "contact", "lead_days", "active")}
+        inactive = {**source, "active": 0}
+        supplier_path = f"/api/v1/suppliers/{sid}"
+        response = self.client.patch(supplier_path, headers=self.auth["manager"], json={**inactive, "expected": source})
+        self.assertEqual(response.status_code, 200, response.text)
+        reject("manager", payload)
+        response = self.client.patch(supplier_path, headers=self.auth["manager"], json={**source, "expected": inactive})
+        self.assertEqual(response.status_code, 200, response.text)
+        before = snapshot()
+        valid = self.post("/purchase-orders", "manager", {**payload, "cost": 0})
+        self.assertEqual(valid.status_code, 200, valid.text)
+        self.assertEqual((valid.json()["listing_id"], valid.json()["cost"], valid.json()["status"], valid.json()["received"]),
+                         (lid, 0, "Draft", 0))
+        after = snapshot()
+        for table in ("receipts", "movements", "listings", "suppliers", "idempotency"):
+            self.assertEqual(after[table], before[table])
+        self.assertEqual(after["pos"][:-1], before["pos"])
+        self.assertEqual(len(after["pos"]), len(before["pos"]) + 1)
+        self.assertEqual(after["audit"][:-1], before["audit"])
+        self.assertEqual((after["audit"][-1]["entity"], after["audit"][-1]["ref"], after["audit"][-1]["action"]),
+                         ("PO", valid.json()["id"], "Drafted"))
+        self.assertEqual(self.get(history_path, "manager").json(), historical)
+
     def test_purchase_receipt_detail_validation_reconciliation_and_replay_scope(self):
         before = self.stock()["on_hand"]
         payload = {"supplier_id": 1, "listing_id": 1, "qty": 5, "cost": 12345, "eta": "2027-01-03"}

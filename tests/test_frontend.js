@@ -5727,6 +5727,96 @@ test("PO draft exact preview uses integer centavos and rejects tampered or detac
  assert.equal(h.run("state.procurementDraftNotice==null"),true);
 });
 
+test("PO draft stale-source rejection requires explicit verified refresh and preserves only valid selections",async()=>{
+ const h=await harness("manager"), values={...draftValues,qty:"17",cost:"15.07",eta:"2027-03-09"};
+ const replacement={...product,id:105,name:"Replacement product",sku:"REPLACEMENT"};
+ h.fixture.dashboardInventory=[product,replacement];
+ const payload={...draftPayload,qty:17,cost:1507,eta:"2027-03-09"};
+ await h.action("newpo");
+ h.fixture.draftWrite=({payload:submitted})=>{assert.deepEqual(submitted,payload);return {detail:"Active supplier or product unavailable. Refresh draft data."};};
+ h.fixture.draftWriteStatus=404;
+ const stale=bindProcurementDraft(h,values), before=draftDependencyReads(h).length;
+ await stale.send();
+ assert.equal(draftPosts(h).length,1);
+ assert.equal(draftDependencyReads(h).length,before,"definitive rejection must not silently refresh the sources");
+ const blocked=h.context.lastMarkup;
+ assert.match(blocked,/Draft selections need refresh/);
+ assert.match(blocked,/data-act="po-draft-refresh"/);
+ assert.doesNotMatch(blocked,/id="procurementDraft"|Save draft|<option/);
+ assert.doesNotMatch(h.run('document.querySelector("#toast").textContent'),/draft created/i);
+ // Detached or repeated submit events cannot make another request. The new-PO
+ // action also cannot silently unlock an existing rejected draft.
+ await stale.send();
+ const stillBlocked=await h.render("Purchase order draft");
+ assert.match(stillBlocked,/data-act="po-draft-refresh"/);
+ assert.doesNotMatch(stillBlocked,/id="procurementDraft"|Save draft/);
+ assert.equal(draftDependencyReads(h).length,before);
+ assert.equal(draftPosts(h).length,1);
+
+ // Refresh must verify both collections, not show the still-cached valid
+ // supplier alongside a malformed/foreign replacement inventory.
+ h.fixture.dashboardInventory=[{...replacement,store_id:2,name:"Foreign private listing"}];
+ assertDraftDependencyError(await h.action("po-draft-refresh"));
+ assert.equal(draftDependencyReads(h).length,before+2);
+ assert.equal(draftPosts(h).length,1);
+ h.fixture.dashboardInventory=[];
+ const empty=await h.action("po-draft-refresh");
+ assert.match(empty,/active (?:product|listing)/i);
+ assert.doesNotMatch(empty,/id="procurementDraft"|Save draft|<option/);
+ assert.equal(draftPosts(h).length,1);
+
+ h.fixture.dashboardInventory=[{...product,active:0,name:"Retired original"},replacement];
+ let markup=await h.action("po-draft-refresh");
+ assert.match(markup,/id="procurementDraft"/);
+ assert.match(markup,/<option value="301" selected>/);
+ assert.match(markup,/name="listing_id"><option value="" selected>/);
+ assert.match(markup,/<option value="105"/);
+ assert.doesNotMatch(markup,/Retired original|<option value="101"/);
+ for(const [field,value] of [["qty","17"],["cost","15.07"],["eta","2027-03-09"]]){
+  assert.match(markup,new RegExp('name="'+field+'"[^>]*value="'+value.replaceAll(".","\\.")+'"'));
+ }
+ assert.equal(draftPosts(h).length,1,"refresh is read-only");
+ const noProduct=bindProcurementDraft(h,{...values,listing_id:""});
+ assert.equal(noProduct.button.disabled,true);
+ await noProduct.send();assert.equal(draftPosts(h).length,1);
+
+ // The later valid submission must be an explicit, new draft using the
+ // active replacement ID and exactly the preserved quantity/cost/date.
+ delete h.fixture.draftWriteStatus;
+ const recovered=draftCreated({...payload,listing_id:105,product:replacement.name,sku:replacement.sku,outstanding:17});
+ h.fixture.poDetails={499:recovered};
+ h.fixture.draftWrite=({payload:submitted})=>{assert.deepEqual(submitted,{...payload,listing_id:105});return recovered;};
+ await bindProcurementDraft(h,{...values,listing_id:"105"}).send();
+ assert.equal(draftPosts(h).length,2);
+ assert.equal(h.run("page"),"Purchase order detail");
+ assert.match(h.context.lastMarkup,/PO-0499/);
+ assert.match(h.run('document.querySelector("#toast").textContent'),/draft created/i);
+});
+
+test("PO draft stale-source rejection cannot lock a different screen or replacement session",async()=>{
+ for(const change of ["navigation","session"]){
+  const h=await harness("manager");
+  await h.action("newpo");
+  let release;
+  h.fixture.draftWrite=()=>new Promise(resolve=>{release=()=>resolve({detail:"Active supplier or product unavailable. Refresh draft data."});});
+  h.fixture.draftWriteStatus=404;
+  const pending=bindProcurementDraft(h).send();
+  await new Promise(setImmediate);
+  assert.equal(typeof release,"function");
+  if(change==="session")h.run('state={};user={...fixtureUser};token="replacement-session";');
+  await h.render("Catalog");
+  const before=draftDependencyReads(h).length,markup=h.context.lastMarkup;
+  release();await pending;
+  assert.equal(h.run("page"),"Catalog");
+  assert.equal(h.context.lastMarkup,markup);
+  assert.equal(draftDependencyReads(h).length,before);
+  assert.equal(draftPosts(h).length,1);
+  const next=await h.action("newpo");
+  assert.match(next,/id="procurementDraft"/);
+  assert.doesNotMatch(next,/Draft selections need refresh/);
+ }
+});
+
 test("PO draft ambiguous POST acknowledgements or detail reads never confirm or automatically repeat creation",async()=>{
  const scenarios=[
   [null,draftCreated()],

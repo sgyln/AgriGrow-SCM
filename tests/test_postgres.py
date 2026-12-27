@@ -991,6 +991,97 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(audit_path,headers=ah,params=[(key,value),(key,value)]).status_code,422)
                 for invalid in ("0","-1","x",str(2**100)):
                     self.assertEqual(client.get(f"{audit_path}/{invalid}",headers=ah).status_code,422)
+                # New draft source revalidation uses the existing restricted
+                # runtime role, not the owner or any new UPDATE grants. These
+                # uniquely scoped fixtures follow the preview and exact report
+                # assertions so they cannot change their expected totals.
+                with psycopg.connect(TEST_URL,autocommit=True) as owner:
+                    updatable={name for name,allowed in owner.execute("""SELECT a.attname,
+                        has_column_privilege('agrigrow_app','agrigrow.pos',a.attname,'UPDATE')
+                        FROM pg_attribute a WHERE a.attrelid='agrigrow.pos'::regclass
+                          AND a.attnum>0 AND NOT a.attisdropped""").fetchall() if allowed}
+                    self.assertEqual(updatable,{"received","status"})
+                with transaction(app.DB,True) as db:
+                    draft_sid,other_sid=[
+                        app.insert_id(db,"INSERT INTO suppliers(store_id,name,contact,lead_days) VALUES(?,?,?,?)",
+                                      (s,"CI draft source supplier","",2)) for s in (store,report_stores[1])]
+                    draft_lid,other_lid=[
+                        app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,on_hand) VALUES(?,?,?,?,?,?,?)",
+                                      (s,"CI-DRAFT-RECHECK","CI draft source product","CI draft source","bag",500,0))
+                        for s in (store,report_stores[1])]
+                def source_snapshot():
+                    with transaction(app.DB) as db:
+                        return {table: app.rows(db,f"SELECT * FROM {table} ORDER BY id")
+                                for table in ("pos","audit","receipts","movements","listings","suppliers")} | {
+                                    "idempotency":app.rows(db,"SELECT * FROM idempotency ORDER BY user_id,operation,key")}
+                draft_payload={"supplier_id":draft_sid,"listing_id":draft_lid,"qty":2,"cost":25,"eta":"2027-03-01"}
+                draft=client.post("/api/v1/purchase-orders",headers=active_mh,json=draft_payload)
+                self.assertEqual(draft.status_code,200,draft.text)
+                draft_path=f"/api/v1/purchase-orders/{draft.json()['id']}"
+                draft_before=client.get(draft_path,headers=active_mh)
+                self.assertEqual(draft_before.status_code,200,draft_before.text)
+                self.assertEqual((draft_before.json()["supplier_id"],draft_before.json()["listing_id"],
+                                  draft_before.json()["status"],draft_before.json()["received"]),
+                                 (draft_sid,draft_lid,"Draft",0))
+                def reject_source(headers,request,expected=404):
+                    before=source_snapshot()
+                    response=client.post("/api/v1/purchase-orders",headers=headers,json=request)
+                    self.assertEqual(response.status_code,expected,response.text)
+                    if expected==404:
+                        self.assertEqual(response.json(),{"detail":"Active supplier or product unavailable. Refresh draft data."})
+                    self.assertEqual(source_snapshot(),before)
+                for headers,expected in (({},401),(fh,403),(sh,403),(ah,403),(mh2,404)):
+                    reject_source(headers,draft_payload,expected)
+                for field,value in (("supplier_id",other_sid),("listing_id",other_lid),
+                                    ("supplier_id",2147483647),("listing_id",2147483647)):
+                    reject_source(active_mh,{**draft_payload,field:value})
+                listing_path=f"/api/v1/listings/{draft_lid}"
+                inactive_product=client.patch(listing_path,headers=active_mh,json={"active":0})
+                self.assertEqual(inactive_product.status_code,200,inactive_product.text)
+                self.assertEqual(inactive_product.json()["active"],0)
+                reject_source(active_mh,draft_payload)
+                self.assertEqual(client.get(draft_path,headers=active_mh).json(),draft_before.json())
+                # Deactivation blocks new orders, not the approval and receiving
+                # of already-created historical purchases.
+                approved=client.post(draft_path+"/approve",headers=active_mh,json={})
+                self.assertEqual(approved.status_code,200,approved.text)
+                self.assertEqual(approved.json()["status"],"Approved")
+                received=client.post(draft_path+"/receipts",
+                                     headers={**sh,"Idempotency-Key":"ci-draft-recheck-history"},json={"accepted":2})
+                self.assertEqual(received.status_code,200,received.text)
+                self.assertEqual((received.json()["status"],received.json()["received"]),("Received",2))
+                stock=next(r for r in client.get("/api/v1/inventory",headers=active_mh).json() if r["id"]==draft_lid)
+                self.assertEqual((stock["active"],stock["on_hand"]),(0,2))
+                history=client.get(draft_path,headers=active_mh).json()
+                self.assertTrue(history["history_reconciled"])
+                self.assertEqual((history["listing_id"],history["qty"],history["received"]),(draft_lid,2,2))
+                reject_source(active_mh,draft_payload)
+                active_product=client.patch(listing_path,headers=active_mh,json={"active":1})
+                self.assertEqual(active_product.status_code,200,active_product.text)
+                self.assertEqual(active_product.json()["active"],1)
+                supplier=next(s for s in client.get("/api/v1/suppliers",headers=active_mh).json() if s["id"]==draft_sid)
+                source={k:supplier[k] for k in ("name","contact","lead_days","active")}
+                inactive={**source,"active":0}
+                stale_supplier_path=f"/api/v1/suppliers/{draft_sid}"
+                inactive_supplier=client.patch(stale_supplier_path,headers=active_mh,json={**inactive,"expected":source})
+                self.assertEqual(inactive_supplier.status_code,200,inactive_supplier.text)
+                reject_source(active_mh,draft_payload)
+                active_supplier=client.patch(stale_supplier_path,headers=active_mh,json={**source,"expected":inactive})
+                self.assertEqual(active_supplier.status_code,200,active_supplier.text)
+                before=source_snapshot()
+                new_draft=client.post("/api/v1/purchase-orders",headers=active_mh,json={**draft_payload,"cost":0})
+                self.assertEqual(new_draft.status_code,200,new_draft.text)
+                self.assertEqual((new_draft.json()["listing_id"],new_draft.json()["cost"],
+                                  new_draft.json()["status"],new_draft.json()["received"]),(draft_lid,0,"Draft",0))
+                after=source_snapshot()
+                for table in ("receipts","movements","listings","suppliers","idempotency"):
+                    self.assertEqual(after[table],before[table])
+                self.assertEqual(after["pos"][:-1],before["pos"])
+                self.assertEqual(len(after["pos"]),len(before["pos"])+1)
+                self.assertEqual(after["audit"][:-1],before["audit"])
+                self.assertEqual((after["audit"][-1]["entity"],after["audit"][-1]["ref"],after["audit"][-1]["action"]),
+                                 ("PO",new_draft.json()["id"],"Drafted"))
+                self.assertEqual(client.get(draft_path,headers=active_mh).json(),history)
                 # Password rotation uses the existing least-privilege grants:
                 # verify current credentials, update only the actor, revoke sessions.
                 fh2=auth("ci-farmer@test.invalid","CI-farmer-test-password")

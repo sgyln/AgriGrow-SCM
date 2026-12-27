@@ -3283,7 +3283,8 @@ class BrowserAcceptance(unittest.TestCase):
         with sqlite3.connect(self.fixture_db) as db:
             db.execute("PRAGMA foreign_keys=ON")
             foreign = db.execute("SELECT id FROM stores WHERE id<>? LIMIT 1", (own,)).fetchone()[0]
-            for label, sid, active in (("own active", own, 1), ("own inactive", own, 0), ("foreign", foreign, 1)):
+            for label, sid, active in (("own active", own, 1), ("own inactive", own, 0),
+                                       ("replacement active", own, 1), ("foreign", foreign, 1)):
                 supplier_ids[label] = db.execute(
                     "INSERT INTO suppliers(store_id,name,contact,lead_days,active) VALUES(?,?,?,?,?)",
                     (sid, prefix + " " + label + " supplier", "Synthetic local only", 2, active),
@@ -3438,11 +3439,61 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertFalse(any(method != "GET" for method, _ in requests))
         manager.set_viewport_size({"width": 1024, "height": 900})
 
-        # The ordinary successful draft must be backed by both a real mutation
-        # and a verified detail GET, not just an optimistic toast.
+        # A listing can retire after the manager sees the verified draft
+        # options. Reject the stale selection without inserting a PO/audit or
+        # changing inventory, then require a deliberate read-only refresh.
         draft_values("3", "123.45", "2030-07-03")
         self.expect(preview).to_contain_text("370.35")
         save = main.get_by_role("button", name="Save draft", exact=True)
+        def creation_rows():
+            with sqlite3.connect(self.fixture_db) as db:
+                return (db.execute("SELECT * FROM pos ORDER BY id").fetchall(),
+                        db.execute("SELECT * FROM audit WHERE entity='PO' ORDER BY id").fetchall())
+
+        before_creation = creation_rows()
+        source_count = sum(method == "GET" and path in ("/api/v1/suppliers", "/api/v1/inventory")
+                           for method, path in requests)
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("UPDATE listings SET active=0 WHERE id=?", (listing_ids["own active"],))
+        with manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/purchase-orders"
+                                     and r.request.method == "POST") as rejected:
+            save.click()
+        self.assertEqual(rejected.value.status, 404)
+        self.assertEqual(rejected.value.json()["detail"],
+                         "Active supplier or product unavailable. Refresh draft data.")
+        self.ready(manager, "Create purchase order")
+        self.expect(main.locator(".procurement-draft-error")).to_contain_text("Draft selections need refresh")
+        self.expect(form).to_have_count(0)
+        self.expect(retry).to_be_visible()
+        self.expect(save).to_have_count(0)
+        self.assertEqual(creation_rows(), before_creation)
+        self.assertEqual(unchanged_stock(), stock_before)
+        self.assertEqual(sum(method == "GET" and path in ("/api/v1/suppliers", "/api/v1/inventory")
+                             for method, path in requests), source_count)
+        self.assertEqual(requests.count(("POST", "/api/v1/purchase-orders")), 1)
+
+        with manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/suppliers"), \
+                manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/inventory"):
+            retry.click()
+        self.ready(manager, "Create purchase order")
+        self.expect(form).to_be_visible()
+        self.expect(supplier_select).to_have_value(str(supplier_ids["own active"]))
+        self.expect(listing_select).to_have_value("")
+        self.expect(listing_select.locator(f'option[value="{listing_ids["own active"]}"]')).to_have_count(0)
+        self.expect(form.get_by_label("Ordered quantity")).to_have_value("3")
+        self.expect(form.get_by_label("Unit cost (PHP)")).to_have_value("123.45")
+        self.expect(form.get_by_label("Expected delivery date")).to_have_value("2030-07-03")
+        self.expect(save).to_be_disabled()
+        self.assertEqual(creation_rows(), before_creation)
+        self.assertEqual(requests.count(("POST", "/api/v1/purchase-orders")), 1)
+        with sqlite3.connect(self.fixture_db) as db:
+            db.execute("UPDATE listings SET active=1 WHERE id=?", (listing_ids["own active"],))
+        listing_select.select_option(value=str(listing_ids["replacement active"]))
+        self.expect(preview).to_contain_text("370.35")
+        self.expect(save).to_be_enabled()
+
+        # Explicit resubmission uses the reverified replacement product and
+        # requires both a real mutation and a verified detail GET.
         with manager.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/purchase-orders"
                                      and r.request.method == "POST") as posted:
             save.click()
@@ -3454,6 +3505,8 @@ class BrowserAcceptance(unittest.TestCase):
         good = get(f"/purchase-orders/{good_id}")
         self.assertEqual((good["qty"], good["cost"], good["eta"], good["status"], good["receipt_history"]),
                          (3, 12345, "2030-07-03", "Draft", []))
+        self.assertEqual((good["supplier_id"], good["listing_id"]),
+                         (supplier_ids["own active"], listing_ids["replacement active"]))
 
         # A successful HTTP status with a mismatched acknowledgement is
         # ambiguous: the real database write happened, but it is not safe to
@@ -3494,7 +3547,7 @@ class BrowserAcceptance(unittest.TestCase):
             manager.unroute(pattern, mismatched_ack)
 
         self.assertEqual([(method, path) for method, path in requests if method != "GET"],
-                         [("POST", "/api/v1/purchase-orders")] * 2)
+                         [("POST", "/api/v1/purchase-orders")] * 3)
         self.assertEqual(unchanged_stock(), stock_before)
 
         # The manager-only draft route is not an entry point for other roles.
