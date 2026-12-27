@@ -116,7 +116,9 @@ function noticeSnapshot(rows,recipient){
  const seen=new Set(),result=[];
  for(const n of rows){
   if(!n||!Number.isSafeInteger(n.id)||n.id<=0||seen.has(n.id)||n.user_id!==recipient||typeof n.message!=="string"||!n.message.trim()||!noticeTimestamp(n.created)||![0,1].includes(n.read))return null;
-  seen.add(n.id);result.push({id:n.id,user_id:n.user_id,message:n.message,created:n.created,read:n.read});
+  const scoped=Object.hasOwn(n,"kind")||Object.hasOwn(n,"store_id");
+  if(scoped&&(n.kind!=="stock_alert"||!["manager","staff"].includes(user?.role)||!Number.isSafeInteger(n.store_id)||n.store_id<=0||n.store_id!==user.store_id))return null;
+  seen.add(n.id);result.push({id:n.id,user_id:n.user_id,message:n.message,created:n.created,read:n.read,...(scoped?{kind:n.kind,store_id:n.store_id}:{})});
  }
  return result;
 }
@@ -124,7 +126,7 @@ function noticeSnapshot(rows,recipient){
 // deletion, mutable identity or read-to-unread workflow.
 const noticeScope=()=>({actor:user,recipient:user.id,role:user.role,store:user.store_id,session:token});
 const noticeScopeCurrent=v=>!!v&&!!user&&v.actor===user&&v.recipient===user.id&&v.role===user.role&&v.store===user.store_id&&v.session===token;
-const noticeSameIdentity=(a,b)=>!!a&&!!b&&["id","user_id","message","created"].every(k=>a[k]===b[k]);
+const noticeSameIdentity=(a,b)=>!!a&&!!b&&["id","user_id","message","created","kind","store_id"].every(k=>a[k]===b[k]);
 function noticeBaselineState(rows,baseline){
  const current=new Map(rows.map(x=>[x.id,x]));
  const identity=baseline.every(old=>{const row=current.get(old.id);return noticeSameIdentity(row,old)&&!(old.read===1&&row.read!==1);});
@@ -195,8 +197,9 @@ function noticeUnavailable(message,pending){
 }
 function notificationRows(items,mode="all"){
  if(!items.length)return '<div class="empty"><h3>'+({unread:"No unread notifications",read:"No read notifications"}[mode]||"No notifications")+'</h3><p>'+(mode==="all"?"You’re up to date.":"Try another inbox filter.")+'</p></div>';
- return items.map(n=>{const match=String(n.message||"").match(/\bORD-(\d+)\b/);const orderId=match?Number(match[1]):0;
- return `<article class="notification-item ${n.read?"":"notification-unread"}"><div class="notice-icon" aria-hidden="true">${orderId?"▣":"◉"}</div><div class="notice-main"><strong>${e(n.message)}</strong><div class="notice-meta"><time datetime="${e(n.created)}">${e(noticeTime(n.created))}</time>${pill(n.read?"Read":"Unread")}</div></div>${orderId&&user.role!=="admin"&&Number.isSafeInteger(orderId)&&orderId>0?btn("View order","order:"+orderId,"secondary","View "+orderRef(orderId)):""}</article>`;}).join("");
+ return items.map(n=>{const stock=n.kind==="stock_alert"&&["manager","staff"].includes(user.role)&&n.store_id===user.store_id;
+ const match=n.kind===undefined?String(n.message||"").match(/\bORD-(\d+)\b/):null;const orderId=match?Number(match[1]):0;
+ return `<article class="notification-item ${n.read?"":"notification-unread"}"><div class="notice-icon" aria-hidden="true">${stock?"▤":orderId?"▣":"◉"}</div><div class="notice-main"><strong>${e(n.message)}</strong><div class="notice-meta"><time datetime="${e(n.created)}">${e(noticeTime(n.created))}</time>${pill(n.read?"Read":"Unread")}</div></div>${stock?btn("View stock alerts","nav:Stock alerts","secondary"):orderId&&user.role!=="admin"&&Number.isSafeInteger(orderId)&&orderId>0?btn("View order","order:"+orderId,"secondary","View "+orderRef(orderId)):""}</article>`;}).join("");
 }
 function filterNotifications(mode){
  const list=document.querySelector("#noticeList");if(!list)return;
@@ -247,7 +250,7 @@ async function commonScreen(){
   if(!pendingAtStart&&!noticePending(scope)?.inFlight)noticeBadgeSet(unread);
   const mode=state.notificationMode||"all",pending=noticePending(scope)?.inFlight===true,locked=!!noticePending(scope);
   return title("Notifications","Review updates from your workspace.",'<div class="actions">'+noticeDisabledButton("Refresh inbox","notice-refresh",pending)+(unread&&(!locked||pending)?noticeDisabledButton("Mark all read","read",pending):"")+'</div>')+
-  `<section class="card fields"><div class="sectionhead"><div><h2>Inbox</h2><p id="noticeCount" role="status">${fmt(unread)} unread · ${fmt(rows.length)} total</p></div></div><p class="muted">Mark all read applies to every notification currently on the server.</p><p id="noticeStatus" class="notice-status muted" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p><div id="notificationFilters" class="notice-filters" role="group" aria-label="Filter notifications">${[["all","All"],["unread","Unread"],["read","Read"]].map(([v,l])=>`<button type="button" class="secondary ${mode===v?"active":""}" data-notice-mode="${v}" aria-pressed="${mode===v}">${l}</button>`).join("")}</div><div id="noticeList">${notificationRows(rows.filter(n=>mode==="all"||(mode==="unread"?!n.read:!!n.read)),mode)}</div></section>`;
+  `<section class="card fields"><div class="sectionhead"><div><h2>Inbox</h2><p id="noticeCount" role="status">${fmt(unread)} unread · ${fmt(rows.length)} total</p></div></div><p class="muted">Mark all read applies to every notification currently available in your inbox.</p><p id="noticeStatus" class="notice-status muted" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p><div id="notificationFilters" class="notice-filters" role="group" aria-label="Filter notifications">${[["all","All"],["unread","Unread"],["read","Read"]].map(([v,l])=>`<button type="button" class="secondary ${mode===v?"active":""}" data-notice-mode="${v}" aria-pressed="${mode===v}">${l}</button>`).join("")}</div><div id="noticeList">${notificationRows(rows.filter(n=>mode==="all"||(mode==="unread"?!n.read:!!n.read)),mode)}</div></section>`;
  }
  if(page==="Account"){
   return title("Account settings","Manage your profile and account access.")+
