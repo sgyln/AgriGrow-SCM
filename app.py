@@ -340,13 +340,13 @@ def supplier_fields(p,edit=False):
 
 def supplier_expected(p):
     # The complete raw snapshot must match the record read by this editor.
-    # Do not trim these values: older records may contain surrounding spaces.
+    # Do not trim or coalesce these values: legacy contact may be NULL.
     expected=p.get("expected")
     if not isinstance(expected,dict) or set(expected)!=set(SUPPLIER_FIELDS):
         fail(422,"Supplier snapshot is required")
-    if not isinstance(expected["name"],str) or not isinstance(expected["contact"],str):
+    if not isinstance(expected["name"],str) or not (expected["contact"] is None or isinstance(expected["contact"],str)):
         fail(422,"Invalid supplier snapshot")
-    if len(expected["name"])>500 or len(expected["contact"])>500:
+    if len(expected["name"])>500 or (expected["contact"] is not None and len(expected["contact"])>500):
         fail(422,"Invalid supplier snapshot")
     integer(expected["lead_days"],"Previous lead days")
     if type(expected["active"])!=int or expected["active"] not in (0,1):
