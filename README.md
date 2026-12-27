@@ -10,7 +10,7 @@ The API now defaults to Supabase PostgreSQL and fails closed without a server-si
 
 ## Multi-line purchasing development preview
 
-[Purchasing v2 contract](PURCHASING_V2_CONTRACT.md) documents the proposed multi-line procurement model, identity/role rules, receipt integrity and release gates. [procurement_v2_preview.sql](procurement_v2_preview.sql) is an owner-only, one-shot compatibility rehearsal for the dedicated disposable PostgreSQL CI database. It does not enable a new API or screen, synchronize future purchases or grant access. Do not apply it to the live Supabase project or as part of normal schema setup. Existing single-line procurement and BI remain unchanged.
+[Purchasing v2 contract](PURCHASING_V2_CONTRACT.md) documents the proposed multi-line procurement model, identity/role rules, receipt integrity and release gates. [procurement_v2_preview.sql](procurement_v2_preview.sql) is an owner-only, one-shot compatibility rehearsal for the dedicated disposable PostgreSQL CI database. It does not enable a new API or screen, synchronize future purchases or grant access. Do not apply it to the live Supabase project or as part of normal schema setup. Existing single-line procurement and BI remain unchanged. [purchasing_v2.py](purchasing_v2.py) is a tested pure projection of complete already-authorized header/line/receipt/ledger records with derived header status and manager-only exact centavo cost. It is not connected to the API or UI and does not provide session/transaction authorization, a DB loader or migration/cutover. Existing single-line paths remain the only operational workflows.
 
 ## Run the explicit local development demo on Windows (PowerShell)
 

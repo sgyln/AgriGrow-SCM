@@ -1,6 +1,6 @@
 # Multi-line purchasing — development contract (FR-04 / AT-04; S13–S15)
 
-**Status: isolated schema preview, not a functional multi-line API.** Existing single-product draft, approval, receipt, detail and reporting workflows remain the only supported runtime paths. Do not add enabled UI controls, routes or new runtime grants before the corresponding versioned API and migration have been reviewed and verified.
+**Status: isolated schema preview and pure read projection, not a functional multi-line API.** Existing single-product draft, approval, receipt, detail and reporting workflows remain the only supported runtime paths. Do not add enabled UI controls, routes or new runtime grants before the corresponding versioned API and migration have been reviewed and verified.
 
 ## 1. Model and compatibility
 
@@ -25,6 +25,14 @@ Proposed detail:
 | Unit cost (manager only), ordered cost (manager only) | Unit cost is integer PHP centavos in the existing contract; ordered cost = quantity × unit cost using exact arithmetic (not floating-point). Specify safe bounds or lossless integer representation before JSON serialization. |
 
 Derive header lifecycle: **Draft** when all lines are Draft; **Approved** when all are Approved without receipts; **Received** when every line is Received with accepted=ordered; **Partial** for a valid approved group with at least one receipt and outstanding on any line, including a reject-only receipt whose accepted count is zero. Mixed Draft/non-Draft, duplicate/missing line rows or invalid/unreconciled states are errors, not invented status. Draft-to-approved transition must be atomic for all lines. Do not sum quantities across unlike stock units; use per-line figures, line counts and clearly defined completion counts. If showing total ordered cost, add exact line centavo derived amounts only; disclose meaning and manager scope.
+
+### Implemented pure detail projection (pre-activation)
+
+`purchasing_v2.project_purchase_order` accepts keyword-only `role, store_id, header_id, header, supplier, memberships, lines, listings, receipts, movements`; raw dictionaries use the preview and existing database columns. Only an independently authorized manager/staff view of the selected store/header can be projected. It never authenticates a session or queries a database. A future loader must revalidate active store/role/session in a consistent transaction and supply complete, untruncated related records, including every movement bearing a receipt source. Missing entire internally consistent record sets cannot be discovered by this pure function alone.
+
+Header output is `id, store_id, supplier_id, supplier, eta, created, legacy_po_id, status, line_count, completed_line_count, lines`; manager additionally gets `ordered_cost`. Lines sorted by line_no contain `id, line_no, listing_id, sku, product, unit, qty, received, outstanding, status, rejected_total, receipt_history, history_reconciled`; manager additionally gets `cost, ordered_cost`. Receipt history, newest posting ID first, contains `id, accepted, rejected, lot, expiry, reason, created, movement_id` (null for rejection-only). Listing text/unit is current (not fabricated historical metadata). Exact membership/provenance, unique IDs/numbers, scope, chronological receipt bounds and matching movements must agree. Header and line date metadata must match; newly grouped creation uses one creation timestamp and header ETA. Dates are canonical YYYY-MM-DD; UTC time must end in Z or +00:00. IDs, unit cost and source quantities use the v1 integer maximum 2,147,483,647; derived totals must be exact JS-safe integers up to 9,007,199,254,740,991. Overflow fails closed, with no approximate monetary values. Staff cost may be omitted at source and is never serialized; unexpected extra source keys are ignored, not passed through. Any inconsistent supplied snapshot raises a generic ProjectionError; no partially verified result.
+
+Unit tests cover synthetic snapshots; the disposable PostgreSQL gate independently obtains actual preview tables and source receipts/movements for legacy and synthetic grouped records. Neither verification enables v2 routes or access, and production loader/transaction/cutover acceptance remains required.
 
 ## 3. Write and UI acceptance gates (proposed, not implemented)
 
