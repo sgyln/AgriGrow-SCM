@@ -345,7 +345,22 @@ def update_listing(id:int,p:dict,u=Depends(auth)):
         price=integer(p.get("price",l["price"]),"Price"); threshold=integer(p.get("threshold",l["threshold"]),"Threshold")
         active=p.get("active",l["active"])
         if type(active)!=int or active not in (0,1): fail(422,"Invalid active status")
-        c.execute("UPDATE listings SET price=?,threshold=?,active=? WHERE id=?",(price,threshold,active,id))
+        # Guard browser edits against overwriting a newer editable snapshot.
+        # Legacy partial PATCH clients without expected retain their contract.
+        if "expected" in p:
+            fields={"price","threshold","active"}
+            expected=p["expected"]
+            if type(expected)!=dict or set(expected)!=fields or set(p)-fields-{"expected"}:
+                fail(422,"Invalid expected listing fields")
+            integer(expected["price"],"Expected price")
+            integer(expected["threshold"],"Expected threshold")
+            if type(expected["active"])!=int or expected["active"] not in (0,1):
+                fail(422,"Invalid expected active status")
+            if any(l[k]!=expected[k] for k in fields):
+                fail(409,"Listing changed since you opened the form. Review the current listing before editing again.")
+            if (price,threshold,active)==(l["price"],l["threshold"],l["active"]):
+                return l
+        c.execute("UPDATE listings SET price=?,threshold=?,active=? WHERE id=? AND store_id=?",(price,threshold,active,id,sid))
         audit(c,u,sid,"Listing",id,"Updated")
         after=listing(c,id,sid); notify_stock_transition(c,l,after); return after
 @app.post("/api/v1/inventory/{id}/adjust")

@@ -212,7 +212,17 @@ The catalog editor freezes the normalized create payload and key for the current
 
 Local JS syntax/Python compilation, 260/260 Node cases and 69/69 executed Python cases (120 discovered, 51 opt-in skips) passed. Added isolated SQLite concurrent creation/normalization/replay, store and actor/role/membership changes, relocated listing denial, inventory and notice/audit reconciliation; disposable PostgreSQL restricted-role concurrent same-key tests; typed receipt, same-key recovery, stale scope/ID and ambiguous failure Node cases; real Chromium interrupted-response replay in the manager catalog journey. The expanded PostgreSQL and browser gates require CI; targeted relocated-listing test passed locally.
 
-Next bounded functional increment: guard listing edit conflicts against a fresh expected price/threshold/active snapshot (FR-02/03) without broadening current edit privileges. Multi-line purchasing runtime/draft permissions, lot/expiry/closure, supplier and listing reload recovery, BI counting and transaction detail semantics, general structured alerts, scalable inbox retrieval, actual staging/UAT and release gates remain open.
+### 2026-12-28 — S03 / FR-02–03 / AT-02: prevent stale listing edit overwrite
+
+Previous durable listing creation CI run 52155467554 (job 161276007982) completed successfully, including isolated regression, disposable PostgreSQL and real Chromium checks.
+
+The manager listing editor captures a verified immutable-value baseline and sends expected price, threshold and active status with each PATCH. The existing authorized serialized transaction validates the complete expected snapshot and rejects a stale edit with 409 before any listing, stock, audit or notification change. Stock/reservation changes alone do not block an edit. A matching guarded no-op does not emit duplicate audit/notification events. Existing legacy PATCH clients without expected retain their prior behavior; the guard is mandatory in the browser but not yet mandatory for all API clients. No identity field, permission, schema or credential change.
+
+An exact stale-edit rejection shows the attempted/current listing and explicitly states that the attempted edit was not applied. The manager must review a verified current catalog and reopen the editor. Unknown conflicts or uncertain acknowledgements still require manual review, never an automatic retry. The session/render binding and independent scoped inventory verification remain in place. This value snapshot does not detect an intervening edit that returned all three values to their original state.
+
+Local Python compilation and JS syntax passed; all 261 Node cases and 69 executed Python cases passed (120 discovered, 51 opt-in skips). Expanded isolated SQLite coverage checks malformed snapshots, forbidden roles/foreign store, concurrent edits with one winner, stock independence, no-op and no side effects on conflict. Added disposable PostgreSQL guarded/no-op/stale checks and a real Chromium stale-form review journey; those expanded gates are pending CI.
+
+Next bounded functional increment: continue workflow completeness with catalog/supplier reload recovery or existing authorized BI transaction detail semantics. Multi-line purchasing runtime/draft permissions, lot/expiry/closure, cross-reload/device recovery, BI counting and transaction detail semantics, general structured alerts, scalable inbox retrieval, actual staging/UAT and release gates remain open.
 
 
 
