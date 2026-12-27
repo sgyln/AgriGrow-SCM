@@ -28,6 +28,8 @@ class PostgresIntegration(unittest.TestCase):
             exists=owner.execute("SELECT 1 FROM pg_namespace WHERE nspname='agrigrow'").fetchone()
             self.assertIsNone(exists, "Test requires a fresh database (no existing agrigrow schema)")
             owner.execute((Path(__file__).parents[1]/"supabase_schema.sql").read_text(),prepare=False)
+            for _ in range(2):
+                owner.execute((Path(__file__).parents[1]/"notification_scope_v1.sql").read_text(),prepare=False)
             self.assertFalse(owner.execute("SELECT has_schema_privilege('anon','agrigrow','USAGE')").fetchone()[0])
             self.assertFalse(owner.execute("SELECT has_schema_privilege('authenticated','agrigrow','USAGE')").fetchone()[0])
             # CI role separate from owner and restricted by the documented runtime grants.
@@ -65,6 +67,14 @@ class PostgresIntegration(unittest.TestCase):
                     results=list(pool.map(order,["ci-race-one","ci-race-two"]))
                 self.assertEqual(sorted(r.status_code for r in results),[200,409])
                 success=next(r for r in results if r.status_code==200).json()
+                stock_notices=client.get("/api/v1/notifications",headers=mh).json()
+                self.assertEqual(len(stock_notices),1)
+                self.assertEqual(stock_notices[0]["kind"],"stock_alert")
+                self.assertEqual(stock_notices[0]["store_id"],store)
+                self.assertIn("Out of stock; 0 bag available",stock_notices[0]["message"])
+                self.assertEqual(client.post("/api/v1/notifications/read",headers=mh,json={}).status_code,200)
+                self.assertEqual(client.get("/api/v1/notifications",headers=mh).json()[0]["read"],1)
+                self.assertTrue(all("kind" not in n for n in client.get("/api/v1/notifications",headers=fh).json()))
                 for action in ("confirm","prepare","handover"):
                     r=client.post(f"/api/v1/orders/{success['id']}/{action}",json={},headers={**mh,"Idempotency-Key":"ci-"+action})
                     self.assertEqual(r.status_code,200,r.text)

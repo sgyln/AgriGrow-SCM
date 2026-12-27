@@ -92,6 +92,67 @@ class SecurityRegressions(unittest.TestCase):
         self.assertGreaterEqual(response.status_code, 400, context + " " + response.text)
         self.assertLess(response.status_code, 500, context + " " + response.text)
 
+    def test_stock_transition_notices_are_transactional_and_scope_bound(self):
+        sku = "QA-TRANSITION-NOTICE"
+        listing = self.post("/listings", "manager", {"sku":sku,"name":"ORD-123 synthetic stock",
+            "category":"Seeds","unit":"bag","price":100,"threshold":3})
+        self.assertEqual(listing.status_code,200,listing.text)
+        lid=listing.json()["id"]
+        def inbox(role):
+            r=self.get("/notifications",role)
+            self.assertEqual(r.status_code,200,r.text)
+            return [n for n in r.json() if sku in n["message"]]
+        def check(count):
+            for role in ("manager","staff"):
+                notices=inbox(role)
+                self.assertEqual(len(notices),count,role)
+                self.assertTrue(all(n["kind"]=="stock_alert" and n["store_id"]==1 for n in notices))
+            for role in ("manager2","farmer","farmer2","admin"):
+                self.assertEqual(inbox(role),[],role)
+        def adjust(delta,key):
+            r=self.post(f"/inventory/{lid}/adjust","manager",{"delta":delta,"reason":"QA notice transition"},key)
+            self.assertEqual(r.status_code,200,r.text)
+        check(1)
+        self.assertIn("Out of stock",inbox("staff")[0]["message"])
+        adjust(10,"notice-open")
+        check(1)
+        adjust(-7,"notice-low")
+        adjust(-7,"notice-low")
+        check(2)
+        self.assertIn("Low stock; 3 bag available",inbox("staff")[0]["message"])
+        adjust(-3,"notice-zero")
+        adjust(-3,"notice-zero")
+        check(3)
+        self.assertEqual(self.post(f"/inventory/{lid}/adjust","manager",{"delta":-1,"reason":"invalid"},"notice-invalid").status_code,409)
+        check(3)
+        adjust(1,"notice-partial-recovery")
+        adjust(9,"notice-recovered")
+        check(3)
+        order=self.post("/orders","farmer",self.order_payload(lid,7),"notice-order")
+        self.assertEqual(order.status_code,200,order.text)
+        self.assertEqual(self.post("/orders","farmer",self.order_payload(lid,7),"notice-order").json(),order.json())
+        check(4)
+        self.assertEqual(self.post(f"/orders/{order.json()['id']}/cancel","farmer",{"reason":"QA cancellation"},"notice-cancel").status_code,200)
+        check(4)
+        for patch,count in (({"threshold":12},5),({"threshold":12},5),({"active":0},5),({"active":1},6)):
+            response=self.client.patch(f"/api/v1/listings/{lid}",headers=self.auth["manager"],json=patch)
+            self.assertEqual(response.status_code,200,response.text)
+            check(count)
+        ids=[n["id"] for n in inbox("staff")]
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=2 WHERE email='staff@demo.test'")
+        try:
+            self.assertEqual(inbox("staff"),[])
+            self.assertEqual(self.post("/notifications/read","staff",{}).status_code,200)
+            with app.db() as c:
+                self.assertTrue(all(app.one(c,"SELECT read FROM notifications WHERE id=?",(id,))["read"]==0 for id in ids))
+        finally:
+            with app.db(True) as c:
+                c.execute("UPDATE users SET store_id=1 WHERE email='staff@demo.test'")
+        self.assertEqual(self.post("/notifications/read","staff",{}).status_code,200)
+        self.assertTrue(all(n["read"]==1 for n in inbox("staff")))
+        self.assertTrue(all(n["read"]==0 for n in inbox("manager")))
+
     def test_config_and_health_do_not_expose_secrets(self):
         secret_uri = "postgresql://synthetic:user-secret@example.invalid/db"
         with patch.dict(os.environ, {"DATABASE_URL": secret_uri}):
@@ -212,6 +273,7 @@ class SecurityRegressions(unittest.TestCase):
                           ("qa-draft-recheck-history", request_key, "qa-keyed-draft-unavailable",
                            "qa-keyed-approve", "qa-keyed-approve-partial"))
                 c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                c.execute("DELETE FROM notifications WHERE user_id=?", (uid,))
                 c.execute("DELETE FROM users WHERE id=?", (uid,))
                 c.execute("DELETE FROM movements WHERE listing_id IN (?,?)", (lid, foreign_lid))
                 c.execute("DELETE FROM audit WHERE entity='Listing' AND ref IN (?,?)", (lid, foreign_lid))

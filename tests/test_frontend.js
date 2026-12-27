@@ -8083,3 +8083,26 @@ test("purchase order print command rejects wrong or unverified selection and obs
   assert.equal(prints.length,0,change);
  }
 });
+
+test("stock notices render only for the verified store and never infer orders from stock text",async()=>{
+ for(const role of ["manager","staff","farmer","admin"]){
+  const h=await harness(role),valid={...h.fixture.notifications[0],message:"Stock alert: ORD-0201 <unsafe> low",kind:"stock_alert",store_id:1};
+  h.fixture.notifications=[valid];
+  const markup=await h.render("Notifications");
+  if(["manager","staff"].includes(role)){
+   assert.match(markup,/Stock alert: ORD-0201 &lt;unsafe&gt; low/);
+   assert.match(markup,/data-act="nav:Stock alerts"/);
+   assert.doesNotMatch(markup,/data-act="order:201"/);
+   assert.equal(h.run("state.notifications[0].kind"),"stock_alert");
+   for(const bad of [{...valid,store_id:2},{...valid,kind:"unknown"},{...valid,store_id:undefined}]){
+    h.fixture.notifications=[bad];
+    const rejected=await h.render("Notifications");
+    assert.match(rejected,/Inbox unavailable/);
+    assert.doesNotMatch(rejected,/Stock alert:|data-act="nav:Stock alerts"/);
+   }
+  }else{
+   assert.match(markup,/Inbox unavailable/);
+   assert.doesNotMatch(markup,/Stock alert:|data-act="nav:Stock alerts"/);
+  }
+ }
+});

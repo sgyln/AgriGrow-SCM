@@ -2282,7 +2282,12 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator(".mg-stat").filter(has_text="Reserved").locator("strong")).to_have_text("2")
         self.expect(manager.locator(".mg-stat").filter(has_text="Available").locator("strong")).to_have_text("3")
 
-        self.go(manager, "Stock alerts", 1024)
+        self.go(manager, "Notifications", 1024)
+        low_notice=manager.locator("#noticeList .notification-item").filter(has_text=sku).filter(has_text="Low stock")
+        self.expect(low_notice).to_have_count(1)
+        self.expect(low_notice).to_contain_text("3 piece available")
+        low_notice.get_by_role("button",name="View stock alerts",exact=True).click()
+        self.ready(manager,"Stock alerts")
         manager.get_by_label("Search product or SKU").fill(sku)
         self.expect(manager.locator('[data-mg-table="alerts"] tbody tr')).to_have_count(1)
         self.expect(manager.locator('[data-mg-table="alerts"] tbody tr')).to_contain_text("Low stock")
@@ -2313,6 +2318,10 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(staff.get_by_role("button", name="Adjust stock", exact=True)).to_have_count(0)
         self.expect(staff.locator("#main tbody tr").filter(has_text="QA opening count")).to_have_count(1)
         self.expect(staff.locator("#main tbody tr").filter(has_text="QA recount")).to_have_count(1)
+        self.go(staff,"Notifications",768)
+        self.expect(staff.locator("#noticeList .notification-item").filter(has_text=sku).filter(has_text="Low stock")).to_have_count(1)
+        self.go(farmer,"Notifications",360)
+        self.expect(farmer.locator("#noticeList")).not_to_contain_text(sku)
 
     def test_manager_fulfillment_and_uncertain_return_recovery(self):
         page = self.start_role("manager", 1024)
