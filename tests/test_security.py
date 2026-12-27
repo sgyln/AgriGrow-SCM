@@ -571,6 +571,109 @@ class SecurityRegressions(unittest.TestCase):
             for invalid_range in ({"start": "2043-06-03"}, {"end": "2043-02-30"}, {"start": "2043-W22-5"}):
                 self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
+    def test_procurement_csv_matches_authorized_creation_date_aggregate(self):
+        # Synthetic quantities on creation-day boundaries in the temporary DB.
+        # Inactive history is included, but unlike categories/stores are scoped.
+        category, other_category = "QA procurement report", "QA other procurement category"
+        day = "2044-07-03"
+        early, late = day + "T00:00:00+00:00", day + "T23:59:59.999999+00:00"
+        before, after = "2044-07-02T23:59:59+00:00", "2044-07-04T00:00:00+00:00"
+        marker = "private procurement fixture marker"
+        fixture_pos, fixture_suppliers, fixture_listings, fixture_stores = [], [], [], []
+        def cleanup():
+            with app.db(True) as c:
+                for pid in fixture_pos:
+                    c.execute("DELETE FROM pos WHERE id=?", (pid,))
+                for supplier in fixture_suppliers:
+                    c.execute("DELETE FROM suppliers WHERE id=?", (supplier,))
+                for lid in fixture_listings:
+                    c.execute("DELETE FROM listings WHERE id=?", (lid,))
+                for sid in fixture_stores:
+                    c.execute("DELETE FROM stores WHERE id=?", (sid,))
+        self.addCleanup(cleanup)
+        with app.db(True) as c:
+            historical = app.insert_id(c, "INSERT INTO stores(name,location,active) VALUES(?,?,0)",
+                                       ("QA historical procurement", "Synthetic"))
+            fixture_stores.append(historical)
+            def listing(sid, sku, group=category, active=1):
+                lid = app.insert_id(c, "INSERT INTO listings(store_id,sku,name,category,unit,price,active) VALUES(?,?,?,?,?,?,?)",
+                                    (sid, sku, marker, group, "bag", 100, active))
+                fixture_listings.append(lid)
+                return lid
+            def supplier(sid, active=1):
+                sup = app.insert_id(c, "INSERT INTO suppliers(store_id,name,contact,lead_days,active) VALUES(?,?,?,?,?)",
+                                    (sid, marker, marker, 2, active))
+                fixture_suppliers.append(sup)
+                return sup
+            def po(sid, sup, lid, status, qty, accepted, created):
+                pid = app.insert_id(c, "INSERT INTO pos(store_id,supplier_id,listing_id,status,qty,received,cost,eta,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                                    (sid, sup, lid, status, qty, accepted, 987654321, day, created))
+                fixture_pos.append(pid)
+            first = listing(1, "QA-PC-A")
+            second = listing(1, "QA-PC-B", active=0)
+            mixed = listing(1, "QA-PC-MIX", other_category)
+            foreign = listing(2, "QA-PC-FOREIGN")
+            retired = listing(historical, "QA-PC-HIST", active=0)
+            own_sup, foreign_sup, retired_sup = supplier(1), supplier(2), supplier(historical, active=0)
+            po(1, own_sup, first, "Approved", 11, 0, early)
+            po(1, own_sup, second, "Approved", 5, 0, late)
+            po(1, own_sup, first, "Draft", 3, 0, early)
+            po(1, own_sup, second, "Partial", 8, 3, late)
+            po(1, own_sup, second, "Received", 4, 4, late)
+            po(1, own_sup, mixed, "Draft", 90, 0, early)
+            po(1, own_sup, first, "Draft", 40, 0, before)
+            po(1, own_sup, first, "Received", 50, 50, after)
+            po(2, foreign_sup, foreign, "Partial", 9, 2, early)
+            po(historical, retired_sup, retired, "Received", 6, 6, late)
+
+        params = {"start": day, "end": day, "category": category}
+        csv_path = "/reports/export/procurement"
+        def expect_report(role, query, expected):
+            report = self.get("/reports", role, params=query)
+            self.assertEqual(report.status_code, 200, report.text)
+            self.assertEqual(report.json()["procurement"],
+                             [{"status": status, "count": count, "ordered": ordered, "received": accepted}
+                              for status, count, ordered, accepted in expected])
+            exported = self.get(csv_path, role, params=query)
+            self.assertEqual(exported.status_code, 200, exported.text)
+            self.assertIn("text/csv", exported.headers["content-type"])
+            self.assertIn("agrigrow-procurement.csv", exported.headers["content-disposition"])
+            self.assertEqual(list(csv.reader(io.StringIO(exported.text))),
+                             [["Current status", "Purchase orders", "Ordered listing units", "Accepted listing units", "Outstanding listing units"]] +
+                             [[status, str(count), str(ordered), str(accepted), str(ordered-accepted)] for status, count, ordered, accepted in expected])
+            for private in (marker, "987654321", "QA-PC-A", "QA-PC-FOREIGN"):
+                self.assertNotIn(private, exported.text)
+
+        own = [("Approved", 2, 16, 0), ("Draft", 1, 3, 0), ("Partial", 1, 8, 3), ("Received", 1, 4, 4)]
+        other = [("Partial", 1, 9, 2)]
+        retired = [("Received", 1, 6, 6)]
+        aggregate = [("Approved", 2, 16, 0), ("Draft", 1, 3, 0), ("Partial", 2, 17, 5), ("Received", 2, 10, 10)]
+        expect_report("manager", params, own)
+        expect_report("manager2", params, other)
+        expect_report("admin", params, aggregate)
+        for sid, expected in ((1, own), (2, other), (historical, retired)):
+            expect_report("admin", {**params, "store_id": sid}, expected)
+        expect_report("admin", {**params, "category": other_category}, [("Draft", 1, 90, 0)])
+        expect_report("admin", {**params, "category": ""},
+                      [("Approved", 2, 16, 0), ("Draft", 2, 93, 0), ("Partial", 2, 17, 5), ("Received", 2, 10, 10)])
+        expect_report("admin", {**params, "start": "2044-07-02", "end": "2044-07-02"}, [("Draft", 1, 40, 0)])
+        expect_report("admin", {**params, "start": "2044-07-04", "end": "2044-07-04"}, [("Received", 1, 50, 50)])
+        expect_report("admin", {**params, "start": "2044-07-05", "end": "2044-07-05"}, [])
+        expect_report("admin", {**params, "category": "No such procurement category"}, [])
+        for endpoint in ("/reports", csv_path):
+            self.assertEqual(self.get(endpoint, None, params=params).status_code, 401)
+            for role in ("farmer", "farmer2", "staff"):
+                self.assertEqual(self.get(endpoint, role, params=params).status_code, 403)
+            for role in ("manager", "manager2"):
+                for sid in (1, 2, historical):
+                    self.assertEqual(self.get(endpoint, role, params={**params, "store_id": sid}).status_code, 403)
+            self.assertEqual(self.get(endpoint, "admin", params={**params, "store_id": 999999}).status_code, 404)
+            for invalid in ("", "0", "-1", "+1", "01", "1.5", "1 OR 1=1", str(2**31)):
+                self.assertEqual(self.get(endpoint, "admin", params={**params, "store_id": invalid}).status_code, 422)
+            self.assertEqual(self.get(endpoint, "admin", params=[*params.items(), ("store_id", 1), ("store_id", 2)]).status_code, 422)
+            for invalid_range in ({"start": "2044-07-04"}, {"end": "2044-02-30"}, {"start": "2044-W26-5"}):
+                self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
+
     def test_audit_history_pages_filters_and_detail_are_scoped(self):
         # Synthetic audit records in the temporary DB only. More than 300
         # records exercise history that the backward-compatible list omits.

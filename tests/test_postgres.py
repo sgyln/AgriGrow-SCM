@@ -468,6 +468,87 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(endpoint,headers=ah,params=[*order_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
                     for invalid_range in ({"start":"2043-06-03"},{"end":"2043-02-30"},{"start":"2043-W22-5"}):
                         self.assertEqual(client.get(endpoint,headers=ah,params={**order_filters,**invalid_range}).status_code,422)
+                # Procurement CSV shares the dashboard aggregate and restricted
+                # runtime-role query; these synthetic POs exercise all valid
+                # statuses, inactive history, and creation-date boundaries.
+                po_category,other_po_category="CI procurement report","CI other procurement category"
+                po_day="2044-07-03"
+                po_early,po_late=po_day+"T00:00:00+00:00",po_day+"T23:59:59.999999+00:00"
+                po_before,po_after="2044-07-02T23:59:59+00:00","2044-07-04T00:00:00+00:00"
+                po_marker="private CI procurement fixture marker"
+                with transaction(app.DB,True) as db:
+                    def po_listing(sid,sku,group=po_category,active=1):
+                        return app.insert_id(db,"INSERT INTO listings(store_id,sku,name,category,unit,price,active) VALUES(?,?,?,?,?,?,?)",
+                                             (sid,sku,po_marker,group,"bag",100,active))
+                    def po_supplier(sid,active=1):
+                        return app.insert_id(db,"INSERT INTO suppliers(store_id,name,contact,lead_days,active) VALUES(?,?,?,?,?)",
+                                             (sid,po_marker,po_marker,2,active))
+                    def report_po(sid,sup,lid,status,qty,accepted,created):
+                        db.execute("INSERT INTO pos(store_id,supplier_id,listing_id,status,qty,received,cost,eta,created) VALUES(?,?,?,?,?,?,?,?,?)",
+                                   (sid,sup,lid,status,qty,accepted,987654321,po_day,created))
+                    first=po_listing(store,"CI-PC-A")
+                    second=po_listing(store,"CI-PC-B",active=0)
+                    mixed=po_listing(store,"CI-PC-MIX",other_po_category)
+                    foreign=po_listing(report_stores[1],"CI-PC-FOREIGN")
+                    retired=po_listing(report_stores[0],"CI-PC-HIST",active=0)
+                    own_sup,foreign_sup,retired_sup=po_supplier(store),po_supplier(report_stores[1]),po_supplier(report_stores[0],active=0)
+                    report_po(store,own_sup,first,"Approved",11,0,po_early)
+                    report_po(store,own_sup,second,"Approved",5,0,po_late)
+                    report_po(store,own_sup,first,"Draft",3,0,po_early)
+                    report_po(store,own_sup,second,"Partial",8,3,po_late)
+                    report_po(store,own_sup,second,"Received",4,4,po_late)
+                    report_po(store,own_sup,mixed,"Draft",90,0,po_early)
+                    report_po(store,own_sup,first,"Draft",40,0,po_before)
+                    report_po(store,own_sup,first,"Received",50,50,po_after)
+                    report_po(report_stores[1],foreign_sup,foreign,"Partial",9,2,po_early)
+                    report_po(report_stores[0],retired_sup,retired,"Received",6,6,po_late)
+
+                po_filters={"start":po_day,"end":po_day,"category":po_category}
+                po_csv="/api/v1/reports/export/procurement"
+                def assert_po_export(headers,query,expected):
+                    r=client.get("/api/v1/reports",headers=headers,params=query)
+                    self.assertEqual(r.status_code,200,r.text)
+                    self.assertEqual(r.json()["procurement"],
+                                     [{"status":status,"count":count,"ordered":ordered,"received":accepted}
+                                      for status,count,ordered,accepted in expected])
+                    exported=client.get(po_csv,headers=headers,params=query)
+                    self.assertEqual(exported.status_code,200,exported.text)
+                    self.assertIn("text/csv",exported.headers["content-type"])
+                    self.assertIn("agrigrow-procurement.csv",exported.headers["content-disposition"])
+                    self.assertEqual(list(csv.reader(io.StringIO(exported.text))),
+                                     [["Current status","Purchase orders","Ordered listing units","Accepted listing units","Outstanding listing units"]]+
+                                     [[status,str(count),str(ordered),str(accepted),str(ordered-accepted)] for status,count,ordered,accepted in expected])
+                    for private in (po_marker,"987654321","CI-PC-A","CI-PC-FOREIGN"):
+                        self.assertNotIn(private,exported.text)
+                own_pos=[("Approved",2,16,0),("Draft",1,3,0),("Partial",1,8,3),("Received",1,4,4)]
+                foreign_pos=[("Partial",1,9,2)]
+                retired_pos=[("Received",1,6,6)]
+                all_pos=[("Approved",2,16,0),("Draft",1,3,0),("Partial",2,17,5),("Received",2,10,10)]
+                assert_po_export(active_mh,po_filters,own_pos)
+                assert_po_export(mh2,po_filters,foreign_pos)
+                assert_po_export(ah,po_filters,all_pos)
+                for sid,expected in ((store,own_pos),(report_stores[1],foreign_pos),(report_stores[0],retired_pos)):
+                    assert_po_export(ah,{**po_filters,"store_id":sid},expected)
+                assert_po_export(ah,{**po_filters,"category":other_po_category},[("Draft",1,90,0)])
+                assert_po_export(ah,{**po_filters,"category":""},
+                                 [("Approved",2,16,0),("Draft",2,93,0),("Partial",2,17,5),("Received",2,10,10)])
+                assert_po_export(ah,{**po_filters,"start":"2044-07-02","end":"2044-07-02"},[("Draft",1,40,0)])
+                assert_po_export(ah,{**po_filters,"start":"2044-07-04","end":"2044-07-04"},[("Received",1,50,50)])
+                assert_po_export(ah,{**po_filters,"start":"2044-07-05","end":"2044-07-05"},[])
+                assert_po_export(ah,{**po_filters,"category":"No such procurement category"},[])
+                for endpoint in ("/api/v1/reports",po_csv):
+                    self.assertEqual(client.get(endpoint,params=po_filters).status_code,401)
+                    for headers in (fh,sh):
+                        self.assertEqual(client.get(endpoint,headers=headers,params=po_filters).status_code,403)
+                    for headers in (active_mh,mh2):
+                        for sid in (store,report_stores[0],report_stores[1]):
+                            self.assertEqual(client.get(endpoint,headers=headers,params={**po_filters,"store_id":sid}).status_code,403)
+                    self.assertEqual(client.get(endpoint,headers=ah,params={**po_filters,"store_id":999999}).status_code,404)
+                    for invalid in ("","0","-1","+1","01","1.5","1 OR 1=1",str(2**31)):
+                        self.assertEqual(client.get(endpoint,headers=ah,params={**po_filters,"store_id":invalid}).status_code,422)
+                    self.assertEqual(client.get(endpoint,headers=ah,params=[*po_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
+                    for invalid_range in ({"start":"2044-07-04"},{"end":"2044-02-30"},{"start":"2044-W26-5"}):
+                        self.assertEqual(client.get(endpoint,headers=ah,params={**po_filters,**invalid_range}).status_code,422)
                 # Audit paging/filtering uses only SELECT on the same audit
                 # table from the restricted runtime role. Seed a sizeable set
                 # through its preexisting INSERT grant (disposable DB only).
