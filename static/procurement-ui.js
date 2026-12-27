@@ -8,15 +8,22 @@ const procurementNav=(next,id)=>{if(id!==undefined)state.procurementId=Number(id
 const poBack=(id)=>btn("Back to purchase order","po:"+id,"secondary");
 const procurementRef=id=>"REC-"+String(id);
 const procurementDefinitive=err=>Number.isInteger(err.status)&&err.status>=400&&err.status<500&&![408,429].includes(err.status);
+// Keep a pending keyed request bound to the original manager's current
+// in-memory session and store. Never disclose its key or details across scope.
+function procurementDraftPending(){
+ const r=state.procurementDraftNotice;
+ if(r&&(!manager()||r.actor!==user||r.storeId!==user?.store_id)){delete state.procurementDraftNotice;return null}
+ return r||null;
+}
 function procurementDraftWarning(rows){
- const r=manager()&&state.procurementDraftNotice;
+ const r=procurementDraftPending();
  if(!r)return "";
  const p=r.payload;
  const matches=rows.filter(o=>o.supplier_id===p.supplier_id&&o.listing_id===p.listing_id&&o.qty===p.qty&&o.cost===p.cost&&o.eta===p.eta);
  return `<section class="card fields procurement-warning"><h2>${r.inFlight?"Draft submission in progress":"Draft creation not confirmed"}</h2>
- <p role="status">${r.inFlight?"Wait for the server response before starting another draft.":"The server did not confirm creation. Review the current list before starting another draft. Matching purchase orders are not proof of which request created them."}</p>
+ <p role="status">${r.inFlight?"Wait for the server response before starting another draft.":"The server did not confirm creation. Review the current list, then retry the original request with the same details to avoid duplicate orders. Matching purchase orders are not proof of which request created them. Recovery is available in this session only."}</p>
  <dl class="procurement-facts"><div><dt>Supplier</dt><dd>${e(r.supplier)}</dd></div><div><dt>Product</dt><dd>${e(r.product)}</dd></div><div><dt>Quantity</dt><dd>${fmt(p.qty)}</dd></div><div><dt>Unit cost</dt><dd>${procurementMoney(BigInt(p.cost))}</dd></div><div><dt>Expected date</dt><dd>${e(p.eta)}</dd></div><div><dt>Current matching references</dt><dd>${matches.length?matches.map(o=>e(poRef(o.id))).join(", "):"None found"}</dd></div></dl>
- ${r.inFlight?"":btn("I reviewed the purchase orders","po-draft-reviewed","secondary")}</section>`;
+ ${r.inFlight?"":btn("Retry original draft","po-draft-retry","secondary")}</section>`;
 }
 function procurementSameSession(captured,userAtStart){return state===captured&&user===userAtStart&&procurementAllowed()}
 function procurementApprovalNotice(p){
@@ -96,6 +103,28 @@ function procurementDraftRetainedValues(values,suppliers,inventory){
 function procurementDraftMatches(p,payload,id){
  return !!p&&(id===undefined||p.id===id)&&procurementValidList([p])&&procurementTimestampValid(p.created)&&p.status==="Draft"&&p.received===0&&
  ["supplier_id","listing_id","qty","cost","eta"].every(k=>p[k]===payload[k]);
+}
+// A keyed replay returns the original Draft acknowledgement, even if it
+// has since progressed. Independently verify the latest reconciled detail.
+function procurementDraftSame(captured,r){
+ return procurementSameSession(captured,r.actor)&&manager()&&user.store_id===r.storeId&&captured.procurementDraftNotice===r;
+}
+async function procurementDraftAttempt(captured,r){
+ const same=()=>procurementDraftSame(captured,r);
+ let ack;
+ try{ack=await api("/purchase-orders","POST",r.payload,r.idem);}
+ catch(error){return same()?{type:"rejected",error}:{type:"obsolete"};}
+ if(!same())return {type:"obsolete"};
+ if(!procurementDraftMatches(ack,r.payload)||(r.ack&&!procurementPOIdentity(ack,r.ack)))return {type:"uncertain"};
+ // Preserve a verified acknowledgement through failed detail reads, so a
+ // later replay must refer to exactly that identity (not another matching PO).
+ r.ack=Object.freeze({...ack});
+ let detail;
+ try{detail=await api("/purchase-orders/"+ack.id);}
+ catch{return {type:same()?"uncertain":"obsolete"};}
+ if(!same())return {type:"obsolete"};
+ if(!procurementValidDetail(detail,ack.id)||!detail.history_reconciled||!procurementPOIdentity(detail,ack))return {type:"uncertain"};
+ return {type:"confirmed",id:ack.id};
 }
 function procurementDraftPreview(v,inventory){
  const line=procurementDraftLine(v,inventory);
@@ -209,13 +238,13 @@ async function procurementScreen(){
   if(!procurementValidList(rows))throw Error("Purchase order data unavailable. Refresh to load a valid store purchase order snapshot.");
   state.pos=rows;state.procurementListVersion=requestedRender;const today=state.procurementListToday=procurementToday();
   const suppliers=[...new Map(rows.map(p=>[p.supplier_id,p.supplier])).entries()].sort((a,b)=>a[1].localeCompare(b[1]));
-  return title("Purchase orders","Plan replenishment, approve purchases and record goods received.",`<div class="actions procurement-list-actions">${btn("Refresh","reload","secondary")}${manager()&&!state.procurementDraftNotice?btn("Create purchase order","newpo"):""}</div>`)+procurementDraftWarning(rows)+procurementOverview(rows,today)+
+  return title("Purchase orders","Plan replenishment, approve purchases and record goods received.",`<div class="actions procurement-list-actions">${btn("Refresh","reload","secondary")}${manager()&&!procurementDraftPending()?btn("Create purchase order","newpo"):""}</div>`)+procurementDraftWarning(rows)+procurementOverview(rows,today)+
     `<section class="card procurement-list-panel"><div class="sectionhead"><h2>Purchase order list</h2></div><form class="tools procurement-filter" id="procurementFilters">${field("Search","query","search","","placeholder='PO, supplier, product or SKU'")}${select("Status","status",[["","All statuses"],["open","Open (approved or partial)"],"Draft","Approved","Partial","Received"])}${select("Supplier","supplier",[["","All suppliers"],...suppliers])}${field("Expected by","eta","date")}${select("Delivery timing","timing",[["","All expected dates"],["overdue","Overdue only"]])}${btn("Clear filters","po-clear-filters","secondary")}</form><p class="muted procurement-count" id="procurementCount" aria-live="polite">${procurementListCount(rows.length)}</p><div id="procurementTable">${procurementListContent(rows,rows,today)}</div></section>`;
  }
  if(page==="Purchase order draft"){
   if(!manager())throw Error("Only managers can draft purchase orders.");
   state.procurementDraftSources=null;
-  if(state.procurementDraftNotice)return title("Review earlier draft","A previous draft submission is still pending review.",btn("View purchase orders","nav:Purchase orders","secondary"))+'<section class="card"><p>Review the refreshed purchase order list before creating another draft.</p></section>';
+  if(procurementDraftPending())return title("Review earlier draft","A previous draft submission is still unconfirmed.",btn("View purchase orders","nav:Purchase orders","secondary"))+'<section class="card"><p>Review the refreshed purchase order list and recover the original request before creating another draft.</p></section>';
   const heading=title("Create purchase order","Prepare a supplier purchase for manager approval.",btn("Back to purchase orders","nav:Purchase orders","secondary"));
   const recovery=procurementDraftRecovery();
   if(recovery){
@@ -284,9 +313,24 @@ async function procurementAction(op,val){
    state.procurementRecordVersion!==renderId||!procurementValidDetail(p,id)||!p.history_reconciled||!state.procurementApprovalNotices?.[id]||state.procurementApprovals?.[id])throw Error("Review the current purchase order first.");
   delete state.procurementApprovalNotices[id];await procurementNav("Purchase order detail",id);return true;
  }
- if(op==="po-draft-reviewed"){
-  if(!manager()||page!=="Purchase orders"||state.procurementListVersion!==renderId||!procurementValidList(state.pos)||!state.procurementDraftNotice||state.procurementDraftNotice.inFlight)throw Error("Review the purchase order list first.");
-  delete state.procurementDraftNotice;await render(true);return true;
+ if(op==="po-draft-retry"){
+  const r=procurementDraftPending();
+  if(!manager()||page!=="Purchase orders"||state.procurementListVersion!==renderId||!procurementValidList(state.pos)||!r||r.inFlight||typeof r.idem!=="string"||!r.idem)throw Error("Review the purchase order list first.");
+  const captured=state,requestedRender=renderId;
+  r.inFlight=true;
+  const retry=document.querySelector('[data-act="po-draft-retry"]');if(retry)retry.disabled=true;
+  const result=await procurementDraftAttempt(captured,r);
+  if(!procurementDraftSame(captured,r))return true;
+  r.inFlight=false;
+  // Any failed replay remains uncertain. Never substitute a new key or
+  // payload, even when the current sources or request return a rejection.
+  const onList=page==="Purchase orders";
+  if(result.type==="confirmed"){
+   delete captured.procurementDraftNotice;
+   if(onList&&renderId===requestedRender){toast("Purchase order creation confirmed");await procurementNav("Purchase order detail",result.id);}
+   else if(onList||page==="Purchase order draft")await render(true);
+  }else if(onList||page==="Purchase order draft"){toast("Draft creation not confirmed. Retry the original request from the verified list.");await render(true);}
+  return true;
  }
  if(op==="newpo"){if(!manager())throw Error("Only managers can create purchase orders.");await procurementNav("Purchase order draft");return true}
  if(op==="po"){await procurementNav("Purchase order detail",id);return true}
@@ -313,22 +357,25 @@ function procurementBind(){
   const b=draft.querySelector("button[type=submit]"),err=draft.querySelector("#procurementDraftError");
   const values=()=>Object.fromEntries(new FormData(draft));
   const preview=()=>{if(!current())return;const v=values();document.querySelector("#procurementDraftPreview").innerHTML=procurementDraftPreview(v,sources.inventory);
-   b.disabled=!!state.procurementDraftNotice||!procurementDraftValues(v,sources.suppliers,sources.inventory);};
+   b.disabled=!!procurementDraftPending()||!procurementDraftValues(v,sources.suppliers,sources.inventory);};
   draft.addEventListener("input",preview);draft.addEventListener("change",preview);preview();
   draft.addEventListener("submit",async ev=>{
-   ev.preventDefault();if(!current()||b.disabled||state.procurementDraftNotice)return;
+   ev.preventDefault();if(!current()||b.disabled||procurementDraftPending())return;
    const submittedValues=values(),v=procurementDraftValues(submittedValues,sources.suppliers,sources.inventory);
    if(!v){err.textContent="Choose verified active records and enter a valid date, quantity and unit cost.";preview();return;}
    const {payload,supplier,product}=v;
-   const r={payload,supplier:supplier.name,product:product.name,inFlight:true};
+   const r={payload:Object.freeze({...payload}),idem:key(),actor:requestedUser,storeId:requestedStoreId,supplier:supplier.name,product:product.name,inFlight:true};
    captured.procurementDraftNotice=r;const controls=[...draft.elements];controls.forEach(c=>c.disabled=true);err.textContent="";
-   const uncertain=async()=>{if(!same())return;r.inFlight=false;toast("Draft creation not confirmed. Review the purchase order list.");
-    if(current()||page==="Purchase order draft"||page==="Purchase orders")await procurementNav("Purchase orders");};
-   let result;
-   try{result=await api("/purchase-orders","POST",payload);}
-   catch(ex){
-    if(!same())return;
-    if(procurementDefinitive(ex)){
+   const uncertain=async()=>{if(!same())return;r.inFlight=false;
+    if(current()){toast("Draft creation not confirmed. Review the purchase order list and retry the original request.");await procurementNav("Purchase orders");}
+    else if(page==="Purchase order draft"||page==="Purchase orders")await render(true);};
+   const result=await procurementDraftAttempt(captured,r);
+   if(!procurementDraftSame(captured,r))return;
+   if(result.type==="rejected"){
+    const ex=result.error;
+    // A fresh definitive rejection is editable/stale-source recoverable.
+    // A conflicting key is not proof this attempt is safe to repeat as new.
+    if(procurementDefinitive(ex)&&ex.status!==409){
      delete captured.procurementDraftNotice;
      if(ex.status===404){
       if(current()){
@@ -336,27 +383,18 @@ function procurementBind(){
         supplier_id:submittedValues.supplier_id,listing_id:submittedValues.listing_id,qty:submittedValues.qty,cost:submittedValues.cost,eta:submittedValues.eta}};
        captured.procurementDraftSources=null;
        await render(true);
-      }
+      }else if(page==="Purchase orders")await render(true);
       return;
      }
      if(current()){err.textContent=ex.message;controls.forEach(c=>c.disabled=false);preview();}
      else if(page==="Purchase orders"||page==="Purchase order draft")await render(true);
      return;
     }
-    await uncertain();return;
    }
-   if(!same())return;
-   // A 2xx alone is not confirmation. Validate the returned draft and re-read its
-   // real detail. A failed verification is ambiguous even if that GET returns 4xx.
-   if(!procurementDraftMatches(result,payload)){await uncertain();return;}
-   let detail;
-   try{detail=await api("/purchase-orders/"+result.id);}
-   catch{await uncertain();return;}
-   if(!same())return;
-   if(!procurementDraftMatches(detail,payload,result.id)||!procurementValidDetail(detail,result.id)||!detail.history_reconciled||detail.receipt_history.length){await uncertain();return;}
-   delete captured.procurementDraftNotice;toast("Purchase order draft created");
-   if(current()||page==="Purchase order draft")await procurementNav("Purchase order detail",result.id);
-   else if(page==="Purchase orders")await render(true);
+   if(result.type!=="confirmed"){await uncertain();return;}
+   delete captured.procurementDraftNotice;
+   if(current()){toast("Purchase order draft created");await procurementNav("Purchase order detail",result.id);}
+   else if(page==="Purchase orders"||page==="Purchase order draft")await render(true);
   });
  }
 
