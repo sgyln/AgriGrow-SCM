@@ -49,7 +49,7 @@ const biReportReady=()=>page==="Reports"&&["manager","admin"].includes(user?.rol
 const biExportBusy=()=>!!state.biExportRequest;
 const biExportNote="CSV exports use applied filters, not unsubmitted edits, and fetch current server data.";
 function biSetExportBusy(busy){
- for(const op of ["export","bi-movements-export","bi-orders-export"]){
+ for(const op of ["export","bi-movements-export","bi-orders-export","bi-procurement-export"]){
   const button=document.querySelector('[data-act="'+op+'"]');
   if(button)button.disabled=busy;
  }
@@ -142,10 +142,12 @@ function biSalesPanel(r){
 // synthesized from the chart rows. Keep its action tied to a verified view.
 const biReportIdentity=()=>({actor:user,id:user?.id,role:user?.role,store:user?.store_id,session:token});
 const biReportIdentityCurrent=v=>!!v&&v.actor===user&&v.id===user?.id&&v.role===user?.role&&v.store===user?.store_id&&v.session===token;
-function biOrderExportReady(r=state.report){
- const view=state.biOrderExportView;
- return biReportReady()&&biSections()==="orders"&&!!view&&biReportIdentityCurrent(view)&&view.version===renderId&&view.report===r&&r===state.report&&biSameFilters(view.filters,state.filters)&&biReportCore(r,state.filters);
+function biScopedExportReady(section,r=state.report){
+ const view=state.biScopedExportView;
+ return biReportReady()&&biSections()===section&&!!view&&biReportIdentityCurrent(view)&&view.version===renderId&&view.report===r&&r===state.report&&biSameFilters(view.filters,state.filters)&&biReportCore(r,state.filters);
 }
+function biOrderExportReady(r=state.report){return biScopedExportReady("orders",r);}
+function biProcurementExportReady(r=state.report){return biScopedExportReady("purchasing",r);}
 function biOrderPanel(r,compact=false){
  const orders=biArray(r.orders), total=biSum(orders,"count");
  const queue=!compact&&biActions()?btn("Open order queue","nav:Orders","secondary"):"";
@@ -193,12 +195,16 @@ function biInventoryTable(rows){
 }
 function biPurchasePanel(r,compact=false){
  const purchases=biArray(r.procurement), total=biSum(purchases,"count"), ordered=biSum(purchases,"ordered"), received=biSum(purchases,"received");
+ const queue=biActions()?btn("Open purchase orders","nav:Purchase orders","secondary"):"";
+ const exportButton=!compact&&biProcurementExportReady(r)?'<button type="button" class="secondary" data-act="bi-procurement-export" '+(biExportBusy()?"disabled":"")+'>Export procurement CSV</button>':"";
+ const actions=queue||exportButton?'<div class="actions">'+queue+exportButton+'</div>':"";
  return `<section class="card">
-  ${biHead("Purchase orders","Current status and accepted quantities for POs created within the selected UTC dates.",biActions()?btn("Open purchase orders","nav:Purchase orders","secondary"):"")}
+  ${biHead("Purchase orders","Current status and accepted quantities for POs created within the selected UTC dates.",actions)}
   ${purchases.length?`<div class="bi-mini-metrics"><div><span>POs created</span><strong>${fmt(total)}</strong></div><div><span>Ordered units</span><strong>${fmt(ordered)}</strong></div><div><span>Accepted units</span><strong>${fmt(received)}</strong></div></div>
    <div class="bi-status-list">${purchases.map(x=>`<div class="bi-status-row"><div>${pill(x.status)}<strong>${fmt(x.count)} POs · ${fmt(x.received)}/${fmt(x.ordered)} units</strong></div><div class="bi-bar-track"><div class="bi-bar-fill" style="--bi-size:${biPct(x.received,x.ordered)}%"></div></div></div>`).join("")}</div>
    ${compact?"":`<details class="bi-details" open><summary>Purchasing source totals</summary>${table(["Current status","Purchase orders","Ordered units","Accepted units","Remaining units"],purchases.map(x=>[pill(x.status),fmt(x.count),fmt(x.ordered),fmt(x.received),fmt(Math.max(0,Number(x.ordered)-Number(x.received)))]))}</details>`}
-   <p class="bi-note">Units combine recorded listing units without pack or weight conversion. Acceptance is measured against ordered quantity, not a supplier performance score.</p>`:biEmpty("No matching purchase orders","No purchase orders match the selected date range and category.")} 
+   <p class="bi-note">Units combine recorded listing units without pack or weight conversion. Acceptance is measured against ordered quantity, not a supplier performance score.</p>`:biEmpty("No matching purchase orders","No purchase orders match the selected date range and category.")}
+  ${exportButton?'<p class="bi-note">CSV contains current status, PO counts and ordered, accepted and outstanding listing units only. Units combine recorded listing units without pack or weight conversion. Outstanding is ordered minus accepted. Uses applied filters and fresh server data.</p>':""}
  </section>`;
 }
 // An absent or malformed aggregate is not a verified empty period. Do not
@@ -399,7 +405,7 @@ async function biScreen(){
  if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
  if(!biReportCore(report,filters))throw Error("The report response contains invalid or unreconciled totals. Refresh to try again.");
  state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
- state.biOrderExportView={...identity,report,version,filters:{...filters}};
+ state.biScopedExportView={...identity,report,version,filters:{...filters}};
  return biReportView(report,filters,stores);
 }
 function biSwitchTab(val){
@@ -414,17 +420,19 @@ function biSwitchTab(val){
 }
 async function biExport(kind="sales"){
  if(!biReportReady())throw Error("Open a current authorized report before exporting.");
- if(!["sales","movements","orders"].includes(kind))throw Error("Unknown CSV export.");
+ if(!["sales","movements","orders","procurement"].includes(kind))throw Error("Unknown CSV export.");
  if(biExportBusy())return;
  if(kind==="movements"&&biMovementRows(state.report)===null)throw Error("Refresh a report with valid movement data before exporting.");
  if(kind==="orders"&&!biOrderExportReady())throw Error("Open the current verified Orders report before exporting.");
- const label={sales:"Sales",movements:"Movements",orders:"Orders"}[kind],path="/api/v1/reports/export"+(kind==="sales"?"":"/"+kind);
+ if(kind==="procurement"&&!biProcurementExportReady())throw Error("Open the current verified Purchasing report before exporting.");
+ const section={orders:"orders",procurement:"purchasing"}[kind];
+ const label={sales:"Sales",movements:"Movements",orders:"Orders",procurement:"Procurement"}[kind],path="/api/v1/reports/export"+(kind==="sales"?"":"/"+kind);
  const filename="agrigrow-"+kind+".csv";
  const captured=state,requestToken=token,report=state.report,version=renderId,filters={...state.filters};
  const identity=biReportIdentity(),sectionVersion=state.biSectionVersion;
  const req={version,kind};state.biExportRequest=req;
  const sameSession=()=>state===captured&&biReportIdentityCurrent(identity);
- const current=()=>sameSession()&&biReportReady()&&renderId===version&&state.report===report&&biSameFilters(state.filters,filters)&&(kind!=="orders"||(biOrderExportReady(report)&&sectionVersion===state.biSectionVersion));
+ const current=()=>sameSession()&&biReportReady()&&renderId===version&&state.report===report&&biSameFilters(state.filters,filters)&&(!section||(biScopedExportReady(section,report)&&sectionVersion===state.biSectionVersion));
  const message=msg=>{if(current()){const n=document.querySelector("#biExportStatus");if(n)n.textContent=msg;}};
  biSetExportBusy(true);
  message("Preparing "+label.toLowerCase()+" CSV for the applied filters…");
@@ -451,9 +459,9 @@ async function biExport(kind="sales"){
  }
 }
 async function biAction(op,val,other){
- if(!["bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export"].includes(op))return false;
+ if(!["bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export","bi-procurement-export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
- if(["export","bi-movements-export","bi-orders-export"].includes(op)){await biExport(op==="export"?"sales":op==="bi-orders-export"?"orders":"movements");return true;}
+ if(["export","bi-movements-export","bi-orders-export","bi-procurement-export"].includes(op)){await biExport(op==="export"?"sales":op==="bi-orders-export"?"orders":op==="bi-procurement-export"?"procurement":"movements");return true;}
  if(op==="bi-open"||op==="bi-tab"){
   if(!biTabs.some(([id])=>id===val))throw Error("Unknown report section.");
   if(page==="Reports"&&biSwitchTab(val))return true;
