@@ -771,10 +771,18 @@ def procurement_status_report(c,sid,start,end,category):
         for key in ("count","ordered","received"): row[key]=int(row[key])
     return result
 
+def inventory_snapshot(c,sid,category):
+    # Current active listings, never a historical balance. Keep the canonical
+    # manager/administrator report population and export population identical.
+    return rows(c,"""SELECT l.id,l.name,l.category,l.on_hand,l.reserved,
+        l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l
+        WHERE (CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
+        AND l.active=1""",(sid,sid,category,category))
+
 def report(c,u,start,end,category,store_id=None,include_movements=True):
     sid=report_window(u,start,end,store_id)
     w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
-    inv=rows(c,f"SELECT l.id,l.name,l.category,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
+    inv=inventory_snapshot(c,sid,category)
     sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
     os=order_status_report(c,sid,start,end,category)
     procurement=procurement_status_report(c,sid,start,end,category)
@@ -838,3 +846,34 @@ def export_procurement(request:Request,start:str="2000-01-01",end:str="2099-12-3
     for x in result:
         writer.writerow([csv_text(x["status"]),x["count"],x["ordered"],x["received"],x["ordered"]-x["received"]])
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-procurement.csv"})
+
+
+
+@app.get("/api/v1/reports/export/inventory")
+def export_inventory(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
+    with authorized_db(u) as c:
+        selected=report_store_filter(c,u,request)
+        # Validate the report window and role/store scope, but do not filter
+        # current stock by historical dates.
+        sid=report_window(u,start,end,selected)
+        result=inventory_snapshot(c,sid,category)
+    stream=io.StringIO(); writer=csv.writer(stream)
+    if u["role"]=="admin":
+        writer.writerow(["Category","Active listings","At/below threshold","Out of stock"])
+        grouped={}
+        for x in result:
+            name=x["category"] or "Uncategorized"
+            counts=grouped.setdefault(name,[0,0,0])
+            counts[0]+=1
+            counts[1]+=int(x["available"]<=x["threshold"])
+            counts[2]+=int(x["available"]<=0)
+        # Administrator's Inventory section shows counts only. Never export
+        # individual listings or combine quantities across recorded units.
+        for name,counts in sorted(grouped.items(),key=lambda item:(-item[1][1],item[0].casefold(),item[0])):
+            writer.writerow([csv_text(name),*counts])
+    else:
+        writer.writerow(["Product","Category","Unit","On hand","Reserved","Available","Threshold","Stock status"])
+        for x in sorted(result,key=lambda row:(row["available"]>row["threshold"],row["name"].casefold(),row["name"],row["id"])):
+            status="Out of stock" if x["available"]<=0 else "Low stock" if x["available"]<=x["threshold"] else "In stock"
+            writer.writerow([csv_text(x["name"]),csv_text(x["category"]),csv_text(x["unit"]),x["on_hand"],x["reserved"],x["available"],x["threshold"],status])
+    return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-inventory.csv"})
