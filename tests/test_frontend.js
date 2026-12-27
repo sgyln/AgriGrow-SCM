@@ -6068,29 +6068,75 @@ test("receipt payload validates whole quantities, outstanding, text and canonica
  assert.equal(h.run("procurementReceiptPayloadValid(fixturePayload,3)"),true);
 });
 
-test("approval requires matching POST and fresh reconciled detail; ambiguous Draft is reviewed explicitly without repeat",async()=>{
+test("approval ambiguity retains original key and baseline until a matching acknowledgement and fresh reconciled detail",async()=>{
  const h=await harness("manager"),approved={...draft,status:"Approved"};
- for(const [ack,detail] of [[mutationAck({...approved,store_id:2}),draft],[mutationAck(approved),draft],[null,draft]]){
-  await h.action("approve:402");
-  const count=mutationPosts(h).length;
-  h.fixture.poMutation=({endpoint})=>{
-   assert.equal(endpoint,"/purchase-orders/402/approve");
-   h.fixture.poDetails={402:detail};return ack;
-  };
-  await bindPOMutation(h,"approval").send();
-  assert.equal(mutationPosts(h).length,count+1);
+ await h.action("approve:402");
+ h.fixture.poMutation=({endpoint})=>{
+  assert.equal(endpoint,"/purchase-orders/402/approve");
+  h.fixture.poDetails={402:draft};return mutationAck({...approved,store_id:2});
+ };
+ await bindPOMutation(h,"approval").send();
+ const first=mutationPosts(h)[0];
+ assert.ok(first.headers["Idempotency-Key"]);
+ assert.equal(h.run("state.procurementApprovalNotices[402].inFlight"),false);
+ const baseline=h.run("JSON.stringify(state.procurementApprovalNotices[402].before)");
+ assert.equal(JSON.parse(baseline).status,"Draft");
+ assert.doesNotMatch(mutationToast(h),/^Purchase order approved$/);
+ assert.match(h.context.lastMarkup,/po-approval-retry:402/);
+ assert.match(h.context.lastMarkup,/Retry original approval/);
+ assert.doesNotMatch(h.context.lastMarkup,/id="procurementApprove"/);
+ await h.action("po:402");
+ const blocked=await h.action("approve:402");
+ assert.doesNotMatch(blocked,/id="procurementApprove"/);
+ assert.equal(mutationPosts(h).length,1);
+ // Retry is not exposed or accepted when the refreshed identity/history cannot be verified.
+ for(const bad of [{...draft,listing_id:999},{...draft,history_reconciled:false}]){
+  h.fixture.poDetails={402:bad};
+  assert.doesNotMatch(await h.action("po:402"),/Retry original approval/);
+  await assert.rejects(h.action("po-approval-retry:402"));
   assert.ok(h.run("state.procurementApprovalNotices[402]"));
-  assert.doesNotMatch(mutationToast(h),/^Purchase order approved$/);
-  assert.match(h.context.lastMarkup,/po-approval-reviewed:402/);
-  assert.doesNotMatch(h.context.lastMarkup,/id="procurementApprove"/);
-  const blocked=await h.action("approve:402");
-  assert.doesNotMatch(blocked,/id="procurementApprove"/);
-  assert.equal(mutationPosts(h).length,count+1);
-  await h.action("po:402");
-  await h.action("po-approval-reviewed:402");
-  assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
  }
- h.fixture.poDetails={402:draft};await h.action("approve:402");
+ assert.equal(mutationPosts(h).length,1);
+ // A rejected replay or an invalid acknowledgement/detail cannot clear uncertainty.
+ for(const [ack,detail,status] of [
+  [{detail:"Replay rejected"},draft,409],
+  [{detail:"Invalid replay"},draft,422],
+  [null,draft,200],
+  [mutationAck(approved),draft,200],
+  [mutationAck(approved),{...approved,id:499},200],
+  [mutationAck(approved),{...approved,history_reconciled:false},200],
+ ]){
+  h.fixture.poDetails={402:draft};await h.action("po:402");
+  h.fixture.poMutation=()=>{h.fixture.poDetails={402:detail};return ack;};
+  h.fixture.poMutationStatus=status;
+  await h.action("po-approval-retry:402");
+  assert.equal(h.run("state.procurementApprovalNotices[402].inFlight"),false);
+  assert.equal(h.run("JSON.stringify(state.procurementApprovalNotices[402].before)"),baseline);
+  assert.doesNotMatch(mutationToast(h),/^Purchase order approved$/);
+  const replay=mutationPosts(h).at(-1);
+  assert.equal(replay.headers["Idempotency-Key"],first.headers["Idempotency-Key"]);
+  assert.equal(replay.body,first.body);
+ }
+ delete h.fixture.poMutationStatus;
+ const progressed={...draft,status:"Partial",received:1,outstanding:4,receipt_history:[{...po.receipt_history[0],id:602,accepted:1,rejected:0}],history_reconciled:true};
+ h.fixture.poDetails={402:progressed};await h.action("po:402");
+ assert.match(h.context.lastMarkup,/Retry original approval/);
+ assert.equal(mutationPosts(h).length,7);
+ h.fixture.poMutation=()=>mutationAck(approved);
+ const readStart=h.requests.length;
+ await h.action("po-approval-retry:402");
+ assert.match(mutationToast(h),/Purchase order approved/);
+ assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
+ assert.equal(h.run("page"),"Purchase order detail");
+ assert.match(h.context.lastMarkup,/Partial/);
+ assert.ok(h.requests.slice(readStart).some(r=>r.method==="GET"&&r.endpoint==="/purchase-orders/402"));
+ const posts=mutationPosts(h);assert.equal(posts.length,8);
+ for(const post of posts){assert.equal(post.body,first.body);assert.equal(post.headers["Idempotency-Key"],first.headers["Idempotency-Key"]);}
+});
+
+test("approval first definitive validation rejection clears pending and a later submission uses a new key",async()=>{
+ const h=await harness("manager"),approved={...draft,status:"Approved"};
+ await h.action("approve:402");
  h.fixture.poMutation=()=>({detail:"Invalid request"});h.fixture.poMutationStatus=422;
  await bindPOMutation(h,"approval").send();
  assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
@@ -6104,6 +6150,37 @@ test("approval requires matching POST and fresh reconciled detail; ambiguous Dra
  assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
  assert.equal(h.run("page"),"Purchase order detail");
  assert.ok(h.requests.slice(readStart).some(r=>r.method==="GET"&&r.endpoint==="/purchase-orders/402"));
+ const [first,second]=mutationPosts(h);
+ assert.ok(first.headers["Idempotency-Key"]&&second.headers["Idempotency-Key"]);
+ assert.notEqual(first.headers["Idempotency-Key"],second.headers["Idempotency-Key"]);
+});
+
+test("approval explicit retry locks duplicate clicks and cannot replace navigation or acknowledge a stale session",async()=>{
+ for(const change of ["navigation","session","token"]){
+  const h=await harness("manager"),approved={...draft,status:"Approved"};
+  h.fixture.poMutation=()=>{throw Error("Synthetic lost acknowledgement");};
+  await h.action("approve:402");await bindPOMutation(h,"approval").send();
+  const first=mutationPosts(h)[0];let release;
+  h.fixture.poMutation=()=>new Promise(resolve=>{release=()=>resolve(mutationAck(approved));});
+  h.fixture.poDetails={402:approved};await h.action("po:402");
+  const retry=h.action("po-approval-retry:402");await new Promise(setImmediate);
+  assert.equal(typeof release,"function");
+  assert.equal(h.run("state.procurementApprovalNotices[402].inFlight"),true);
+  await assert.rejects(h.action("po-approval-retry:402"));
+  assert.equal(mutationPosts(h).length,2);
+  assert.equal(mutationPosts(h)[1].headers["Idempotency-Key"],first.headers["Idempotency-Key"]);
+  assert.equal(mutationPosts(h)[1].body,first.body);
+  if(change==="session")h.run('state={};user={...fixtureUser};token="replacement-session";');
+  if(change==="token")h.run('token="replacement-session"');
+  await h.render("Catalog");const markup=h.context.lastMarkup;
+  release();await retry;
+  assert.equal(h.run("page"),"Catalog");
+  assert.equal(h.context.lastMarkup,markup);
+  if(change==="token")await h.action("po:402");
+  assert.equal(h.run("state.procurementApprovalNotices?.[402]==null"),true);
+  if(change!=="navigation")assert.doesNotMatch(mutationToast(h),/Purchase order approved/);
+  assert.equal(mutationPosts(h).length,2);
+ }
 });
 
 test("receipt ambiguity retains exact request even after fully received and definite replay rejection",async()=>{

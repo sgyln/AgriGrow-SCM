@@ -208,7 +208,9 @@ class SecurityRegressions(unittest.TestCase):
                     c.execute("DELETE FROM receipts WHERE po_id=?", (id_,))
                     c.execute("DELETE FROM audit WHERE entity='PO' AND ref=?", (id_,))
                     c.execute("DELETE FROM pos WHERE id=?", (id_,))
-                c.execute("DELETE FROM idempotency WHERE key IN (?,?,?)", ("qa-draft-recheck-history", request_key, "qa-keyed-draft-unavailable"))
+                c.execute("DELETE FROM idempotency WHERE key IN (?,?,?,?,?)",
+                          ("qa-draft-recheck-history", request_key, "qa-keyed-draft-unavailable",
+                           "qa-keyed-approve", "qa-keyed-approve-partial"))
                 c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
                 c.execute("DELETE FROM users WHERE id=?", (uid,))
                 c.execute("DELETE FROM movements WHERE listing_id IN (?,?)", (lid, foreign_lid))
@@ -331,15 +333,98 @@ class SecurityRegressions(unittest.TestCase):
 
         # A stale product selection cannot create another draft, but original
         # orders and their receipt history must retain the existing workflow.
-        approved = self.post(history_path + "/approve", "manager", {})
-        self.assertEqual((approved.status_code, approved.json()["status"]), (200, "Approved"))
-        received = self.post(history_path + "/receipts", "staff", {"accepted": 2}, "qa-draft-recheck-history")
+        approval_key = "qa-keyed-approve"
+        def approve_keyed(key=approval_key, path=history_path, headers=actor_headers):
+            return self.client.post("/api/v1" + path + "/approve",
+                                    headers={**headers, "Idempotency-Key": key}, json={})
+
+        before = snapshot()
+        for bad_key in ("", " ", "x"*151):
+            self.assertEqual(approve_keyed(key=bad_key).status_code, 422)
+        self.assertEqual(snapshot(), before)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            approvals = list(pool.map(lambda _: approve_keyed(), range(2)))
+        for response in approvals:
+            self.assertEqual(response.status_code, 200, response.text)
+        approved = approvals[0]
+        self.assertEqual(approvals[1].json(), approved.json())
+        self.assertEqual((approved.json()["status"], approved.json()["received"]), ("Approved", 0))
+        after = snapshot()
+        for table in ("receipts", "movements", "listings", "suppliers"):
+            self.assertEqual(after[table], before[table])
+        self.assertEqual(len(after["pos"]), len(before["pos"]))
+        self.assertEqual(after["pos"], [
+            {**r, "status": "Approved"} if r["id"] == created.json()["id"] else r
+            for r in before["pos"]
+        ])
+        for table in ("audit", "idempotency"):
+            self.assertEqual(len(after[table]), len(before[table])+1, table)
+        self.assertEqual((after["audit"][-1]["entity"], after["audit"][-1]["ref"], after["audit"][-1]["action"]),
+                         ("PO", created.json()["id"], "Approved"))
+        stored = next(r for r in after["idempotency"] if r["user_id"] == uid and r["key"] == approval_key)
+        self.assertEqual(json.loads(stored["response"]), approved.json())
+
+        def deny_approval(response, expected):
+            self.assertEqual(response.status_code, expected, response.text)
+            self.assertNotIn("cost", response.json())
+
+        for role, code in ((None,401),("staff",403),("farmer",403),("admin",403),("manager2",404)):
+            deny_approval(self.post(history_path + "/approve", role, {}, approval_key), code)
+        deny_approval(approve_keyed(key="qa-approve-new-after-success"), 409)
+        deny_approval(self.post(history_path + "/approve", "manager", {}), 409)
+        foreign_path = f"/purchase-orders/{actor2.json()['id']}"
+        deny_approval(approve_keyed(path=foreign_path), 404)
+        self.assertEqual(approve_keyed().json(), approved.json())
+        self.assertEqual(snapshot(), after)
+
+        # Even a previously successful request must be denied after a
+        # role/tenant/activation change before the cached response is exposed.
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='staff' WHERE id=?", (uid,))
+        deny_approval(approve_keyed(), 403)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET role='manager',store_id=2 WHERE id=?", (uid,))
+        deny_approval(approve_keyed(), 404)
+        deny_approval(approve_keyed(path=foreign_path), 409)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET store_id=1,active=0 WHERE id=?", (uid,))
+        deny_approval(approve_keyed(), 401)
+        with app.db(True) as c:
+            c.execute("UPDATE users SET active=1 WHERE id=?", (uid,))
+            c.execute("UPDATE stores SET active=0 WHERE id=1")
+        try:
+            deny_approval(approve_keyed(), 401)
+        finally:
+            with app.db(True) as c:
+                c.execute("UPDATE stores SET active=1 WHERE id=1")
+        # Store-scoped identity also includes immutable draft fields, not
+        # just the URL. Simulate a historical data correction locally.
+        with app.db(True) as c:
+            c.execute("UPDATE pos SET cost=26 WHERE id=?", (created.json()["id"],))
+        try:
+            deny_approval(approve_keyed(), 409)
+        finally:
+            with app.db(True) as c:
+                c.execute("UPDATE pos SET cost=25 WHERE id=?", (created.json()["id"],))
+        self.assertEqual(snapshot(), after)
+
+        partial = self.post(history_path + "/receipts", "staff", {"accepted": 1}, "qa-keyed-approve-partial")
+        self.assertEqual(partial.status_code, 200, partial.text)
+        self.assertEqual((partial.json()["status"], partial.json()["received"]), ("Partial", 1))
+        unchanged = snapshot()
+        self.assertEqual(approve_keyed().json(), approved.json())
+        self.assertEqual(snapshot(), unchanged)
+        received = self.post(history_path + "/receipts", "staff", {"accepted": 1}, "qa-draft-recheck-history")
         self.assertEqual(received.status_code, 200, received.text)
         self.assertEqual((received.json()["status"], received.json()["received"]), ("Received", 2))
         self.assertEqual((self.stock(lid)["active"], self.stock(lid)["on_hand"]), (0, 2))
         historical = self.get(history_path, "manager").json()
         self.assertTrue(historical["history_reconciled"])
         self.assertEqual((historical["listing_id"], historical["qty"], historical["received"]), (lid, 2, 2))
+        unchanged = snapshot()
+        self.assertEqual(approve_keyed().json(), approved.json())
+        deny_approval(approve_keyed(key="qa-approve-new-after-success"), 409)
+        self.assertEqual(snapshot(), unchanged)
         reject("manager", payload)
         unchanged = snapshot()
         self.assertEqual(keyed().json(), created.json())
@@ -384,6 +469,27 @@ class SecurityRegressions(unittest.TestCase):
         final = snapshot()
         self.assertEqual(keyed(key="qa-keyed-draft-unavailable").json(), fresh.json())
         self.assertEqual(snapshot(), final)
+        # Same-store key reuse on a different purchase is a conflict, not an
+        # approval or replay. The unkeyed API remains compatible on a new PO.
+        valid_path = f"/purchase-orders/{valid.json()['id']}"
+        deny_approval(approve_keyed(path=valid_path), 409)
+        self.assertEqual(snapshot(), final)
+        legacy = self.post(valid_path + "/approve", "manager", {})
+        self.assertEqual((legacy.status_code, legacy.json()["status"]), (200, "Approved"))
+        unchanged = snapshot()
+        self.assertEqual(unchanged["idempotency"], final["idempotency"])
+        deny_approval(self.post(valid_path + "/approve", "manager", {}), 409)
+        # A different actor's same key is independent and may approve their
+        # own store's draft, never retrieving this actor's acknowledgement.
+        foreign_approval = self.post(foreign_path + "/approve", "manager2", {}, approval_key)
+        self.assertEqual(foreign_approval.status_code, 200, foreign_approval.text)
+        self.assertEqual(foreign_approval.json()["id"], actor2.json()["id"])
+        self.assertEqual(approve_keyed().json(), approved.json())
+        revoked = self.client.post("/api/v1/auth/sign-out", headers=actor_headers)
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        unchanged = snapshot()
+        deny_approval(approve_keyed(), 401)
+        self.assertEqual(snapshot(), unchanged)
 
     def test_purchase_receipt_detail_validation_reconciliation_and_replay_scope(self):
         before = self.stock()["on_hand"]

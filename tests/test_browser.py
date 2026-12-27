@@ -4197,16 +4197,39 @@ class BrowserAcceptance(unittest.TestCase):
         manager.get_by_role("button", name="Approve", exact=True).click()
         self.ready(manager, "Approve " + ref)
         approval_pattern = f"**/api/v1/purchase-orders/{po_id}/approve"
-        approval_status = []
+        approval_attempts, approval_response = [], []
         def lose_approval(route):
-            approval_status.append(route.fetch().status)
-            route.abort()
+            approval_attempts.append((route.request.headers.get("idempotency-key"), route.request.post_data))
+            result = route.fetch()
+            approval_response.append((result.status, result.json()))
+            if len(approval_attempts) == 1:
+                route.abort()
+            else:
+                route.fulfill(response=result)
         manager.route(approval_pattern, lose_approval)
         manager.get_by_role("button", name="Approve purchase order", exact=True).click()
         self.ready(manager, ref)
-        self.assertEqual(approval_status, [200])
+        self.assertEqual(len(approval_response), 1)
+        self.assertEqual(approval_response[0][0], 200)
         self.expect(manager.locator(".procurement-summary .pill")).to_have_text("Approved")
         self.expect(manager.get_by_role("button", name="Approve", exact=True)).to_have_count(0)
+        self.expect(manager.locator("#main")).to_contain_text("Approval response not confirmed")
+        approval_snapshot = draft_snapshot()
+        self.assertEqual([len(rows) for rows in approval_snapshot], [1, 2])
+        retry = manager.get_by_role("button", name="Retry original approval", exact=True)
+        self.expect(retry).to_be_visible()
+        manager.get_by_role("button", name="Refresh detail", exact=True).click()
+        self.ready(manager, ref)
+        self.expect(retry).to_be_visible()
+        self.assertEqual(len(approval_attempts), 1)
+        retry.click()
+        self.ready(manager, ref)
+        self.expect(retry).to_have_count(0)
+        self.assertEqual(len(approval_attempts), 2)
+        self.assertTrue(approval_attempts[0][0])
+        self.assertEqual(approval_attempts[0], approval_attempts[1])
+        self.assertEqual(approval_response[0], approval_response[1])
+        self.assertEqual(draft_snapshot(), approval_snapshot)
         manager.unroute(approval_pattern, lose_approval)
 
         staff = self.start_role("staff", 768)
@@ -4358,7 +4381,7 @@ class BrowserAcceptance(unittest.TestCase):
                 self.assertEqual(result.status, 200)
                 actual = result.json()
                 writes.append(actual)
-                if index:
+                if index and len(writes) == 1:
                     route.fulfill(response=result, json={**actual, "status": "Draft"})
                 else:
                     route.fulfill(response=result)
@@ -4379,11 +4402,14 @@ class BrowserAcceptance(unittest.TestCase):
                 if index:
                     self.expect(manager.locator("#main")).to_contain_text("Approval response not confirmed")
                     self.expect(manager.locator("#toast")).not_to_have_text("Purchase order approved")
-                    review = manager.get_by_role("button", name="I reviewed this order", exact=True)
-                    if review.count():
-                        review.click()
-                        self.ready(manager, ref)
+                    retry = manager.get_by_role("button", name="Retry original approval", exact=True)
+                    self.expect(retry).to_be_visible()
                     self.assertEqual(len(writes), 1)
+                    retry.click()
+                    self.ready(manager, ref)
+                    self.assertEqual(len(writes), 2)
+                    self.assertEqual(writes[0], writes[1])
+                    self.expect(retry).to_have_count(0)
                 else:
                     self.expect(manager.locator("#main")).not_to_contain_text("Approval response not confirmed")
                 self.assertEqual(get(manager, f"/purchase-orders/{po_id}")["status"], "Approved")

@@ -1107,11 +1107,72 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(client.get(draft_path,headers=active_mh).json(),draft_before.json())
                 # Deactivation blocks new orders, not the approval and receiving
                 # of already-created historical purchases.
-                approved=client.post(draft_path+"/approve",headers=active_mh,json={})
-                self.assertEqual(approved.status_code,200,approved.text)
-                self.assertEqual(approved.json()["status"],"Approved")
+                approval_key="ci-keyed-approve"
+                def keyed_approve(key=approval_key,path=draft_path,headers=active_mh):
+                    return client.post(path+"/approve",headers={**headers,"Idempotency-Key":key},json={})
+                before=source_snapshot()
+                for bad_key in (""," ","x"*151):
+                    self.assertEqual(keyed_approve(key=bad_key).status_code,422)
+                self.assertEqual(source_snapshot(),before)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    approvals=list(pool.map(lambda _: keyed_approve(),range(2)))
+                for response in approvals:
+                    self.assertEqual(response.status_code,200,response.text)
+                approved=approvals[0]
+                self.assertEqual(approvals[1].json(),approved.json())
+                self.assertEqual((approved.json()["status"],approved.json()["received"]),("Approved",0))
+                after=source_snapshot()
+                for table in ("receipts","movements","listings","suppliers"):
+                    self.assertEqual(after[table],before[table])
+                self.assertEqual(after["pos"],[
+                    {**r,"status":"Approved"} if r["id"]==draft.json()["id"] else r for r in before["pos"]])
+                for table in ("audit","idempotency"):
+                    self.assertEqual(len(after[table]),len(before[table])+1,table)
+                self.assertEqual((after["audit"][-1]["entity"],after["audit"][-1]["ref"],after["audit"][-1]["action"]),
+                                 ("PO",draft.json()["id"],"Approved"))
+                stored=next(r for r in after["idempotency"] if r["user_id"]==manager and r["key"]==approval_key)
+                self.assertEqual(json.loads(stored["response"]),approved.json())
+                def deny_approval(response,expected):
+                    self.assertEqual(response.status_code,expected,response.text)
+                    self.assertNotIn("cost",response.json())
+                for headers,expected in (({},401),(fh,403),(sh,403),(ah,403),(mh2,404)):
+                    deny_approval(keyed_approve(headers=headers),expected)
+                deny_approval(keyed_approve(key="ci-new-key-after-approval"),409)
+                deny_approval(client.post(draft_path+"/approve",headers=active_mh,json={}),409)
+                foreign_path=f"/api/v1/purchase-orders/{foreign.json()['id']}"
+                deny_approval(keyed_approve(path=foreign_path),404)
+                self.assertEqual(keyed_approve().json(),approved.json())
+                self.assertEqual(source_snapshot(),after)
+
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET role='staff' WHERE id=?",(manager,))
+                deny_approval(keyed_approve(),403)
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET role='manager',store_id=? WHERE id=?",(report_stores[1],manager))
+                deny_approval(keyed_approve(),404)
+                deny_approval(keyed_approve(path=foreign_path),409)
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET store_id=?,active=0 WHERE id=?",(store,manager))
+                deny_approval(keyed_approve(),401)
+                with transaction(app.DB,True) as db:
+                    db.execute("UPDATE users SET active=1 WHERE id=?",(manager,))
+                    db.execute("UPDATE stores SET active=0 WHERE id=?",(store,))
+                try:
+                    deny_approval(keyed_approve(),401)
+                finally:
+                    with transaction(app.DB,True) as db:
+                        db.execute("UPDATE stores SET active=1 WHERE id=?",(store,))
+                self.assertEqual(source_snapshot(),after)
+
+                partial=client.post(draft_path+"/receipts",
+                                    headers={**sh,"Idempotency-Key":"ci-keyed-approve-partial"},json={"accepted":1})
+                self.assertEqual(partial.status_code,200,partial.text)
+                self.assertEqual((partial.json()["status"],partial.json()["received"]),("Partial",1))
+                unchanged=source_snapshot()
+                self.assertEqual(keyed_approve().json(),approved.json())
+                self.assertEqual(source_snapshot(),unchanged)
                 received=client.post(draft_path+"/receipts",
-                                     headers={**sh,"Idempotency-Key":"ci-draft-recheck-history"},json={"accepted":2})
+                                     headers={**sh,"Idempotency-Key":"ci-draft-recheck-history"},json={"accepted":1})
                 self.assertEqual(received.status_code,200,received.text)
                 self.assertEqual((received.json()["status"],received.json()["received"]),("Received",2))
                 stock=next(r for r in client.get("/api/v1/inventory",headers=active_mh).json() if r["id"]==draft_lid)
@@ -1119,6 +1180,10 @@ class PostgresIntegration(unittest.TestCase):
                 history=client.get(draft_path,headers=active_mh).json()
                 self.assertTrue(history["history_reconciled"])
                 self.assertEqual((history["listing_id"],history["qty"],history["received"]),(draft_lid,2,2))
+                unchanged=source_snapshot()
+                self.assertEqual(keyed_approve().json(),approved.json())
+                deny_approval(keyed_approve(key="ci-new-key-after-approval"),409)
+                self.assertEqual(source_snapshot(),unchanged)
                 reject_source(active_mh,draft_payload)
                 unchanged=source_snapshot()
                 self.assertEqual(keyed_draft().json(),draft.json())
@@ -1159,6 +1224,23 @@ class PostgresIntegration(unittest.TestCase):
                 final=source_snapshot()
                 self.assertEqual(keyed_draft(key="ci-keyed-draft-unavailable").json(),fresh.json())
                 self.assertEqual(source_snapshot(),final)
+                valid_path=f"/api/v1/purchase-orders/{new_draft.json()['id']}"
+                deny_approval(keyed_approve(path=valid_path),409)
+                self.assertEqual(source_snapshot(),final)
+                legacy=client.post(valid_path+"/approve",headers=active_mh,json={})
+                self.assertEqual((legacy.status_code,legacy.json()["status"]),(200,"Approved"))
+                unchanged=source_snapshot()
+                self.assertEqual(unchanged["idempotency"],final["idempotency"])
+                deny_approval(client.post(valid_path+"/approve",headers=active_mh,json={}),409)
+                foreign_approval=keyed_approve(path=foreign_path,headers=mh2)
+                self.assertEqual(foreign_approval.status_code,200,foreign_approval.text)
+                self.assertEqual(foreign_approval.json()["id"],foreign.json()["id"])
+                self.assertEqual(keyed_approve().json(),approved.json())
+                revoked=client.post("/api/v1/auth/sign-out",headers=active_mh)
+                self.assertEqual(revoked.status_code,200,revoked.text)
+                unchanged=source_snapshot()
+                deny_approval(keyed_approve(),401)
+                self.assertEqual(source_snapshot(),unchanged)
                 # Password rotation uses the existing least-privilege grants:
                 # verify current credentials, update only the actor, revoke sessions.
                 fh2=auth("ci-farmer@test.invalid","CI-farmer-test-password")
