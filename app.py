@@ -758,17 +758,28 @@ def order_status_report(c,sid,start,end,category):
     for row in result: row["count"]=int(row["count"])
     return result
 
+def procurement_status_report(c,sid,start,end,category):
+    # Preserve the report's current-status and UTC creation-date basis, using
+    # the listing's current category and same-store relationship. Inactive
+    # listings, suppliers and stores still contribute historical procurement.
+    result=rows(c,"""SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received
+        FROM pos p JOIN listings l ON l.id=p.listing_id AND l.store_id=p.store_id
+        WHERE (CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
+        AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=?
+        GROUP BY p.status ORDER BY p.status""",(sid,sid,category,category,start,end))
+    for row in result:
+        for key in ("count","ordered","received"): row[key]=int(row[key])
+    return result
+
 def report(c,u,start,end,category,store_id=None,include_movements=True):
     sid=report_window(u,start,end,store_id)
     w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
     inv=rows(c,f"SELECT l.id,l.name,l.category,l.on_hand,l.reserved,l.on_hand-l.reserved AS available,l.threshold,l.unit FROM listings l WHERE {w} AND l.active=1",args)
     sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
     os=order_status_report(c,sid,start,end,category)
-    procurement=rows(c,f"SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received FROM pos p JOIN listings l ON l.id=p.listing_id AND l.store_id=p.store_id WHERE {w} AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=? GROUP BY p.status",args+(start,end))
+    procurement=procurement_status_report(c,sid,start,end,category)
     for record in sales:
         record["sales"]=int(record["sales"]); record["units"]=int(record["units"])
-    for record in procurement:
-        record["ordered"]=int(record["ordered"]); record["received"]=int(record["received"])
     result={"sales":sum(r["sales"] for r in sales),"trend":sales,"inventory":inv,"orders":os,"procurement":procurement,"low_stock":sum(r["available"]<=r["threshold"] for r in inv),"refreshed_at":now(),"start":start,"end":end,"category":category,"store_id":store_id}
     if include_movements: result["movements"]=movement_report(c,sid,start,end,category)
     return result
@@ -814,3 +825,16 @@ def export_orders(request:Request,start:str="2000-01-01",end:str="2099-12-31",ca
     writer.writerow(["Current status","Orders"])
     for x in result: writer.writerow([csv_text(x["status"]),x["count"]])
     return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-orders.csv"})
+
+
+@app.get("/api/v1/reports/export/procurement")
+def export_procurement(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
+    with authorized_db(u) as c:
+        selected=report_store_filter(c,u,request)
+        sid=report_window(u,start,end,selected)
+        result=procurement_status_report(c,sid,start,end,category)
+    stream=io.StringIO(); writer=csv.writer(stream)
+    writer.writerow(["Current status","Purchase orders","Ordered listing units","Accepted listing units","Outstanding listing units"])
+    for x in result:
+        writer.writerow([csv_text(x["status"]),x["count"],x["ordered"],x["received"],x["ordered"]-x["received"]])
+    return StreamingResponse(iter([stream.getvalue()]),media_type="text/csv",headers={"Content-Disposition":"attachment; filename=agrigrow-procurement.csv"})
