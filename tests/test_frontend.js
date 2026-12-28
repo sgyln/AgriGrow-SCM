@@ -146,6 +146,14 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdExport){fixture.holdExport=false;return await new Promise(resolve=>fixture.releaseExport=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/reports/order-detail"){
+   const rows=(fixture.orderDetailRows||[]).filter(x=>x.status===query.status&&x.date>=query.start&&x.date<=query.end).sort((a,b)=>b.id-a.id);
+   const before=query.before_id?Number(query.before_id):null,limit=Number(query.limit),matching=rows.filter(x=>before===null||x.id<before),items=matching.slice(0,limit);
+   const payload={start:query.start,end:query.end,category:query.category,status:query.status,store_id:who.store_id,count:rows.length,limit,before_id:before,items,next_before_id:matching.length>limit?items.at(-1).id:null};
+   const result=response(fixture.modifyOrderDetail?fixture.modifyOrderDetail(payload):payload,fixture.orderDetailStatus??200);
+   if(fixture.holdOrderDetail){fixture.holdOrderDetail=false;return await new Promise(resolve=>fixture.releaseOrderDetail=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/reports/sales-detail"){
    const result=response(fixture.salesDetail,fixture.salesDetailStatus??200);
    if(fixture.holdSalesDetail){fixture.holdSalesDetail=false;return await new Promise(resolve=>fixture.releaseSalesDetail=()=>resolve(result));}
@@ -8603,4 +8611,57 @@ test("superseded receipt history results cannot overwrite the active filter",asy
  lotDate(h,"2027-02-01");await h.action("mg-lot-apply");assert.match(lotPanel(h),/REC-824/);
  h.fixture.releaseLot();await pending;assert.doesNotMatch(lotPanel(h),/REC-825/);
  assert.match(lotPanel(h),/Recorded expiry on or before 2027-02-01/);
+});
+
+const orderDetailFixtureRows=Array.from({length:26},(_,i)=>({id:800+i,store_id:1,status:"Ready",date:"2026-12-17"}));
+const orderDetailPanel=h=>h.run('document.querySelector("#biOrderDetail").innerHTML');
+const orderDetailReads=h=>h.requests.filter(r=>r.endpoint==="/reports/order-detail");
+async function openOrderStatusDetail(h){
+ h.fixture.orderDetailRows=orderDetailFixtureRows;
+ h.fixture.dashboardReport={orders:[{status:"Ready",count:26}]};
+ h.run('state.biTab="orders";state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds"}');
+ return await h.render("Reports");
+}
+test("manager order status drill-through preserves applied dates/category and cursor, without private details",async()=>{
+ const h=await harness("manager");assert.match(await openOrderStatusDetail(h),/View orders with status Ready/);
+ assert.equal(orderDetailReads(h).length,0);
+ h.run('document.querySelector("#biReportFilters [name=category]").value="Tools"');
+ await h.action("bi-order-detail:Ready");
+ const q={start:"2026-12-01",end:"2026-12-31",category:"Seeds",status:"Ready",limit:"25"};
+ assert.deepEqual(orderDetailReads(h).at(-1).query,q);
+ assert.match(orderDetailPanel(h),/ORD-0825/);assert.doesNotMatch(orderDetailPanel(h),/ORD-0800/);
+ assert.match(orderDetailPanel(h),/25 references on this page · 26 current matching orders/);
+ assert.match(orderDetailPanel(h),/data-act="order:825"/);assert.match(orderDetailPanel(h),/not a frozen snapshot/);
+ await h.action("bi-order-older");assert.deepEqual(orderDetailReads(h).at(-1).query,{...q,before_id:"801"});
+ assert.match(orderDetailPanel(h),/ORD-0800/);assert.doesNotMatch(orderDetailPanel(h),/ORD-0825|Older matching orders/);
+ await h.action("bi-order-newest");assert.deepEqual(orderDetailReads(h).at(-1).query,q);assert.match(orderDetailPanel(h),/ORD-0825/);
+ await h.action("bi-order-close");assert.equal(orderDetailPanel(h),"");
+ await assert.rejects(h.action("bi-order-detail:Cancelled"),/Select a status/);
+ assert.ok(h.requests.every(x=>x.method==="GET"));
+ for(const role of ["admin","staff","farmer"]){
+  const x=await harness(role);if(role==="admin")assert.doesNotMatch(await openOrderStatusDetail(x),/bi-order-detail:/);
+  await assert.rejects(x.action("bi-order-detail:Ready"),/current verified Orders/);
+  assert.equal(orderDetailReads(x).length,0);
+ }
+});
+test("order status drill-through rejects changed count, foreign/malformed rows and cursor and permits exact retry",async()=>{
+ const h=await harness("manager");await openOrderStatusDetail(h);
+ for(const modify of [p=>({...p,count:27}),p=>({...p,category:"Tools"}),p=>({...p,store_id:2}),p=>({...p,items:[...p.items.slice(0,24),{...p.items[24],contact:"private marker"}]}),
+  p=>({...p,items:[...p.items.slice(0,24),{...p.items[24],date:"2026-12-32"}]}),p=>({...p,items:[...p.items.slice(0,24),{...p.items[24],store_id:2}]}),p=>({...p,items:[p.items[0],...p.items.slice(0,24)]}),p=>({...p,next_before_id:null}),p=>({...p,next_before_id:999})]){
+  h.fixture.modifyOrderDetail=modify;await h.action("bi-order-detail:Ready");
+  assert.match(orderDetailPanel(h),/Order detail unavailable/);assert.doesNotMatch(orderDetailPanel(h),/ORD-0825|private marker|current matching orders/);
+ }
+ h.fixture.modifyOrderDetail=null;await h.action("bi-order-retry");assert.match(orderDetailPanel(h),/ORD-0825/);
+ h.fixture.orderDetailStatus=503;await h.action("bi-order-older");assert.match(orderDetailPanel(h),/Retry order detail/);
+ h.fixture.orderDetailStatus=200;await h.action("bi-order-retry");assert.equal(orderDetailReads(h).at(-1).query.before_id,"801");
+ assert.match(orderDetailPanel(h),/ORD-0800/);
+});
+test("order status detail suppresses duplicate and obsolete requests on tab changes, refresh, close and replacement session",async()=>{
+ const h=await harness("manager");
+ for(const change of [()=>h.action("bi-order-close"),()=>h.action("bi-tab:sales"),()=>h.render("Reports"),()=>h.run('token="another-session"')]){
+  h.run('token="test-only"');await openOrderStatusDetail(h);
+  h.fixture.holdOrderDetail=true;const n=orderDetailReads(h).length,flight=h.action("bi-order-detail:Ready");
+  await new Promise(setImmediate);await h.action("bi-order-detail:Ready");assert.equal(orderDetailReads(h).length,n+1);
+  await change();const html=orderDetailPanel(h);h.fixture.releaseOrderDetail();await flight;assert.equal(orderDetailPanel(h),html);assert.doesNotMatch(html,/ORD-0825/);
+ }
 });

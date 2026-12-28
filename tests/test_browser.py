@@ -6218,6 +6218,21 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Seeds")
         report_overview(manager, manager_days, 2, 1)
         self.expect(manager.locator("#biBreakdown")).to_contain_text("Denominator: 1 matching orders")
+        manager.locator("#biBreakdown details").get_by_text("Order status source totals", exact=True).click()
+        for width in (390,1024):
+            manager.set_viewport_size({"width":width,"height":900})
+            with manager.expect_request("**/api/v1/reports/order-detail?*") as sent:
+                manager.get_by_role("button",name="View orders with status Completed",exact=True).click()
+            self.assertEqual(parse_qs(urlsplit(sent.value.url).query),
+                             {"start":[start],"end":[end],"category":["Seeds"],"status":["Completed"],"limit":["25"]})
+            detail=manager.locator("#biOrderDetail")
+            self.expect(detail).to_contain_text(f"ORD-{one['id']:04d}")
+            self.expect(detail).not_to_contain_text(f"ORD-{two['id']:04d}")
+            self.expect(detail).not_to_contain_text("Synthetic BI scenario")
+            self.expect(detail.locator("tbody tr")).to_have_count(1)
+            self.no_page_overflow(manager)
+            detail.get_by_role("button",name="Close detail",exact=True).click()
+            self.expect(detail.locator("table")).to_have_count(0)
         self.assertEqual(export(manager), expected_manager_csv)
         assert_movements(manager, first_movements)
         self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")

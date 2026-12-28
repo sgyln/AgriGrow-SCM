@@ -970,6 +970,37 @@ class SecurityRegressions(unittest.TestCase):
             for invalid_range in ({"start": "2043-06-03"}, {"end": "2043-02-30"}, {"start": "2043-W22-5"}):
                 self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
+        # Count and receipt of references share the report scope, including
+        # inactive history and an order containing multiple matching lines.
+        detail_path="/reports/order-detail"
+        for role,index,sid in (("manager",1,1),("manager2",6,2)):
+            query={**params,"status":"Completed","limit":1}
+            resp=self.get(detail_path,role,params=query)
+            self.assertEqual(resp.status_code,200,resp.text)
+            page=resp.json()
+            self.assertEqual(page,{"start":day,"end":day,"category":category,"status":"Completed","store_id":sid,
+                                   "count":1,"limit":1,"before_id":None,"next_before_id":None,
+                                   "items":[{"id":fixture_orders[index],"store_id":sid,"status":"Completed","date":day}]})
+            self.assertNotIn(marker,resp.text)
+        query={**params,"status":"Submitted","limit":1}
+        page=self.get(detail_path,"manager",params=query).json()
+        self.assertEqual(page["count"],1)
+        self.assertEqual(page["items"][0]["id"],fixture_orders[0])
+        with app.db(True) as c:
+            order(1,"Submitted",late,[second])
+        page=self.get(detail_path,"manager",params=query).json()
+        self.assertEqual((page["count"],page["items"][0]["id"],page["next_before_id"]),(2,fixture_orders[-1],fixture_orders[-1]))
+        older=self.get(detail_path,"manager",params={**query,"before_id":page["next_before_id"]}).json()
+        self.assertEqual((older["count"],older["items"][0]["id"],older["next_before_id"]),(2,fixture_orders[0],None))
+        self.assertEqual(self.get(detail_path,"manager2",params=query).json()["items"],[])
+        self.assertEqual(self.get(detail_path,None,params=query).status_code,401)
+        for role in ("admin","staff","farmer"):
+            self.assertEqual(self.get(detail_path,role,params=query).status_code,403)
+        for bad in ({"store_id":2},{"limit":0},{"limit":51},{"status":"Invalid"},{"before_id":0},
+                    {"start":"2043-06-03"},{"end":"2043-02-30"},{"category":"x"*501}):
+            self.assertEqual(self.get(detail_path,"manager",params={**query,**bad}).status_code,422,bad)
+        self.assertEqual(self.get(detail_path,"manager",params=[*query.items(),("status","Completed")]).status_code,422)
+
     def test_procurement_csv_matches_authorized_creation_date_aggregate(self):
         # Synthetic quantities on creation-day boundaries in the temporary DB.
         # Inactive history is included, but unlike categories/stores are scoped.

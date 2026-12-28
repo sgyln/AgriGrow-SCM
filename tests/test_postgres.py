@@ -853,6 +853,18 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(endpoint,headers=ah,params=[*order_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
                     for invalid_range in ({"start":"2043-06-03"},{"end":"2043-02-30"},{"start":"2043-W22-5"}):
                         self.assertEqual(client.get(endpoint,headers=ah,params={**order_filters,**invalid_range}).status_code,422)
+                detail_path="/api/v1/reports/order-detail"
+                for headers,sid in ((active_mh,store),(mh2,report_stores[1])):
+                    query={**order_filters,"status":"Completed","limit":1}
+                    result=client.get(detail_path,headers=headers,params=query)
+                    self.assertEqual(result.status_code,200,result.text)
+                    result=result.json()
+                    self.assertEqual((result["count"],result["store_id"],result["next_before_id"]),(1,sid,None))
+                    self.assertEqual(result["items"],[{"id":result["items"][0]["id"],"store_id":sid,"status":"Completed","date":order_day}])
+                    self.assertEqual(client.get(detail_path,headers=headers,params={**query,"before_id":result["items"][0]["id"]}).json()["items"],[])
+                    self.assertEqual(client.get(detail_path,headers=headers,params={**query,"store_id":sid}).status_code,422)
+                for headers in (ah,fh,sh):
+                    self.assertEqual(client.get(detail_path,headers=headers,params={**order_filters,"status":"Completed"}).status_code,403)
                 # Procurement CSV shares the dashboard aggregate and restricted
                 # runtime-role query; these synthetic POs exercise all valid
                 # statuses, inactive history, and creation-date boundaries.
