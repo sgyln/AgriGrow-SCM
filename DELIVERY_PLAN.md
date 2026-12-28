@@ -422,6 +422,19 @@ Next bounded increment: connect S16 manager/staff queue screens to this API, pre
 4. Update `IMPLEMENTATION_STATUS.md` with actual—not inferred—status and retain commands/test outcomes.
 5. Commit source, migrations and test evidence without live credentials, seeded personal data, or generated database dumps. Publish only changes supported by observed evidence.
 
+
+### 2026-12-29 — S16/S18 store order queue frontend integration (FR-06–08, AT-06–08)
+
+The prior queue API head 30e6935e5ea0b510cf5b4510a1a6864af7205ac0 passed GitHub Actions run 52351777986 / job 161920997945, including local regression, disposable restricted PostgreSQL and real Chromium. S16 manager/staff Orders now calls only GET /api/v1/orders/queue for ordinary queue pages, never the unbounded legacy list. The existing S01 Overview read, farmer history API and targeted order actions/detail/proof remain independent.
+
+The queue shows up to 10 records from the authorized current server snapshot in task-priority order with descending ID within status, keyboard-accessible previous/next controls, matching/total counts, store-wide status cards, and page-local selected tracking. Date/search/status/fulfillment/payment filters are applied by the API; a new filter resets to page 1, refresh and return from detail retain the page, and out-of-range pages clamp. The Delivery lens uses the server's global Ready and completed-today (PHT day displayed) values, including results outside the current page. Unsupported dispatch/delay stay unavailable. No contact or address is shown in the queue. Current-snapshot paging is not a frozen browse session.
+
+Envelope, role/store, exact filter echo, page/count/rank distribution, line identities and reconciled totals, delivery bounds and observed page subsets are validated before actionable rendering. In-page loading, invalid ranges and failures remove stale rows, tracking and counts; exact failed-page Retry, render/session/flight guards and no legacy fallback prevent obsolete results from being restored. Initial read failure retains existing workspace Retry. No server schema, permission, credentials or live data changed.
+
+Local verification: all 307 Node tests passed (3 new S16 cases including 43-record multi-page role traversal, 19 malformed envelope/row variants, asynchronous race, failed-page retry and independent delivery counts). Full local regression: 76 executed Python cases passed (128 discovered, 52 opt-in skips); 13 SQLite workflow cases included. Syntax and Python compilation passed; independent QA reviewed scope, error states and race guards with no blocking finding. Added a Chromium acceptance journey with two-store synthetic fixtures, both role queues and a failed/forged page, updated prior browser journeys; local launch unavailable (Chromium executable missing), paired CI must run the new browser and disposable PostgreSQL gates. No live staging or UAT claimed.
+
+Next: verify paired CI, then address the remaining bounded functional gap (S01 task Overview reads and/or independently scoped PO workflow prerequisites), without broadening runtime permissions. Multi-line PO draft/write migration, lot/expiry allocation and business policy, Supabase restricted staging connection, representative UAT, hardening, performance/continuity and release readiness remain open.
+
 ## Release gates (all must pass)
 
 | Gate | Pass condition | Evidence at this increment |
