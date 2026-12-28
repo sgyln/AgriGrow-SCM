@@ -6171,10 +6171,17 @@ class BrowserAcceptance(unittest.TestCase):
             if expected:
                 self.expect(table_rows).to_have_count(len(expected))
                 rendered = []
-                for row in table_rows.all():
+                is_manager = p == manager
+                for row, expected_row in zip(table_rows.all(), expected):
                     cells = row.locator("td").all_inner_texts()
-                    self.assertEqual(len(cells), 7)
-                    rendered.append(cells[:3]+[str(int(n.strip().replace(",", "").replace("−", "-"))) for n in cells[3:]])
+                    self.assertEqual(len(cells), 8 if is_manager else 7)
+                    rendered.append(cells[:3]+[str(int(n.strip().replace(",", "").replace("−", "-"))) for n in cells[3:7]])
+                    view = row.get_by_role("button", name="View stock movements for "+" · ".join(expected_row[:3]), exact=True)
+                    if is_manager:
+                        self.expect(view).to_be_visible()
+                        self.expect(view).to_have_text("View entries")
+                    else:
+                        self.expect(view).to_have_count(0)
                 self.assertEqual(rendered, expected)
             else:
                 self.expect(p.locator("#biBreakdown")).to_contain_text("No matching stock movements")
@@ -6257,6 +6264,46 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(export(manager), expected_manager_csv)
         assert_movements(manager, first_movements)
         self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
+        self.expect(manager.locator(".bi-scope-bar")).to_contain_text("Seeds")
+        # The actual receipt/issue ledger fixtures reconcile with the selected
+        # group. The unapplied category edit cannot alter drill-through scope.
+        group = ["Seeds", corn["unit"], "Issue"]
+        expected_issue = [(listing, movement) for listing, movement in first_ledger
+                          if listing["category"] == group[0] and listing["unit"] == group[1]
+                          and movement["kind"] == group[2] and start <= movement["created"][:10] <= end]
+        self.assertEqual(len(expected_issue), 1)
+        issue_listing, issue = expected_issue[0]
+        for width in (390, 1024):
+            manager.set_viewport_size({"width": width, "height": 900})
+            with manager.expect_response(lambda r: "/api/v1/reports/movement-detail?" in r.url) as received:
+                manager.get_by_role("button", name="View stock movements for "+" · ".join(group), exact=True).click()
+            response = received.value
+            self.assertEqual(response.status, 200)
+            self.assertEqual(parse_qs(urlsplit(response.url).query),
+                             {"start":[start],"end":[end],"category":["Seeds"],
+                              "group_category":[group[0]],"unit":[group[1]],"kind":[group[2]],"limit":["25"]})
+            payload = response.json()
+            self.assertEqual(payload["store_id"], 1)
+            self.assertEqual([payload[k] for k in ("count", "inbound", "outbound", "net")], [1, 0, 2, -2])
+            self.assertEqual(payload["items"], [{"id":issue["id"],"store_id":1,
+                             "listing_id":issue_listing["id"],"sku":issue_listing["sku"],
+                             "date":issue["created"][:10],"category":group[0],
+                             "unit":group[1],"kind":group[2],"delta":-2}])
+            detail = manager.locator("#biMovementDetail")
+            self.expect(detail).to_contain_text("1 references on this page · 1 current matching movements")
+            self.expect(detail).to_contain_text(re.compile(r"0 inbound · 2 outbound · [-−]2 net"))
+            self.expect(detail.locator("tbody tr")).to_have_count(1)
+            detail_row = detail.locator("tbody tr")
+            self.assertEqual([cell.replace("−", "-") for cell in detail_row.locator("td").all_inner_texts()],
+                             [f"MOV-{issue['id']:04d}",issue["created"][:10],issue_listing["sku"],
+                              group[2],group[1],"-2"])
+            self.expect(detail).not_to_contain_text("Synthetic BI scenario")
+            self.expect(detail).not_to_contain_text(issue["source"])
+            self.expect(detail).not_to_contain_text(vegetable["sku"])
+            self.no_page_overflow(manager)
+            detail.get_by_role("button",name="Close detail",exact=True).click()
+            self.expect(detail.locator("table")).to_have_count(0)
+        self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
         manager.locator('#biReportFilters select[name="category"]').select_option(value="Seeds")
 
         tab(manager, "Inventory")
@@ -6269,7 +6316,8 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(manager.locator("#biBreakdown tbody tr")).to_have_count(1)
         row = manager.locator("#biBreakdown tbody tr")
         self.expect(row).to_contain_text("Partial")
-        self.assertEqual(row.locator("td").all_inner_texts(), ["Partial", "1", "50", "2", "48"])
+        self.assertEqual(row.locator("td").all_inner_texts(), ["Partial", "1", "50", "2", "48", "View purchase orders"])
+        self.expect(row.get_by_role("button", name="View purchase orders with status Partial", exact=True)).to_be_visible()
 
         set_filters(admin, 390, start, end)
         store_filter = admin.locator('#biReportFilters select[name="store_id"]')
@@ -6321,6 +6369,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Seeds", "2", "1", "0"])
         tab(admin, "Purchasing")
         self.assertEqual(admin.locator("#biBreakdown tbody tr").locator("td").all_inner_texts(), ["Partial", "1", "50", "2", "48"])
+        self.expect(admin.get_by_role("button", name="View purchase orders with status Partial", exact=True)).to_have_count(0)
         assert_movements(admin, first_movements)
 
         store_filter.select_option(value="2")

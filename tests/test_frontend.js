@@ -163,6 +163,15 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdPurchaseDetail){fixture.holdPurchaseDetail=false;return await new Promise(resolve=>fixture.releasePurchaseDetail=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/reports/movement-detail"){
+   const rows=(fixture.movementDetailRows||[]).filter(x=>x.store_id===who.store_id&&x.category===query.group_category&&x.unit===query.unit&&x.kind===query.kind&&x.date>=query.start&&x.date<=query.end&&(!query.category||x.category===query.category)).sort((a,b)=>b.id-a.id);
+   const before=query.before_id?Number(query.before_id):null,limit=Number(query.limit),matching=rows.filter(x=>before===null||x.id<before),items=matching.slice(0,limit);
+   const inbound=rows.reduce((n,x)=>n+Math.max(x.delta,0),0),outbound=rows.reduce((n,x)=>n+Math.max(-x.delta,0),0);
+   const payload={start:query.start,end:query.end,category:query.category,group_category:query.group_category,unit:query.unit,kind:query.kind,store_id:who.store_id,count:rows.length,inbound,outbound,net:inbound-outbound,limit,before_id:before,items,next_before_id:matching.length>limit?items.at(-1).id:null};
+   const result=response(fixture.modifyMovementDetail?fixture.modifyMovementDetail(payload):payload,fixture.movementDetailStatus??200);
+   if(fixture.holdMovementDetail){fixture.holdMovementDetail=false;return await new Promise(resolve=>fixture.releaseMovementDetail=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/reports/sales-detail"){
    const result=response(fixture.salesDetail,fixture.salesDetailStatus??200);
    if(fixture.holdSalesDetail){fixture.holdSalesDetail=false;return await new Promise(resolve=>fixture.releaseSalesDetail=()=>resolve(result));}
@@ -1710,7 +1719,7 @@ test("stock movement report preserves grouped units, history labels and verified
  assert.match(panel,/Stock movements/);
  assert.match(panel,/Posted stock ledger entries within the selected UTC dates/);
  assert.match(panel,/<th scope="col">Entries<\/th>/);
- assert.match(panel,/<td>Seeds<\/td><td>bag<\/td><td>Issue<\/td><td>1<\/td><td>0<\/td><td>3<\/td><td class="last">-3<\/td>/);
+ assert.match(panel,/<td>Seeds<\/td><td>bag<\/td><td>Issue<\/td><td>1<\/td><td>0<\/td><td>3<\/td><td>-3<\/td><td class="last">/);
  assert.match(panel,/Historic &lt;unsafe&gt;/);
  assert.match(panel,/pack &lt;unsafe&gt;/);
  assert.match(panel,/Unlike units are not added or converted/);
@@ -1728,6 +1737,8 @@ test("stock movement report preserves grouped units, history labels and verified
  await assert.rejects(h.run('biExport("movements")'),/valid movement data/);
  assert.equal(h.requests.filter(r=>r.endpoint==="/reports/export/movements").length,0);
  h.fixture.movementMissing=false;h.fixture.movements=[{...movementRows[0],net:999}];
+ assert.match(await h.render("Reports"),/Movement data unavailable/);
+ await assert.rejects(h.run('biExport("movements")'),/valid movement data/); h.fixture.movements=[movementRows[0],{...movementRows[0]}];
  assert.match(await h.render("Reports"),/Movement data unavailable/);
  await assert.rejects(h.run('biExport("movements")'),/valid movement data/);
 });
@@ -8736,5 +8747,68 @@ test("procurement detail suppresses duplicate and obsolete requests on section c
   h.fixture.holdPurchaseDetail=true;const n=purchaseDetailReads(h).length,flight=h.action("bi-purchase-detail:Partial");
   await new Promise(setImmediate);await h.action("bi-purchase-detail:Partial");assert.equal(purchaseDetailReads(h).length,n+1);
   await change();const html=purchaseDetailPanel(h);h.fixture.releasePurchaseDetail();await flight;assert.equal(purchaseDetailPanel(h),html);assert.doesNotMatch(html,/PO-0825/);
+ }
+});
+
+const movementDetailFixtureRows=Array.from({length:26},(_,i)=>({id:800+i,store_id:1,listing_id:101+i,sku:"MOVE-SKU-"+i+(i===25?" <unsafe>":""),category:"Seeds",unit:"bag",kind:"Adjustment",date:"2026-12-17",delta:i%2===0?5:-2}));
+const movementDetailPanel=h=>h.run('document.querySelector("#biMovementDetail").innerHTML');
+const movementDetailReads=h=>h.requests.filter(r=>r.endpoint==="/reports/movement-detail");
+async function openMovementDetail(h,rows=movementDetailFixtureRows){
+ h.fixture.movementDetailRows=rows;
+ const inbound=rows.reduce((n,x)=>n+Math.max(x.delta,0),0),outbound=rows.reduce((n,x)=>n+Math.max(-x.delta,0),0);
+ h.fixture.movements=[{category:"Seeds",unit:"bag",kind:"Adjustment",count:rows.length,inbound,outbound,net:inbound-outbound}];
+ h.run('state.biTab="movements";state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds"}');
+ return await h.render("Reports");
+}
+test("manager movement detail preserves applied group/date filters and pages signed ledger quantities",async()=>{
+ const h=await harness("manager");assert.match(await openMovementDetail(h),/bi-movement-detail:0/);
+ assert.equal(movementDetailReads(h).length,0);
+ h.run('document.querySelector("#biReportFilters [name=category]").value="Tools"');
+ await h.action("bi-movement-detail:0");
+ const q={start:"2026-12-01",end:"2026-12-31",category:"Seeds",group_category:"Seeds",unit:"bag",kind:"Adjustment",limit:"25"};
+ assert.deepEqual(movementDetailReads(h).at(-1).query,q);
+ assert.match(movementDetailPanel(h),/MOVE-SKU-25 &lt;unsafe&gt;/);assert.doesNotMatch(movementDetailPanel(h),/MOVE-SKU-0(?:<| )|<unsafe>/);
+ assert.match(movementDetailPanel(h),/25 references on this page · 26 current matching movements/);
+ assert.match(movementDetailPanel(h),/65 inbound · 26 outbound · 39 net/);
+ await h.action("bi-movement-older");assert.deepEqual(movementDetailReads(h).at(-1).query,{...q,before_id:"801"});
+ assert.match(movementDetailPanel(h),/MOVE-SKU-0/);assert.doesNotMatch(movementDetailPanel(h),/MOVE-SKU-25/);
+ await h.action("bi-movement-newest");assert.deepEqual(movementDetailReads(h).at(-1).query,q);assert.match(movementDetailPanel(h),/MOVE-SKU-25/);
+ await h.action("bi-movement-close");assert.equal(movementDetailPanel(h),"");
+ assert.ok(h.requests.every(x=>x.method==="GET"));
+ for(const role of ["admin","staff","farmer"]){
+  const x=await harness(role);if(role==="admin")assert.doesNotMatch(await openMovementDetail(x),/bi-movement-detail:/);
+  await assert.rejects(x.action("bi-movement-detail:0"));
+  assert.equal(movementDetailReads(x).length,0);
+ }
+});
+test("movement detail rejects changed totals, private fields, wrong scope, invalid deltas and cursor; retries exact page",async()=>{
+ const h=await harness("manager");await openMovementDetail(h);
+ for(const modify of [p=>({...p,count:27}),p=>({...p,inbound:66,net:40}),p=>({...p,outbound:27,net:38}),p=>({...p,net:40}),p=>({...p,store_id:2}),p=>({...p,group_category:"Tools"}),
+  p=>({...p,items:[{...p.items[0],actor:"private marker"},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],unit:"kg"},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],store_id:2},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],delta:0.5},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],delta:-1000},...p.items.slice(1)]}),
+  p=>({...p,items:[p.items[0],...p.items.slice(0,24)]}),
+  p=>({...p,next_before_id:999})]){
+  h.fixture.modifyMovementDetail=modify;await h.action("bi-movement-detail:0");
+  assert.match(movementDetailPanel(h),/unavailable/i);assert.doesNotMatch(movementDetailPanel(h),/MOVE-SKU-25|private marker|65 inbound/);
+ }
+ h.fixture.modifyMovementDetail=null;await h.action("bi-movement-retry");assert.match(movementDetailPanel(h),/MOVE-SKU-25/);
+ h.fixture.movementDetailStatus=503;await h.action("bi-movement-older");assert.match(movementDetailPanel(h),/Retry/i);
+ h.fixture.movementDetailStatus=200;await h.action("bi-movement-retry");assert.equal(movementDetailReads(h).at(-1).query.before_id,"801");
+ assert.match(movementDetailPanel(h),/MOVE-SKU-0/);
+ await openMovementDetail(h,[movementDetailFixtureRows[0]]);
+ h.fixture.modifyMovementDetail=p=>({...p,items:[{...p.items[0],delta:4}]});
+ await h.action("bi-movement-detail:0");assert.match(movementDetailPanel(h),/unavailable/i);
+ h.fixture.modifyMovementDetail=null;await h.action("bi-movement-retry");assert.match(movementDetailPanel(h),/MOVE-SKU-0/);
+});
+test("movement details suppress duplicate and obsolete responses on close, tab change, refresh and session replacement",async()=>{
+ const h=await harness("manager");
+ for(const change of [()=>h.action("bi-movement-close"),()=>h.action("bi-tab:orders"),()=>h.render("Reports"),()=>h.run('token="another-session"')]){
+  h.run('token="test-only"');await openMovementDetail(h);
+  h.fixture.holdMovementDetail=true;const n=movementDetailReads(h).length,flight=h.action("bi-movement-detail:0");
+  await new Promise(setImmediate);await h.action("bi-movement-detail:0");assert.equal(movementDetailReads(h).length,n+1);
+  await change();const html=movementDetailPanel(h);h.fixture.releaseMovementDetail();await flight;assert.equal(movementDetailPanel(h),html);assert.doesNotMatch(html,/MOVE-SKU-25/);
  }
 });

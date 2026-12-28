@@ -870,6 +870,58 @@ class SecurityRegressions(unittest.TestCase):
             for invalid_range in ({"start": "2042-05-03", "end": day}, {"start": "2042-W18-5"}):
                 self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
+        # Read-only group references reconcile to the same aggregate,
+        # independent of page size, and omit private operational fields.
+        detail = "/reports/movement-detail"
+        query = {**params, "group_category": category, "unit": "bag", "kind": "Adjustment"}
+        response = self.get(detail, "manager", params={**query, "limit": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        page = response.json()
+        self.assertEqual(set(page), {
+            "start", "end", "category", "group_category", "unit", "kind", "store_id",
+            "count", "inbound", "outbound", "net", "limit", "before_id", "items", "next_before_id"
+        })
+        self.assertEqual({k: page[k] for k in query}, query)
+        self.assertEqual((page["store_id"], page["count"], page["inbound"], page["outbound"],
+                          page["net"], page["limit"], page["before_id"]), (1, 2, 5, 3, 2, 1, None))
+        self.assertEqual(len(page["items"]), 1)
+        row = page["items"][0]
+        self.assertEqual(set(row), {"id", "store_id", "listing_id", "sku", "category", "unit", "kind", "date", "delta"})
+        self.assertEqual((row["store_id"], row["sku"], row["category"], row["unit"], row["kind"], row["date"], row["delta"]),
+                         (1, "QA-MOVE-BAG-1", category, "bag", "Adjustment", day, -3))
+        self.assertEqual(page["next_before_id"], row["id"])
+        self.assertNotIn(marker, response.text)
+        self.assertNotIn("QA-MOVE-BAG-2", response.text)
+        older = self.get(detail, "manager", params={**query, "limit": 1, "before_id": row["id"]}).json()
+        self.assertEqual((older["count"], older["inbound"], older["outbound"], older["net"],
+                          older["before_id"], older["next_before_id"]), (2, 5, 3, 2, row["id"], None))
+        self.assertEqual(len(older["items"]), 1)
+        self.assertLess(older["items"][0]["id"], row["id"])
+        self.assertEqual((older["items"][0]["sku"], older["items"][0]["delta"]), ("QA-MOVE-BAG-1", 5))
+
+        other = self.get(detail, "manager2", params={**query, "category": ""})
+        self.assertEqual(other.status_code, 200, other.text)
+        result = other.json()
+        self.assertEqual((result["store_id"], result["count"], result["inbound"], result["outbound"], result["net"], result["limit"]),
+                         (2, 2, 7, 4, 3, 25))
+        self.assertEqual([(r["sku"], r["delta"]) for r in result["items"]],
+                         [("QA-MOVE-BAG-2", -4), ("QA-MOVE-BAG-2", 7)])
+        self.assertNotIn("QA-MOVE-BAG-1", other.text)
+        self.assertNotIn(marker, other.text)
+        empty = self.get(detail, "manager", params={**query, "unit": "pack"}).json()
+        self.assertEqual((empty["count"], empty["inbound"], empty["outbound"], empty["net"], empty["items"], empty["next_before_id"]),
+                         (0, 0, 0, 0, [], None))
+        self.assertEqual(self.get(detail, None, params=query).status_code, 401)
+        for role in ("admin", "staff", "farmer", "farmer2"):
+            self.assertEqual(self.get(detail, role, params=query).status_code, 403)
+        for patch in ({"store_id": 2}, {"kind": "Unknown"}, {"unit": ""}, {"group_category": ""},
+                      {"group_category": "Different"}, {"category": "x" * 501},
+                      {"limit": 0}, {"limit": 51}, {"limit": "1.5"}, {"before_id": 0},
+                      {"before_id": "1 OR 1=1"}, {"start": "2042-02-30"}, {"end": "2042-05-01"}):
+            with self.subTest(patch=patch):
+                self.assertEqual(self.get(detail, "manager", params={**query, **patch}).status_code, 422)
+        self.assertEqual(self.get(detail, "manager", params=[*query.items(), ("unit", "pack")]).status_code, 422)
+
     def test_order_status_csv_matches_authorized_creation_date_aggregate(self):
         # Fixed synthetic date/category, isolated in this suite's temporary DB.
         # Duplicate category lines, inactive history and completion timestamps

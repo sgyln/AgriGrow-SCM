@@ -758,6 +758,42 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(endpoint,headers=ah,params=[*movement_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
                     self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-05-03"}).status_code,422)
                     self.assertEqual(client.get(endpoint,headers=ah,params={**movement_filters,"start":"2042-W18-5"}).status_code,422)
+                # Detail uses the exact selected movement group and
+                # restricted runtime role; aggregate totals remain page-independent.
+                movement_detail="/api/v1/reports/movement-detail"
+                query={**movement_filters,"group_category":movement_category,"unit":"bag","kind":"Adjustment"}
+                response=client.get(movement_detail,headers=active_mh,params={**query,"limit":1})
+                self.assertEqual(response.status_code,200,response.text)
+                page=response.json()
+                self.assertEqual(set(page),{"start","end","category","group_category","unit","kind","store_id",
+                                            "count","inbound","outbound","net","limit","before_id","items","next_before_id"})
+                self.assertEqual((page["store_id"],page["count"],page["inbound"],page["outbound"],page["net"],page["limit"],page["before_id"]),
+                                 (store,2,5,3,2,1,None))
+                self.assertEqual(len(page["items"]),1)
+                row=page["items"][0]
+                self.assertEqual(set(row),{"id","store_id","listing_id","sku","category","unit","kind","date","delta"})
+                self.assertEqual((row["store_id"],row["sku"],row["category"],row["unit"],row["kind"],row["date"],row["delta"]),
+                                 (store,"CI-MOVE-BAG-1",movement_category,"bag","Adjustment",movement_day,-3))
+                self.assertEqual(page["next_before_id"],row["id"])
+                self.assertNotIn(marker,response.text)
+                older=client.get(movement_detail,headers=active_mh,params={**query,"limit":1,"before_id":row["id"]}).json()
+                self.assertEqual((older["count"],older["inbound"],older["outbound"],older["net"],older["next_before_id"]),(2,5,3,2,None))
+                self.assertEqual(len(older["items"]),1)
+                self.assertLess(older["items"][0]["id"],row["id"])
+                self.assertEqual((older["items"][0]["sku"],older["items"][0]["delta"]),("CI-MOVE-BAG-1",5))
+                other=client.get(movement_detail,headers=mh2,params={**query,"category":""})
+                self.assertEqual(other.status_code,200,other.text)
+                out=other.json()
+                self.assertEqual((out["store_id"],out["count"],out["inbound"],out["outbound"],out["net"],out["limit"]),
+                                 (report_stores[1],2,7,4,3,25))
+                self.assertEqual([(r["sku"],r["delta"]) for r in out["items"]],[("CI-MOVE-BAG-2",-4),("CI-MOVE-BAG-2",7)])
+                self.assertNotIn(marker,other.text)
+                self.assertNotIn("CI-MOVE-BAG-1",other.text)
+                for headers in (ah,fh,sh):
+                    self.assertEqual(client.get(movement_detail,headers=headers,params=query).status_code,403)
+                self.assertEqual(client.get(movement_detail,headers=active_mh,params={**query,"store_id":report_stores[1]}).status_code,422)
+                self.assertEqual(client.get(movement_detail,headers=active_mh,params=[*query.items(),("unit","pack")]).status_code,422)
+                self.assertEqual(client.get(movement_detail,headers=active_mh,params={**query,"limit":51}).status_code,422)
                 # Order-status CSV under the restricted application role: only
                 # current status/count, sharing the report's creation date and
                 # same-store category semantics, including inactive history.
