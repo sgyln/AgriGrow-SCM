@@ -1,3 +1,4 @@
+import datetime
 import os
 import tempfile
 import unittest
@@ -167,6 +168,139 @@ class Workflows(unittest.TestCase):
                 c.execute("DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE notes=?)",(fixture,))
                 c.execute("DELETE FROM orders WHERE notes=?",(fixture,))
                 c.execute("DELETE FROM users WHERE id=?",(foreign,))
+    def test_store_order_queue_bounded_priority_scope_and_delivery(self):
+        path="/api/v1/orders/queue"
+        statuses=("Submitted","Confirmed","Ready","Completed","Cancelled")
+        defaults={"status":"All","search":"","start":"","end":"","fulfillment":"","payment":""}
+        pht=datetime.timezone(datetime.timedelta(hours=8))
+        today=datetime.datetime.now(pht).date()
+        midnight=datetime.datetime.combine(today,datetime.time(),tzinfo=pht).astimezone(datetime.timezone.utc)
+        prior=(midnight-datetime.timedelta(seconds=1)).isoformat()
+        current=midnight.isoformat()
+        self.assertEqual(self.client.get(path).status_code,401)
+        self.assertEqual(self.client.get(path,headers={"Authorization":"Bearer unknown"}).status_code,401)
+        for role in ("farmer","admin"):
+            self.assertEqual(self.client.get(path,headers=self.auth[role]).status_code,403)
+        uid=self.get("/me","farmer").json()["id"]
+        fixture="Store queue pagination QA"
+        added={1:[],2:[]}
+        with app.db(True) as c:
+            second=app.insert_id(c,"INSERT INTO users(name,email,hash,role) VALUES(?,?,?,'farmer')",
+                                 ("Synthetic queue farmer","queue-foreign@test.invalid","invalid"))
+            for i in range(85):
+                sid=1 if i<65 else 2
+                status=statuses[i%5]
+                fulfillment="Delivery" if i%2 else "Pickup"
+                payment="Paid" if i%3 else "Unpaid"
+                created=prior if i%3 else current
+                completed=current if i%4 else prior
+                # Completed rows' handover never precedes their creation.
+                if status=="Completed" and completed<created:
+                    created=completed
+                oid=app.insert_id(c,"""INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,
+                    payment_status,contact,address,total,created,updated,completed_at,notes)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (sid,uid if i%3 else second,status,fulfillment,"Cash",payment,"Queue private %_! contact",
+                     "Queue address should never match" if fulfillment=="Delivery" else "",579,
+                     created,completed if status=="Completed" else created,completed if status=="Completed" else None,fixture))
+                added[sid].append(oid)
+                c.execute("""INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price)
+                    VALUES(?,?,?,?,?,3,193)""",
+                    (oid,1 if sid==1 else 7,"Queue snapshot product","QUEUE-"+str(i),"bag"))
+        try:
+            with app.db() as c:
+                baseline={t:app.rows(c,f"SELECT * FROM {t} ORDER BY id") for t in
+                          ("orders","order_lines","listings","audit","movements","notifications")}
+                idempotency=app.rows(c,"SELECT * FROM idempotency ORDER BY user_id,operation,key")
+
+            def local_day(value):
+                return datetime.datetime.fromisoformat(value).astimezone(pht).date().isoformat()
+
+            for role,sid in (("manager",1),("staff",1),("manager2",2)):
+                headers=self.auth[role]
+                legacy=self.get("/orders",role).json()
+                self.assertTrue(all(o["store_id"]==sid for o in legacy))
+                ordered=sorted(legacy,key=lambda o:(statuses.index(o["status"]),-o["id"]))
+                counts={s:sum(o["status"]==s for o in ordered) for s in statuses}
+                counts["All"]=len(ordered)
+                def expected(filters):
+                    needle=filters.get("search","").strip().lower()
+                    def matches(o):
+                        fields=[f"ORD-{o['id']:04d}",str(o["id"]),str(o["store_id"]),str(o["farmer_id"]),
+                                o["contact"] or "",*(v for l in o["lines"] for v in (l["name"],l["sku"]))]
+                        day=local_day(o["created"])
+                        return (not needle or any(needle in f.lower() for f in fields)) and (
+                            not filters.get("status") or filters["status"]=="All" or o["status"]==filters["status"]) and (
+                            not filters.get("fulfillment") or o["fulfillment"]==filters["fulfillment"]) and (
+                            not filters.get("payment") or o["payment_status"]==filters["payment"]) and (
+                            not filters.get("start") or day>=filters["start"]) and (
+                            not filters.get("end") or day<=filters["end"])
+                    return [o for o in ordered if matches(o)]
+
+                def assert_page(filters=None,requested=1):
+                    filters=filters or {}
+                    before=datetime.datetime.now(pht).date().isoformat()
+                    response=self.client.get(path,headers=headers,params={**filters,"page":requested})
+                    after=datetime.datetime.now(pht).date().isoformat()
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    actual=response.json()
+                    day=actual["delivery"]["day"]
+                    self.assertIn(day,(before,after))
+                    matches=expected(filters)
+                    page=min(requested,max(1,(len(matches)+9)//10))
+                    echo={**defaults,**filters}
+                    echo["search"]=echo["search"].strip()
+                    delivery={"day":day,
+                              "ready":sum(o["fulfillment"]=="Delivery" and o["status"]=="Ready" for o in ordered),
+                              "completed_today":sum(o["fulfillment"]=="Delivery" and o["status"]=="Completed"
+                                                 and local_day(o["completed_at"])==day for o in ordered)}
+                    self.assertEqual(actual,{"store_id":sid,"total":len(ordered),"counts":counts,
+                        "count":len(matches),"page":page,"page_size":10,"filters":echo,
+                        "items":matches[(page-1)*10:page*10],"delivery":delivery})
+                    return actual
+
+                seen=[]
+                for number in range(1,max(1,(len(ordered)+9)//10)+1):
+                    seen.extend(assert_page(requested=number)["items"])
+                self.assertEqual(seen,ordered)
+                self.assertEqual(len({o["id"] for o in seen}),len(ordered))
+                self.assertEqual(assert_page(requested=9007199254740991)["page"],max(1,(len(ordered)+9)//10))
+                for filters in (
+                    {"search":"  QUEUE SNAPSHOT  "},{"search":"queue private %_! CONTACT"},
+                    {"search":"%_!"},{"search":"QUEUE ADDRESS SHOULD NEVER MATCH"},
+                    {"search":f"ORD-{added[sid][4]:04d}"},{"search":f"ORD-{added[3-sid][4]:04d}"},
+                    {"search":str(second)},{"search":str(sid)},{"search":f"QUEUE-{0 if sid==1 else 70}"},
+                    {"status":"Ready","fulfillment":"Delivery","payment":"Unpaid","search":"queue snapshot"},
+                    {"start":today.isoformat(),"end":today.isoformat(),"search":"Queue snapshot"},
+                    {"start":(today-datetime.timedelta(days=1)).isoformat(),"end":(today-datetime.timedelta(days=1)).isoformat(),
+                     "search":"Queue snapshot","status":"Completed","fulfillment":"Delivery"},
+                    {"search":"no orders match this query"},
+                ):
+                    actual=assert_page(filters)
+                    if filters.get("search") in ("QUEUE ADDRESS SHOULD NEVER MATCH",f"ORD-{added[3-sid][4]:04d}","no orders match this query"):
+                        self.assertEqual(actual["count"],0)
+                for query in ("?store_id=2","?farmer_id=2","?page_size=100","?page=0","?page=01",
+                              "?page=9007199254740992","?page=1&page=2","?status=all","?status=Ready&status=All",
+                              "?search=%00","?start=2026-02-30","?start=2026-12-27&end=2026-12-26",
+                              "?fulfillment=Dispatch","?payment=Refunded","?delivery=1"):
+                    self.assertEqual(self.client.get(path+query,headers=headers).status_code,422,query)
+                self.assertEqual(self.client.get(path,headers=headers,params={"search":"x"*201}).status_code,422)
+            # Legacy list and detail remain independently available with the
+            # same authorized record, and the static queue route wins over
+            # the selected-order path without widening either scope.
+            self.assertEqual(self.get("/orders/"+str(added[1][0]),"manager").status_code,200)
+            self.assertEqual(self.get("/orders/"+str(added[2][0]),"manager").status_code,404)
+            self.assertEqual(self.get("/orders/history","farmer").status_code,200)
+            with app.db() as c:
+                for t,data in baseline.items():
+                    self.assertEqual(app.rows(c,f"SELECT * FROM {t} ORDER BY id"),data)
+                self.assertEqual(app.rows(c,"SELECT * FROM idempotency ORDER BY user_id,operation,key"),idempotency)
+        finally:
+            with app.db(True) as c:
+                c.execute("DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE notes=?)",(fixture,))
+                c.execute("DELETE FROM orders WHERE notes=?",(fixture,))
+                c.execute("DELETE FROM users WHERE id=?",(second,))
     def test_notification_page_bounded_scope_and_filters(self):
         path="/notifications/page"
         self.assertEqual(self.client.get("/api/v1"+path).status_code,401)

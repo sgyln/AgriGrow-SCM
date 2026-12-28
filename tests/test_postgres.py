@@ -1708,5 +1708,105 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(app.rows(db,"SELECT * FROM idempotency ORDER BY user_id,operation,key"),detail_idempotency)
 
 
+                # Store queue uses existing restricted grants and current-store
+                # scope across all statuses, independent global counts, and
+                # recorded manual-delivery events in the Philippine calendar.
+                import datetime
+                pht=datetime.timezone(datetime.timedelta(hours=8))
+                queue_path="/api/v1/orders/queue"
+                self.assertEqual(client.get(queue_path).status_code,401)
+                self.assertEqual(client.get(queue_path,headers=fh).status_code,401)
+                for h in (farmer_headers,ah):
+                    self.assertEqual(client.get(queue_path,headers=h).status_code,403)
+                today=datetime.datetime.now(pht).date()
+                midnight=datetime.datetime.combine(today,datetime.time.min,tzinfo=pht)
+                boundary_times=[(midnight+datetime.timedelta(seconds=offset)).astimezone(datetime.timezone.utc).isoformat()
+                                for offset in (-1,0,1)]
+                queue_ids={}
+                with transaction(app.DB,True) as db:
+                    for label,sid,lid,status,created in (
+                        ("previous",store,listing,"Completed",boundary_times[0]),
+                        ("today",store,listing,"Completed",boundary_times[1]),
+                        ("ready",store,listing,"Ready",boundary_times[2]),
+                        ("cancelled",store,listing,"Cancelled",boundary_times[2]),
+                        ("foreign-ready",foreign_store,listing_foreign,"Ready",boundary_times[2]),
+                        ("foreign-today",foreign_store,listing_foreign,"Completed",boundary_times[1]),
+                    ):
+                        oid=app.insert_id(db,"""INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,
+                            payment_status,contact,address,total,created,updated,completed_at,notes)
+                            VALUES(?,?,?,'Delivery','Bank transfer','Paid',?,?,?, ?,?,?,?)""",
+                            (sid,foreign_uid,status,"CI-QUEUE-CONTACT %_! "+label,"CI-QUEUE-ADDRESS "+label,
+                             123,created,created,created if status=="Completed" else None,"CI isolated queue fixture"))
+                        queue_ids[label]=oid
+                        db.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,1,123)",
+                            (oid,lid,"CI-QUEUE-PRODUCT %_!", "QUEUE-"+label,"bag"))
+                with transaction(app.DB) as db:
+                    queue_snapshot={t:app.rows(db,f"SELECT * FROM {t} ORDER BY id")
+                        for t in ("orders","order_lines","audit","movements","listings","notifications")}
+                    queue_idempotency=app.rows(db,"SELECT * FROM idempotency ORDER BY user_id,operation,key")
+                queue_rows={}
+                for h,sid in ((manager_headers,store),(mh2,foreign_store)):
+                    response=client.get("/api/v1/orders",headers=h)
+                    self.assertEqual(response.status_code,200,response.text)
+                    queue_rows[sid]=sorted(response.json(),key=lambda o:(history_status.index(o["status"]),-o["id"]))
+                def pht_day(timestamp):
+                    return datetime.datetime.fromisoformat(timestamp.replace("Z","+00:00")).astimezone(pht).date().isoformat()
+                def assert_queue(headers,sid,selected,requested=1,**filters):
+                    expected_filters={**default,**filters}
+                    before=datetime.datetime.now(pht).date().isoformat()
+                    response=client.get(queue_path,headers=headers,params={**filters,"page":requested})
+                    after=datetime.datetime.now(pht).date().isoformat()
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    result=response.json()
+                    self.assertIn(result["delivery"]["day"],(before,after))
+                    all_rows=queue_rows[sid]
+                    counts={s:sum(o["status"]==s for o in all_rows) for s in history_status}
+                    counts["All"]=len(all_rows)
+                    delivery={"ready":sum(o["fulfillment"]=="Delivery" and o["status"]=="Ready" for o in all_rows),
+                              "completed_today":sum(o["fulfillment"]=="Delivery" and o["status"]=="Completed" and
+                                pht_day(o["completed_at"])==result["delivery"]["day"] for o in all_rows),
+                              "day":result["delivery"]["day"]}
+                    page=min(requested,max(1,(len(selected)+9)//10))
+                    self.assertEqual(result,{"store_id":sid,"total":len(all_rows),"counts":counts,"count":len(selected),
+                        "page":page,"page_size":10,"filters":expected_filters,"items":selected[(page-1)*10:page*10],
+                        "delivery":delivery})
+                    return result
+                for headers,sid in ((manager_headers,store),(sh,store),(mh2,foreign_store)):
+                    all_rows=queue_rows[sid]
+                    self.assertGreater(len(all_rows),10)
+                    page_count=(len(all_rows)+9)//10
+                    actual=[]
+                    for page in range(1,page_count+1):
+                        actual+=assert_queue(headers,sid,all_rows,page)["items"]
+                    self.assertEqual(actual,all_rows)
+                    self.assertEqual(len({o["id"] for o in actual}),len(all_rows))
+                    self.assertEqual(assert_queue(headers,sid,all_rows,9007199254740991)["page"],page_count)
+                    selected=[o for o in all_rows if o["status"]=="Ready" and o["fulfillment"]=="Delivery" and
+                        o["payment_status"]=="Paid" and pht_day(o["created"])==today.isoformat() and
+                        o["contact"].startswith("CI-QUEUE-CONTACT %_!")]
+                    assert_queue(headers,sid,selected,status="Ready",fulfillment="Delivery",payment="Paid",
+                        start=today.isoformat(),end=today.isoformat(),search="ci-queue-contact %_!")
+                    for q in ("?page=0","?page=01","?page=9007199254740992","?status=Ready&status=All",
+                              "?status=Dispatched","?fulfillment=Transit","?payment=Refunded","?store_id=1","?farmer_id=1",
+                              "?search=%00","?start=2026-02-30","?start=2026-11-27&end=2026-11-26"):
+                        self.assertEqual(client.get(queue_path+q,headers=headers).status_code,422,q)
+                    # Address and notes are not part of the literal search.
+                    assert_queue(headers,sid,[],search="CI-QUEUE-ADDRESS")
+                    assert_queue(headers,sid,[],search="CI isolated queue fixture")
+                for headers,sid,label in ((manager_headers,store,"today"),(mh2,foreign_store,"foreign-today")):
+                    current=next(o for o in queue_rows[sid] if o["id"]==queue_ids[label])
+                    assert_queue(headers,sid,[current],search=f"ORD-{current['id']:04d}")
+                    assert_queue(headers,sid,[current],search="QUEUE-"+label)
+                # A unique foreign contact cannot match even when the farmer
+                # belongs to neither store; scope is the current staff store.
+                assert_queue(manager_headers,store,[],search="CI-QUEUE-CONTACT %_! foreign-ready")
+                assert_queue(mh2,foreign_store,[],search="CI-QUEUE-CONTACT %_! previous")
+                with transaction(app.DB) as db:
+                    for t,data in queue_snapshot.items():
+                        self.assertEqual(app.rows(db,f"SELECT * FROM {t} ORDER BY id"),data)
+                    self.assertEqual(app.rows(db,"SELECT * FROM idempotency ORDER BY user_id,operation,key"),queue_idempotency)
+
+
 
 if __name__=="__main__": unittest.main()
