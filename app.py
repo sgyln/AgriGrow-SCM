@@ -684,38 +684,72 @@ def transition(id:int,action:str,p:dict,u=Depends(auth),key:str|None=Header(None
             audit(c,u,sid,"Order",id,action,reason); notify(c,o["farmer_id"],f"Order ORD-{id:04d}: {action} ({target}).")
             return order(c,id,u)
         return once(c,u,f"order:{id}:{action}",key,p,run)
+NOTIFICATION_SCOPE_SQL="user_id=? AND (stock_store_id IS NULL OR stock_store_id=?)"
+NOTIFICATION_FIELDS="id,user_id,message,created,read,stock_store_id"
+
 def notification_scope(u):
     # Historical store events are no longer visible/actionable after a
     # recipient changes store or leaves a store role. General notices retain
     # the original recipient-only contract.
     return (u["id"],u["store_id"] if u["role"] in ("manager","staff") else None)
 
+def notification_projection(result):
+    for n in result:
+        sid=n.pop("stock_store_id")
+        if sid is not None: n.update(kind="stock_alert",store_id=sid)
+    return result
+
+def notification_counts(c,u):
+    summary=one(c,f"""SELECT COUNT(*) AS total,
+        COUNT(CASE WHEN read=0 THEN 1 END) AS unread,
+        COUNT(CASE WHEN read IN (0,1) THEN 1 END) AS valid
+        FROM notifications WHERE {NOTIFICATION_SCOPE_SQL}""",notification_scope(u))
+    if summary["valid"]!=summary["total"]: fail(503,"Notification count unavailable")
+    return {"user_id":u["id"],"total":summary["total"],"unread":summary["unread"]}
+
 @app.get("/api/v1/notifications")
 def notifications(u=Depends(auth)):
     with authorized_db(u) as c:
-        result=rows(c,"SELECT id,user_id,message,created,read,stock_store_id FROM notifications WHERE user_id=? AND (stock_store_id IS NULL OR stock_store_id=?) ORDER BY id DESC",notification_scope(u))
-        for n in result:
-            sid=n.pop("stock_store_id")
-            if sid is not None: n.update(kind="stock_alert",store_id=sid)
-        return result
+        return notification_projection(rows(c,f"SELECT {NOTIFICATION_FIELDS} FROM notifications WHERE {NOTIFICATION_SCOPE_SQL} ORDER BY id DESC",notification_scope(u)))
+
 @app.get("/api/v1/notifications/summary")
 def notification_summary(request:Request,u=Depends(auth)):
     # Navigation needs counts only, not the entire private message history.
-    # Use the exact same recipient/current-store predicate as the inbox and
-    # broad read update; the client cannot choose a recipient or store.
+    # The client cannot choose a recipient or store.
     if request.query_params: fail(422,"Unexpected notification summary filter")
     with authorized_db(u) as c:
-        summary=one(c,"""SELECT COUNT(*) AS total,
-            COUNT(CASE WHEN read=0 THEN 1 END) AS unread,
-            COUNT(CASE WHEN read IN (0,1) THEN 1 END) AS valid
-            FROM notifications WHERE user_id=? AND (stock_store_id IS NULL OR stock_store_id=?)""",notification_scope(u))
-        if summary["valid"]!=summary["total"]: fail(503,"Notification count unavailable")
-        return {"user_id":u["id"],"total":summary["total"],"unread":summary["unread"]}
+        return notification_counts(c,u)
+
+@app.get("/api/v1/notifications/page")
+def notification_page(request:Request,u=Depends(auth)):
+    params=request.query_params
+    if any(k not in ("mode","limit","before_id") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid notification filters")
+    mode=params.get("mode","all")
+    if mode not in ("all","unread","read"): fail(422,"Invalid notification filter")
+    limit=audit_positive(params.get("limit","25"),"page size",50)
+    before=audit_positive(params["before_id"],"cursor") if "before_id" in params else None
+    with authorized_db(u) as c:
+        # authorization, exact total/filtered counts, and the selected page
+        # share one read-only transaction; a cursor is never an authorization.
+        summary=notification_counts(c,u)
+        count=summary["unread"] if mode=="unread" else summary["total"]-summary["unread"] if mode=="read" else summary["total"]
+        where=NOTIFICATION_SCOPE_SQL
+        args=notification_scope(u)
+        if mode!="all":
+            where+=" AND read=?"; args+=(0 if mode=="unread" else 1,)
+        if before is not None:
+            where+=" AND id<?"; args+=(before,)
+        matches=rows(c,f"""SELECT {NOTIFICATION_FIELDS} FROM notifications
+            WHERE {where} ORDER BY id DESC LIMIT ?""",args+(limit+1,))
+        items=notification_projection(matches[:limit])
+        return {**summary,"count":count,"mode":mode,"limit":limit,"before_id":before,
+                "items":items,"next_before_id":items[-1]["id"] if len(matches)>limit else None}
 
 @app.post("/api/v1/notifications/read")
 def mark_read(u=Depends(auth)):
     with authorized_db(u,True) as c:
-        c.execute("UPDATE notifications SET read=1 WHERE user_id=? AND (stock_store_id IS NULL OR stock_store_id=?)",notification_scope(u))
+        c.execute(f"UPDATE notifications SET read=1 WHERE {NOTIFICATION_SCOPE_SQL}",notification_scope(u))
     return {"ok":True}
 @app.get("/api/v1/audit")
 def audits(u=Depends(auth)):
