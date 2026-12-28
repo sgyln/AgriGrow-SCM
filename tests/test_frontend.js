@@ -2757,7 +2757,7 @@ test("audit admin filters, stale responses and missing or failed pages remain ho
 
 test("manager operational dashboard uses scoped task counts, real stock and pending records",async()=>{
  const h=await harness("manager");
- h.fixture.dashboardOrders=[{...order,id:7,status:"Submitted"},{...order,id:4,status:"Confirmed"},{...order,id:6,status:"Ready"},completed,{...order,id:9,status:"Cancelled"}];
+ h.fixture.dashboardOrders=[orderFixture(7,{status:"Submitted"}),orderFixture(4,{status:"Confirmed"}),orderFixture(6,{status:"Ready"}),completed,orderFixture(9,{status:"Cancelled"})];
  h.fixture.dashboardReport={procurement:[{status:"Draft",count:9,ordered:10,received:0},{status:"Approved",count:2,ordered:5,received:0},{status:"Partial",count:1,ordered:5,received:2},{status:"Received",count:5,ordered:5,received:5}]};
  const html=await h.render("Overview");
  assert.match(html,/Active listings<\/p><strong>1<\/strong>/);
@@ -2768,7 +2768,7 @@ test("manager operational dashboard uses scoped task counts, real stock and pend
  assert.doesNotMatch(html,/Rice <unsafe>|Synthetic address|Synthetic contact/);
  assert.match(html,/data-act="mg-stock:101"/);
  const queue=html.slice(html.indexOf("Store order queue"),html.indexOf("bi-overview-report-metrics"));
- assert.deepEqual([...queue.matchAll(/data-act="order:(\d+)"/g)].map(x=>x[1]),["7","6","4"]);
+ assert.deepEqual([...queue.matchAll(/data-act="order:(\d+)"/g)].map(x=>x[1]),["7","4","6"]);
  assert.doesNotMatch(queue,/ORD-0202|ORD-0009/);
  assert.ok(html.indexOf("Stock risks")<html.indexOf("Net sales trend"));
  assert.ok(html.indexOf("Store order queue")<html.indexOf("Net sales trend"));
@@ -2779,7 +2779,64 @@ test("manager operational dashboard uses scoped task counts, real stock and pend
  const admin=await harness("admin"), a=await admin.render("Overview");
  assert.match(a,/Platform overview/);assert.match(a,/Store administration/);
  assert.doesNotMatch(a,/bi-task-metrics|data-act="newpo"|Store order queue/);
- assert.equal(admin.requests.some(x=>x.endpoint==="/orders"),false);
+ assert.equal(admin.requests.some(x=>x.endpoint.startsWith("/orders")),false);
+});
+
+test("store dashboard uses one bounded unfiltered queue page and global pending counts for both roles",async()=>{
+ const statuses=[...Array(13).fill("Submitted"),...Array(9).fill("Confirmed"),...Array(8).fill("Ready"),...Array(4).fill("Completed"),...Array(2).fill("Cancelled")];
+ const records=statuses.map((status,i)=>orderFixture(1000+i,{status,completed_at:status==="Completed"?date:null,
+  contact:"Synthetic customer "+i,fulfillment:"Delivery",address:"Synthetic address"}));
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);h.fixture.dashboardOrders=records;
+  h.run('orderUIState().filters={status:"Completed",q:"old filter"};orderUIState().historyPage=3');
+  const before=h.requests.length;
+  const html=await h.render("Overview");
+  assert.match(html,/Pending orders<\/p><strong>30<\/strong>/);
+  assert.match(html,/<span>New orders<\/span><strong>13<\/strong>/);
+  assert.match(html,/<span>To prepare<\/span><strong>9<\/strong>/);
+  assert.match(html,/<span>Ready for handover<\/span><strong>8<\/strong>/);
+  assert.match(html,/Showing 5 of 30 pending orders/);
+  assert.deepEqual([...html.matchAll(/data-act="order:(\d+)"/g)].map(x=>Number(x[1])),[1012,1011,1010,1009,1008],
+    "Priority chooses Submitted tasks before globally newer statuses; only five preview links");
+  assert.doesNotMatch(html,/Synthetic customer|Synthetic address/);
+  const reads=h.requests.slice(before).filter(x=>x.endpoint.startsWith("/orders"));
+  assert.deepEqual(reads.map(x=>[x.method,x.endpoint,x.query]),[["GET","/orders/queue",
+    {status:"All",search:"",start:"",end:"",fulfillment:"",payment:"",page:"1"}]]);
+  assert.equal(h.run("orderUIState().historyPage"),3);
+  assert.deepEqual(JSON.parse(h.run("JSON.stringify(orderUIState().filters)")),{status:"Completed",q:"old filter"});
+ }
+});
+
+test("store dashboard fails closed on malformed bounded queue envelopes without fallback or loss of independent tasks",async()=>{
+ const records=Array.from({length:18},(_,i)=>orderFixture(2000+i,{status:i<11?"Submitted":"Ready"}));
+ const corrupt=[
+  x=>({...x,store_id:2}), x=>({...x,total:x.total+1}),x=>({...x,page:2}),
+  x=>({...x,page_size:11}),x=>({...x,items:x.items.slice(0,9)}),
+  x=>({...x,filters:{...x.filters,status:"Ready"}}),
+  x=>({...x,counts:{...x.counts,Submitted:0}}),
+  x=>({...x,items:[...x.items].reverse()}),
+  x=>({...x,items:[{...x.items[0],store_id:2},...x.items.slice(1)]}),
+  x=>({...x,items:[{...x.items[0],lines:[]},...x.items.slice(1)]})
+ ];
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);h.fixture.dashboardOrders=records;
+  for(const transform of corrupt){
+   const before=h.requests.length;
+   h.fixture.modifyQueuePage=transform;
+   const html=await h.render("Overview");
+   assert.match(html,/Pending orders<\/p><strong>Unavailable<\/strong>/);
+   assert.match(html,/Order queue unavailable/);
+   assert.doesNotMatch(html,/No pending orders|data-act="order:|ORD-20[0-9]+/);
+   assert.match(html,/Active listings<\/p><strong>1<\/strong>/);
+   assert.match(html,/Open purchase orders<\/p><strong>1<\/strong>/);
+   const reads=h.requests.slice(before).filter(x=>x.endpoint.startsWith("/orders"));
+   assert.deepEqual(reads.map(x=>[x.method,x.endpoint]),[["GET","/orders/queue"]]);
+  }
+  delete h.fixture.modifyQueuePage;
+  const restored=await h.render("Overview");
+  assert.match(restored,/Pending orders<\/p><strong>18<\/strong>/);
+  assert.equal([...restored.matchAll(/data-act="order:(\d+)"/g)].length,5);
+ }
 });
 
 test("manager dashboard distinguishes failed, malformed and out-of-scope queue from verified empty",async()=>{
@@ -2816,7 +2873,7 @@ test("staff operational dashboard uses only authorized current tasks, active sto
  const h=await harness("staff");
  const costless=Object.fromEntries(Object.entries(po).filter(([k])=>k!=="cost"));
  h.fixture.dashboardInventory=[product,{...product,id:102,name:"Healthy active",on_hand:15,available:13},{...product,id:103,name:"Inactive risk",active:0}];
- h.fixture.dashboardOrders=[{...order,id:7,status:"Submitted"},{...order,id:4,status:"Confirmed"},{...order,id:6,status:"Ready"},completed,{...order,id:9,status:"Cancelled"}];
+ h.fixture.dashboardOrders=[orderFixture(7,{status:"Submitted"}),orderFixture(4,{status:"Confirmed"}),orderFixture(6,{status:"Ready"}),completed,orderFixture(9,{status:"Cancelled"})];
  h.fixture.dashboardPurchaseOrders=[{...costless,id:411,status:"Draft",received:0},{...costless,id:412,status:"Approved",received:0,product:"Approved <unsafe>",supplier:"Private supplier name"},{...costless,id:413,status:"Partial"},{...costless,id:414,status:"Received",received:5}];
  const html=await h.render("Overview");
  assert.match(html,/Active listings<\/p><strong>2<\/strong>/);
@@ -2837,7 +2894,7 @@ test("staff operational dashboard uses only authorized current tasks, active sto
  const receipt=html.slice(html.indexOf("Purchase orders awaiting receipt"));
  assert.doesNotMatch(receipt,/₱|Unit cost|Total cost|Purchase cost|Private supplier name|data-act="approve:/i);
  const requests=h.requests.filter(x=>x.method==="GET"&&!["/config","/me"].includes(x.endpoint));
- assert.deepEqual(requests.map(x=>x.endpoint).sort(),["/inventory","/orders","/purchase-orders"]);
+ assert.deepEqual(requests.map(x=>x.endpoint).sort(),["/inventory","/orders/queue","/purchase-orders"]);
  assert.ok(requests.every(x=>!Object.hasOwn(x.query,"store_id")));
 });
 

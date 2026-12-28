@@ -7877,6 +7877,148 @@ class BrowserAcceptance(unittest.TestCase):
         api(other, "/auth/sign-out", "POST", {}, bearer=other_token)
         api(other, "/me", bearer=other_token, expected=401)
 
+    def test_store_overview_bounded_order_preview_and_global_counts(self):
+        # Direct read-model inserts are confined to the disposable SQLite
+        # fixture and removed without touching reservation or stock state.
+        from datetime import datetime, timezone
+
+        manager = self.start_role("manager", 1440)
+        headers = {"Authorization": "Bearer " + manager.evaluate("sessionStorage.getItem('agri_token')")}
+        me = manager.request.get(self.url + "/api/v1/me", headers=headers)
+        self.assertEqual(me.status, 200)
+        store = me.json()["store_id"]
+        prefix = "QA-OVERVIEW-" + secrets.token_hex(5)
+        stamp = datetime.now(timezone.utc).isoformat()
+        priority = ("Submitted", "Confirmed", "Ready", "Completed", "Cancelled")
+        ids = []
+        own = []
+        with sqlite3.connect(self.fixture_db) as db:
+            farmer_id = db.execute("SELECT id FROM users WHERE role='farmer' ORDER BY id LIMIT 1").fetchone()[0]
+            neighbor = db.execute("SELECT id FROM stores WHERE id<>? ORDER BY id LIMIT 1",
+                                  (store,)).fetchone()[0]
+            listings = {sid: db.execute("SELECT id FROM listings WHERE store_id=? LIMIT 1",
+                                        (sid,)).fetchone()[0] for sid in (store, neighbor)}
+            for index, status in enumerate(list(priority[:3]) * 5 + ["Completed", "Cancelled", "Submitted"]):
+                sid = store if index < 17 else neighbor
+                order_id = db.execute(
+                    "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,"
+                    "payment_status,contact,address,total,created,updated,completed_at,notes)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, farmer_id, status, "Delivery", "Cash",
+                     "Paid" if index % 2 else "Unpaid", prefix + " contact",
+                     "Synthetic private destination", 10001, stamp, stamp,
+                     stamp if status == "Completed" else None, ""),
+                ).lastrowid
+                ids.append(order_id)
+                if sid == store:
+                    own.append(order_id)
+                db.execute(
+                    "INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price,returned)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (order_id, listings[sid], f"{prefix} {index}", f"{prefix}-{index}", "pack", 1, 10001, 0),
+                )
+
+        def cleanup():
+            with sqlite3.connect(self.fixture_db) as db:
+                for oid in ids:
+                    db.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+                    db.execute("DELETE FROM orders WHERE id=?", (oid,))
+        self.addCleanup(cleanup)
+
+        # Independently compute expected global counts and ordered preview from
+        # the legacy API here in test code. The browser must NEVER request it.
+        response = manager.request.get(self.url + "/api/v1/orders", headers=headers)
+        self.assertEqual(response.status, 200)
+        orders = response.json()
+        self.assertTrue(set(own).issubset({o["id"] for o in orders}))
+        self.assertNotIn(ids[-1], [o["id"] for o in orders])
+        self.assertTrue(all(o["store_id"] == store for o in orders))
+        pending = sorted((o for o in orders if o["status"] in priority[:3]),
+                         key=lambda o: (priority.index(o["status"]), -o["id"]))
+        self.assertGreater(len(pending), 10)
+        expected_ids = [o["id"] for o in pending[:5]]
+        counts = {status: sum(o["status"] == status for o in pending) for status in priority[:3]}
+        path = "/api/v1/orders/queue"
+        for role, page in (("manager", manager), ("staff", self.start_role("staff", 390))):
+            with self.subTest(role=role):
+                observed = []
+                def capture(req):
+                    parts = urlsplit(req.url)
+                    if parts.path.startswith("/api/v1/orders"):
+                        observed.append((req.method, parts.path, parse_qs(parts.query, keep_blank_values=True)))
+                page.on("request", capture)
+                try:
+                    with page.expect_response(lambda r: urlsplit(r.url).path == path) as response:
+                        page.locator('#main [data-act="reload"]').click()
+                    self.assertEqual(response.value.status, 200)
+                    self.ready(page, "Store overview")
+                    queue = page.locator("#main section").filter(
+                        has=page.get_by_role("heading", name="Store order queue", exact=True))
+                    metric = page.locator("#main .bi-metric").filter(has=page.get_by_text("Pending orders", exact=True))
+                    self.expect(metric.locator("strong")).to_have_text(f"{len(pending):,}")
+                    self.expect(queue).to_contain_text(f"Showing 5 of {len(pending):,} pending orders")
+                    self.expect(queue).to_contain_text("task priority")
+                    for status, label in zip(priority[:3], ("New orders", "To prepare", "Ready for handover")):
+                        card = queue.locator(".bi-mini-metrics > div").filter(has=page.get_by_text(label, exact=True))
+                        self.expect(card.locator("strong")).to_have_text(f"{counts[status]:,}")
+                    rendered = queue.locator('button[data-act^="order:"]').evaluate_all(
+                        "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
+                    self.assertEqual(rendered, expected_ids)
+                    self.expect(queue).not_to_contain_text(f"ORD-{ids[-1]:04d}")
+                    self.expect(queue).not_to_contain_text(prefix + " contact")
+                    self.expect(queue).not_to_contain_text("Synthetic private destination")
+                    self.assertEqual(len(observed), 1, observed)
+                    method, source, query = observed[0]
+                    self.assertEqual((method, source), ("GET", path))
+                    self.assertEqual(query.get("page"), ["1"])
+                    self.assertEqual(query.get("status", ["All"]), ["All"])
+                    self.assertTrue(set(query).issubset({"status", "search", "start", "end",
+                                                         "fulfillment", "payment", "page"}))
+                    self.assertTrue(all(query.get(k, [""]) == [""] for k in
+                                        ("search", "start", "end", "fulfillment", "payment")))
+                    self.no_page_overflow(page)
+
+                    # A forged store or malformed count is not a successful
+                    # dashboard; there must be no stale actions or fallback.
+                    observed.clear()
+                    pattern = re.compile(r"/api/v1/orders/queue(?:\?.*)?$")
+                    def invalid_queue(route):
+                        payload = route.fetch().json()
+                        if role == "manager":
+                            payload["store_id"] = neighbor
+                        else:
+                            payload["counts"]["Ready"] += 1
+                        route.fulfill(json=payload)
+                    page.route(pattern, invalid_queue)
+                    try:
+                        with page.expect_response(lambda r: urlsplit(r.url).path == path) as response:
+                            page.locator('#main [data-act="reload"]').click()
+                        self.assertEqual(response.value.status, 200)
+                        self.ready(page, "Store overview")
+                        self.expect(queue).to_contain_text("Order queue unavailable")
+                        self.expect(metric.locator("strong")).to_have_text("Unavailable")
+                        self.expect(queue.locator('button[data-act^="order:"]')).to_have_count(0)
+                        self.expect(queue).not_to_contain_text("No pending orders")
+                        self.expect(queue.locator(".bi-mini-metrics")).to_have_count(0)
+                        self.expect(page.locator("#main .bi-metric").filter(
+                            has=page.get_by_text("Active listings", exact=True)).locator("strong")).not_to_have_text("Unavailable")
+                        self.assertEqual(len(observed), 1, observed)
+                        self.assertEqual(observed[0][0:2], ("GET", path))
+                    finally:
+                        page.unroute(pattern, invalid_queue)
+                    observed.clear()
+                    with page.expect_response(lambda r: urlsplit(r.url).path == path) as response:
+                        page.locator('#main [data-act="reload"]').click()
+                    self.assertEqual(response.value.status, 200)
+                    self.ready(page, "Store overview")
+                    self.expect(metric.locator("strong")).to_have_text(f"{len(pending):,}")
+                    self.expect(queue.locator('button[data-act^="order:"]')).to_have_count(5)
+                    self.assertEqual(len(observed), 1, observed)
+                    self.assertEqual(observed[0][0:2], ("GET", path))
+                    self.no_page_overflow(page)
+                finally:
+                    page.remove_listener("request", capture)
+
     def test_manager_overview_operational_queue_and_responsive_layout(self):
         page = self.start_role("manager", 1440)
         headers = {"Authorization": "Bearer " + page.evaluate("sessionStorage.getItem('agri_token')")}
@@ -7913,8 +8055,10 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(queue).to_be_visible()
         rendered = queue.locator('button[data-act^="order:"]').evaluate_all(
             "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
-        self.assertEqual(len(rendered), min(5, len(pending)))
-        self.assertTrue(set(rendered).issubset(pending))
+        priority = ("Submitted", "Confirmed", "Ready")
+        expected = sorted((o for o in orders if o["id"] in pending),
+                          key=lambda o: (priority.index(o["status"]), -o["id"]))
+        self.assertEqual(rendered, [o["id"] for o in expected[:5]])
         self.assertFalse(set(rendered) & terminal)
         self.assertIn(qa_order_id, rendered)
         for order_id in terminal:
@@ -7948,7 +8092,7 @@ class BrowserAcceptance(unittest.TestCase):
 
     def test_manager_overview_queue_unavailable_and_recovery(self):
         page = self.start_role("manager", 390)
-        pattern = "**/api/v1/orders"
+        pattern = re.compile(r"/api/v1/orders/queue(?:\?.*)?$")
         def fail_queue(route):
             route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic queue unavailable"}')
         page.route(pattern, fail_queue)
@@ -8046,7 +8190,9 @@ class BrowserAcceptance(unittest.TestCase):
         page.on("request", capture)
         page.locator('#main [data-act="reload"]').click()
         self.ready(page, "Store overview")
-        self.assertTrue({"/api/v1/inventory", "/api/v1/orders", "/api/v1/purchase-orders"}.issubset(calls))
+        self.assertTrue({"/api/v1/inventory", "/api/v1/orders/queue", "/api/v1/purchase-orders"}.issubset(calls))
+        self.assertNotIn("/api/v1/orders", calls)
+        self.assertEqual(calls.count("/api/v1/orders/queue"), 1)
         self.assertFalse(any(p.startswith(("/api/v1/reports", "/api/v1/admin", "/api/v1/suppliers")) for p in calls))
         for name, count in (("Active listings", len(active)), ("Low-stock listings", len(risk)),
                             ("Pending orders", len(pending)), ("Open purchase orders", len(receipt))):
@@ -8062,8 +8208,10 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(page.locator("#main")).to_contain_text("Your store · AgriGrow Bacolod")
         queue_ids = queue.locator('button[data-act^="order:"]').evaluate_all(
             "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
-        self.assertEqual(len(queue_ids), min(5, len(pending)))
-        self.assertTrue(set(queue_ids).issubset(pending))
+        priority = ("Submitted", "Confirmed", "Ready")
+        expected = sorted((o for o in orders if o["id"] in pending),
+                          key=lambda o: (priority.index(o["status"]), -o["id"]))
+        self.assertEqual(queue_ids, [o["id"] for o in expected[:5]])
         self.assertIn(created[0], queue_ids)
         self.assertFalse(set(queue_ids) & (terminal | {created[1]}))
         self.expect(queue).not_to_contain_text(f"ORD-{created[1]:04d}")
@@ -8117,10 +8265,10 @@ class BrowserAcceptance(unittest.TestCase):
     def test_staff_overview_independent_source_failure_and_recovery(self):
         page = self.start_role("staff", 390)
         panels = (("inventory", "Stock risks", "Stock data unavailable", "Low-stock listings"),
-                  ("orders", "Store order queue", "Order queue unavailable", "Pending orders"),
+                  ("orders/queue", "Store order queue", "Order queue unavailable", "Pending orders"),
                   ("purchase-orders", "Purchase orders awaiting receipt", "Purchase order data unavailable", "Open purchase orders"))
         for endpoint, heading, unavailable, metric_name in panels:
-            pattern = "**/api/v1/" + endpoint
+            pattern = re.compile(r"/api/v1/" + re.escape(endpoint) + r"(?:\?.*)?$")
 
             def fail_source(route):
                 route.fulfill(status=503, content_type="application/json", body='{"detail":"Synthetic task source unavailable"}')
