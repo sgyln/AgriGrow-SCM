@@ -6707,7 +6707,7 @@ class BrowserAcceptance(unittest.TestCase):
         filters.get_by_role("button", name="Unread", exact=True).click()
         self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(2)
 
-        calls, inserted, served = [], [], []
+        calls, inserted, served, recovery_reads = [], [], [], []
         variant = ["bad-receipt"]
         alter_read = [None]
         read_pattern = "**/api/v1/notifications/read"
@@ -6732,6 +6732,7 @@ class BrowserAcceptance(unittest.TestCase):
                 route.fulfill(response=response)
 
         def readback(route):
+            recovery_reads.append(route.request.method)
             response = route.fetch()
             self.assertEqual(response.status, 200)
             rows = response.json()
@@ -6775,6 +6776,31 @@ class BrowserAcceptance(unittest.TestCase):
                     actual = {n["id"]: n["read"] for n in actual_rows(own_headers)}
                     self.assertEqual(actual[inserted[-1]], 0)
                     self.assertTrue(all(read == 1 for uid, read in actual.items() if uid != inserted[-1]))
+                    if scenario == "bad-receipt":
+                        # Away from the inbox, a pending read review must use
+                        # identity-preserving legacy readback, not a count
+                        # that would silently settle the uncertain update.
+                        # Navigating back to the inbox may then reconcile it.
+                        summary_pattern = "**/api/v1/notifications/summary"
+                        unexpected_summaries = []
+                        def monitor_pending_summary(route):
+                            unexpected_summaries.append(route.request.method)
+                            route.continue_()
+
+                        farmer.route(summary_pattern, monitor_pending_summary)
+                        try:
+                            prior_reads = len(recovery_reads)
+                            self.go(farmer, "Account", 390)
+                            badge(1)
+                            self.assertEqual(recovery_reads[prior_reads:], ["GET"])
+                            self.assertEqual(unexpected_summaries, [])
+                            farmer.evaluate('async () => { await action("read"); }')
+                            self.assertEqual(len(calls), index)
+                            self.go(farmer, "Notifications", 390)
+                            self.expect(farmer.locator("#noticeStatus")).to_contain_text("Read status could not be confirmed")
+                            self.assertEqual(unexpected_summaries, [])
+                        finally:
+                            farmer.unroute(summary_pattern, monitor_pending_summary)
                     explicit_refresh()
                     badge(1)
                     self.expect(farmer.get_by_role("button", name="Mark all read", exact=True)).to_be_enabled()
@@ -6804,6 +6830,44 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual({uid for uid, read in own.items() if read == 0}, {inserted[-1]})
             self.assertEqual(db.execute("SELECT id,read FROM notifications WHERE user_id=?", (other_id,)).fetchall(),
                              [(foreign, 0)])
+            # Prove a navigation badge remains bounded for a large persisted
+            # inbox; only the independent aggregate, not its message rows,
+            # should be transported when the account page is opened.
+            db.executemany("INSERT INTO notifications(user_id,message,created,read) VALUES(?,?,?,0)",
+                [(own_id, f"QA C04 {suffix} large inbox {i}", "2026-12-20T09:00:00+00:00")
+                 for i in range(105)])
+            total, unread = db.execute("SELECT COUNT(*), SUM(CASE WHEN read=0 THEN 1 ELSE 0 END) "
+                "FROM notifications WHERE user_id=?", (own_id,)).fetchone()
+
+        summary_pattern = "**/api/v1/notifications/summary"
+        summaries, legacy_gets = [], []
+
+        def monitor_summary(route):
+            response = route.fetch()
+            self.assertEqual(route.request.method, "GET")
+            self.assertEqual(response.status, 200)
+            summaries.append(response.json())
+            route.fulfill(response=response)
+
+        def monitor_legacy(route):
+            legacy_gets.append(route.request.method)
+            route.continue_()
+
+        farmer.route(summary_pattern, monitor_summary)
+        farmer.route(inbox_pattern, monitor_legacy)
+        try:
+            self.go(farmer, "Account", 390)
+            badge(unread)
+            self.assertEqual(summaries, [{"user_id": own_id, "total": total, "unread": unread}])
+            self.assertEqual(legacy_gets, [], "Navigation must not retrieve notification message rows")
+            for indicator in farmer.locator("[data-notice-badge]").all():
+                self.expect(indicator).to_have_text("99+")
+            for button in farmer.locator('button[data-act="nav:Notifications"]').all():
+                self.expect(button).to_have_attribute("aria-label", f"Notifications ({unread} unread)")
+                self.expect(button).not_to_contain_text(suffix)
+        finally:
+            farmer.unroute(summary_pattern, monitor_summary)
+            farmer.unroute(inbox_pattern, monitor_legacy)
         self.no_page_overflow(farmer)
 
     def test_shared_account_recovery_and_private_notifications(self):
@@ -6961,27 +7025,57 @@ class BrowserAcceptance(unittest.TestCase):
         own_ref, other_ref = order_for(farmer), order_for(other)
         self.assertNotEqual(own_ref, other_ref)
 
-        # A navigation refresh obtains a genuine current count outside the
-        # inbox. An unavailable count cannot block the main workspace or
-        # retain a misleading previously verified value.
+        # A normal navigation refresh obtains only the genuine aggregate,
+        # not the full private message list. Unavailable or malformed counts
+        # cannot block the workspace, expose a foreign count, fall back to a
+        # full-list request or retain a misleading previous count.
         self.go(farmer, "Browse", 360)
         notice_badges(farmer, 3)
         self.no_page_overflow(farmer)
         pattern = "**/api/v1/notifications"
-        badge_gets = []
-        def fail_badge_get(route):
+        summary_pattern = "**/api/v1/notifications/summary"
+        badge_gets, legacy_badge_gets = [], []
+        variant = ["unavailable"]
+
+        def intercept_badge_get(route):
             badge_gets.append(route.request.method)
-            route.fulfill(status=503, content_type="application/json",
-                          body='{"detail":"Synthetic navigation unread count failure"}')
-        farmer.route(pattern, fail_badge_get)
+            if variant[0] == "unavailable":
+                route.fulfill(status=503, content_type="application/json",
+                              body='{"detail":"Synthetic navigation unread count failure"}')
+                return
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            actual = response.json()
+            self.assertEqual(set(actual), {"user_id", "total", "unread"})
+            self.assertEqual((actual["total"], actual["unread"]), (3, 3))
+            if variant[0] == "foreign-recipient":
+                route.fulfill(response=response, json={**actual, "user_id": actual["user_id"] + 100000})
+            elif variant[0] == "impossible-count":
+                route.fulfill(response=response, json={**actual, "unread": actual["total"] + 1})
+            else:
+                route.fulfill(response=response)
+
+        def monitor_legacy_badge(route):
+            legacy_badge_gets.append(route.request.method)
+            route.continue_()
+
+        farmer.route(summary_pattern, intercept_badge_get)
+        farmer.route(pattern, monitor_legacy_badge)
         try:
-            self.go(farmer, "Account", 360)
-            self.ready(farmer, "Account settings")
-            notice_badges(farmer, state="unknown")
-            self.assertEqual(badge_gets, ["GET"])
-            self.no_page_overflow(farmer)
+            for kind, destination in (("unavailable", "Account"), ("foreign-recipient", "Browse"),
+                                      ("impossible-count", "Account"), ("valid", "Browse")):
+                variant[0] = kind
+                self.go(farmer, destination, 360)
+                if kind == "valid":
+                    notice_badges(farmer, 3)
+                else:
+                    notice_badges(farmer, state="unknown")
+                self.no_page_overflow(farmer)
+            self.assertEqual(badge_gets, ["GET"] * 4)
+            self.assertEqual(legacy_badge_gets, [])
         finally:
-            farmer.unroute(pattern, fail_badge_get)
+            farmer.unroute(summary_pattern, intercept_badge_get)
+            farmer.unroute(pattern, monitor_legacy_badge)
 
         # The inbox must use the same verified snapshot as its badge, with
         # exactly one request and no duplicate request when filtering rows.

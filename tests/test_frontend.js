@@ -61,6 +61,12 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdRead){fixture.holdRead=false;return await new Promise(resolve=>fixture.releaseRead=()=>resolve(finish()));}
    return finish();
   }
+  if(endpoint==="/notifications/summary"&&method==="GET"){
+   const summary=Object.hasOwn(fixture,"noticeSummary")?fixture.noticeSummary:{user_id:who.id,total:fixture.notifications.length,unread:fixture.notifications.filter(n=>n.read===0).length};
+   const result=fixture.noticeSummaryFailure?response({detail:"Unavailable"},fixture.noticeSummaryFailureStatus??503):response(summary);
+   if(fixture.holdNoticeSummary){fixture.holdNoticeSummary=false;return await new Promise(resolve=>fixture.releaseNoticeSummary=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/notifications"&&method==="GET"){
    const result=fixture.noticeFailure?response({detail:"Unavailable"},fixture.noticeFailureStatus??503):response(fixture.notifications);
    if(fixture.holdNotice){fixture.holdNotice=false;return await new Promise(resolve=>fixture.releaseNotice=()=>resolve(result));}
@@ -1187,11 +1193,12 @@ function assertNoticeBadges(nodes,count){
    assert.equal(badge.getAttribute("data-count"),String(count));
    assert.equal(badge.hidden,count===0);
    if(count>0)assert.equal(badge.textContent,count>99?"99+":String(count));
-   assert.equal(button.getAttribute("aria-label"),"Notifications ("+count+" unread)");
+   assert.equal(button.getAttribute("aria-label"),"Notifications ("+new Intl.NumberFormat("en-PH").format(count)+" unread)");
   }
  }
 }
 const noticeGetCount=h=>h.requests.filter(r=>r.method==="GET"&&r.endpoint==="/notifications").length;
+const noticeSummaryGetCount=h=>h.requests.filter(r=>r.method==="GET"&&r.endpoint==="/notifications/summary").length;
 const noticePostCount=h=>h.requests.filter(r=>r.method==="POST"&&r.endpoint==="/notifications/read").length;
 function assertNoticeUncertain(h){
  assert.match(h.run("state.noticeMessage"),/could not be confirmed|not confirmed|unconfirmed|uncertain/i);
@@ -1202,7 +1209,7 @@ async function assertNoticeRetryBlocked(h){
  await h.run("markNotificationsRead()");
  assert.equal(noticePostCount(h),posts,"An unconfirmed write must not be retried without a fresh verified inbox");
 }
-test("shared notification badge renders for every role and uses only a verified unread count",async()=>{
+test("shared notification badge renders for every role and uses only a verified count summary",async()=>{
  for(const role of ["farmer","manager","staff","admin"]){
   const h=await harness(role);
   const shell=h.run("shell()");
@@ -1210,50 +1217,63 @@ test("shared notification badge renders for every role and uses only a verified 
   assert.equal((shell.match(/data-notice-badge(?:[\s=>])/g)||[]).length,2);
   assert.doesNotMatch(shell,/ORD-0201|unsafe/);
   const nodes=fixtureNoticeBadges(h),recipient=h.run("user.id");
-  const valid={id:1,user_id:recipient,message:"Private fixture message",created:date,read:0};
-  h.fixture.notifications=[valid,{...valid,id:2,read:1}];
+  const valid={user_id:recipient,total:2,unread:1};
+  const gets=noticeGetCount(h),summaries=noticeSummaryGetCount(h);
+  h.fixture.noticeSummary=valid;
+  // A normal navigation count must not load or depend on inbox messages.
+  h.fixture.noticeFailure=true;
   await h.run("noticeBadgeRefresh()");
   assertNoticeBadges(nodes,1);
   assert.equal(h.run("state.noticeBadgeCount"),1);
-  assert.doesNotMatch(h.run("shell()"),/Private fixture message/);
-  h.fixture.notifications=[{...valid,read:1}];
+  h.fixture.noticeSummary={...valid,unread:0};
   await h.run("noticeBadgeRefresh()");
   assertNoticeBadges(nodes,0);
-  h.fixture.notifications=Array.from({length:101},(_,i)=>({...valid,id:i+1}));
+  h.fixture.noticeSummary={...valid,unread:123456,total:987654};
   await h.run("noticeBadgeRefresh()");
-  assertNoticeBadges(nodes,101);
-  // A foreign or malformed row invalidates the complete count, not just the row.
-  for(const snapshot of [[valid,{...valid,id:3,user_id:recipient+100}],[valid,valid],[{...valid,read:true}],null]){
-   h.fixture.notifications=snapshot;
+  assertNoticeBadges(nodes,123456);
+  h.fixture.noticeSummary={...valid,total:0,unread:0};
+  await h.run("noticeBadgeRefresh()");
+  assertNoticeBadges(nodes,0);
+  assert.equal(noticeGetCount(h),gets,"Ordinary nav counts do not fetch private inbox messages");
+  assert.equal(noticeSummaryGetCount(h),summaries+4);
+  assert.ok(h.requests.filter(r=>r.endpoint==="/notifications/summary").every(r=>r.method==="GET"&&Object.keys(r.query).length===0&&r.headers.Authorization==="Bearer test-only"));
+  // Unknown fields (including private messages), foreign recipients, missing
+  // counts and structurally/numerically invalid summaries are all unavailable.
+  for(const snapshot of [null,[],[valid],{},7,{...valid,message:"Private fixture message"},{...valid,user_id:recipient+100},{...valid,user_id:String(recipient)},{...valid,user_id:undefined},{...valid,unread:3},
+   ...["unread","total"].flatMap(key=>[undefined,null,-1,true,1.5,"1",Number.MAX_SAFE_INTEGER+1].map(value=>({...valid,[key]:value})))]){
+   h.fixture.noticeSummary=snapshot;
    await h.run("noticeBadgeRefresh()");
    assertNoticeBadges(nodes,null);
+   assert.doesNotMatch(h.run("shell()"),/Private fixture message/);
   }
-  h.fixture.noticeFailure=true;
+  h.fixture.noticeSummary=valid;
+  h.fixture.noticeSummaryFailure=true;
   await h.run("noticeBadgeRefresh()");
   assertNoticeBadges(nodes,null);
+  assert.equal(noticeGetCount(h),gets,"No full inbox fallback on malformed or failed summary");
   assert.equal(h.run("user.id"),recipient);
-  assert.equal(h.requests.filter(r=>r.endpoint==="/notifications/read").length,0);
+  assert.equal(noticePostCount(h),0);
  }
 });
-test("notification badge refresh is nonblocking and obsolete render or session results cannot overwrite it",async()=>{
+test("notification badge summary refresh is nonblocking and obsolete render or session results cannot overwrite it",async()=>{
  // Keep the actual render() implementation for this test, unlike the
  // component-only harness that intentionally substitutes render for DOM binding.
  const h=await harness("farmer",{bootstrapOnly:true,session:"fixture-session"});
  // Ignore unrelated screen event binders: the VM has no parsed form DOM.
  h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
  const nodes=fixtureNoticeBadges(h);
- const valid={id:1,user_id:2,message:"Current account notification",created:date,read:0};
- h.fixture.notifications=[valid];
- h.fixture.holdNotice=true;
- const gets=noticeGetCount(h);
+ const valid={user_id:2,total:1,unread:1};
+ h.fixture.noticeSummary=valid;
+ h.fixture.holdNoticeSummary=true;
+ const gets=noticeSummaryGetCount(h),inboxGets=noticeGetCount(h);
  await h.run("page='Account';render()");
  await new Promise(setImmediate);
- assert.equal(noticeGetCount(h),gets+1);
+ assert.equal(noticeSummaryGetCount(h),gets+1);
  assert.match(h.run('document.querySelector("#main").innerHTML'),/Account settings/);
  assertNoticeBadges(nodes,undefined);
- const releaseOlder=h.fixture.releaseNotice;
+ const releaseOlder=h.fixture.releaseNoticeSummary;
  assert.equal(typeof releaseOlder,"function");
- h.fixture.notifications=[{...valid,read:1}];
+ h.fixture.noticeSummary={...valid,unread:0};
  await h.run("page='Browse';render()");
  await new Promise(setImmediate);
  assertNoticeBadges(nodes,0);
@@ -1261,22 +1281,34 @@ test("notification badge refresh is nonblocking and obsolete render or session r
  assertNoticeBadges(nodes,0);
  // Also invalidate an old pending response when the authenticated token and
  // state are replaced, even if a new session belongs to the same recipient.
- h.fixture.notifications=[valid,{...valid,id:2}];
- h.fixture.holdNotice=true;
+ h.fixture.noticeSummary={...valid,total:2,unread:2};
+ h.fixture.holdNoticeSummary=true;
  const old=h.run("noticeBadgeRefresh()");
  await new Promise(setImmediate);
- const releaseSession=h.fixture.releaseNotice;
+ const releaseSession=h.fixture.releaseNoticeSummary;
  h.run("globalThis.previousIdentity=user;clearSession();user=previousIdentity;token='replacement-session';page='Browse';state={}");
- h.fixture.notifications=[valid];
+ h.fixture.noticeSummary=valid;
  await h.run("noticeBadgeRefresh()");
  assertNoticeBadges(nodes,1);
  releaseSession();await old;
  assertNoticeBadges(nodes,1);
- h.fixture.noticeFailure=true;
+ // Even a newer request on the same render supersedes an older one.
+ h.fixture.noticeSummary={...valid,unread:0};
+ h.fixture.holdNoticeSummary=true;
+ const obsolete=h.run("noticeBadgeRefresh()");
+ await new Promise(setImmediate);
+ const releaseObsolete=h.fixture.releaseNoticeSummary;
+ h.fixture.noticeSummary=valid;
+ await h.run("noticeBadgeRefresh()");
+ assertNoticeBadges(nodes,1);
+ releaseObsolete();await obsolete;
+ assertNoticeBadges(nodes,1);
+ h.fixture.noticeSummaryFailure=true;
  await h.run("page='Account';render()");
  await new Promise(setImmediate);
  assert.match(h.run('document.querySelector("#main").innerHTML'),/Account settings/);
  assertNoticeBadges(nodes,null);
+ assert.equal(noticeGetCount(h),inboxGets);
 });
 test("notification badge reuses the actual inbox snapshot and only reconciles mark-read after acknowledgement",async()=>{
  const h=await harness("farmer",{bootstrapOnly:true,session:"fixture-session"});
@@ -1286,8 +1318,10 @@ test("notification badge reuses the actual inbox snapshot and only reconciles ma
  const valid={id:1,user_id:2,message:"Own notification",created:date,read:0};
  h.fixture.notifications=[valid,{...valid,id:2}];
  let gets=noticeGetCount(h);
+ const summaries=noticeSummaryGetCount(h);
  await h.run("page='Notifications';render()");
  assert.equal(noticeGetCount(h),gets+1,"Inbox must not issue a second GET just for the badge");
+ assert.equal(noticeSummaryGetCount(h),summaries,"Inbox itself supplies the count");
  assertNoticeBadges(nodes,2);
  h.fixture.failRead=true;
  await h.run("markNotificationsRead()");
@@ -1305,17 +1339,24 @@ test("notification badge reuses the actual inbox snapshot and only reconciles ma
  gets=noticeGetCount(h);
  await h.run("page='Account';render()");
  assert.equal(noticeGetCount(h),gets,"No competing count GET while write is pending");
+ assert.equal(noticeSummaryGetCount(h),summaries,"No summary while a write is pending");
  h.fixture.releaseRead();
  await pending;
  await new Promise(setImmediate);
  assert.equal(h.run("page"),"Account");
  assertNoticeBadges(nodes,0);
- assert.equal(noticeGetCount(h),gets+1,"Refresh after navigation must reconcile from the server");
+ assert.equal(noticeGetCount(h),gets+1,"Refresh after navigation must reconcile prior identities from the server");
+ assert.equal(noticeSummaryGetCount(h),summaries,"Summary is not sufficient to verify an earlier write");
  // Reopening the inbox queries once and reconciles the same count.
  gets=noticeGetCount(h);
  await h.run("page='Notifications';render()");
  assert.equal(noticeGetCount(h),gets+1);
  assert.match(h.run('document.querySelector("#main").innerHTML'),/0 unread · 2 total/);
+ assert.equal(noticeSummaryGetCount(h),summaries);
+ await h.run("page='Account';render()");
+ await new Promise(setImmediate);
+ assert.equal(noticeSummaryGetCount(h),summaries+1,"After inbox verification, resume count-only navigation");
+ assert.equal(noticeGetCount(h),gets+1);
  assertNoticeBadges(nodes,0);
 });
 test("inbox ignores obsolete loads and only confirms mark-read after server response",async()=>{
@@ -1632,8 +1673,11 @@ test("mark-all-read does not settle stale readback after navigation or from a ba
  const release=h.fixture.releaseNotice;
  assert.equal(typeof release,"function");
  h.fixture.notifications=[arrival];
+ const summaries=noticeSummaryGetCount(h);
+ h.fixture.noticeSummary={user_id:2,total:1,unread:0};
  await h.run("page='Account';render()");await new Promise(setImmediate);
  assertNoticeBadges(nodes,null); // A truncated snapshot isn't a trustworthy count.
+ assert.equal(noticeSummaryGetCount(h),summaries,"A valid-looking count cannot bypass pending baseline identity");
  h.fixture.notifications=[earlier,arrival];
  await h.run("render()");await new Promise(setImmediate);
  assertNoticeBadges(nodes,2);

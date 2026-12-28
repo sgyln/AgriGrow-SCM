@@ -1521,5 +1521,50 @@ class PostgresIntegration(unittest.TestCase):
                 self.assertEqual(client.post("/api/v1/auth/sign-in",json={"email":"ci-farmer@test.invalid","password":"CI-farmer-test-password"}).status_code,401)
                 self.assertEqual(client.get("/api/v1/me",headers=auth("ci-farmer@test.invalid","CI-rotated-test-password")).status_code,200)
 
+                # Compact badge counts must work with the existing restricted
+                # PostgreSQL grants; no per-notice data or privileged filter.
+                summary_path="/api/v1/notifications/summary"
+                self.assertEqual(client.get(summary_path).status_code,401)
+                self.assertEqual(client.get(summary_path,headers=fh).status_code,401)
+                manager_headers=auth("ci-manager@test.invalid","CI-manager-test-password")
+                farmer_headers=auth("ci-farmer@test.invalid","CI-rotated-test-password")
+                actors=[(manager_headers,store),(mh2,report_stores[1]),(sh,store),
+                        (ah,None),(farmer_headers,None)]
+                identified=[(h,sid,client.get("/api/v1/me",headers=h).json()["id"]) for h,sid in actors]
+                with transaction(app.DB,True) as db:
+                    fixture="CI notification summary fixture"
+                    for headers,sid,uid in identified:
+                        for read,scope in ((0,None),(1,None),(0,store),(1,store),
+                                           (0,report_stores[1]),(1,report_stores[1])):
+                            db.execute("INSERT INTO notifications(user_id,message,created,read,stock_store_id) VALUES(?,?,?,?,?)",
+                                       (uid,fixture,app.now(),read,scope))
+                    db.execute("""INSERT INTO notifications(user_id,message,created,read)
+                        SELECT ?,?,?,mod(i,2) FROM generate_series(1,1001) AS t(i)""",
+                               (manager,fixture,app.now()))
+                    baseline=app.rows(db,"SELECT id,user_id,read,stock_store_id FROM notifications ORDER BY id")
+                for headers,sid,uid in identified:
+                    visible=[n for n in baseline if n["user_id"]==uid and
+                             (n["stock_store_id"] is None or n["stock_store_id"]==sid)]
+                    response=client.get(summary_path,headers=headers)
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    self.assertEqual(response.json(),{"user_id":uid,"total":len(visible),
+                                                      "unread":sum(n["read"]==0 for n in visible)})
+                    if uid==manager:
+                        self.assertGreater(response.json()["total"],1000)
+                    for query in ("?user_id=1","?store_id=2","?limit=1","?user_id=1&user_id=2"):
+                        self.assertEqual(client.get(summary_path+query,headers=headers).status_code,422)
+                with transaction(app.DB) as db:
+                    self.assertEqual(app.rows(db,"SELECT id,user_id,read,stock_store_id FROM notifications ORDER BY id"),baseline)
+                # Existing mark-all updates only the same authorized scope.
+                self.assertEqual(client.post("/api/v1/notifications/read",headers=manager_headers,json={}).status_code,200)
+                eligible=[n for n in baseline if n["user_id"]==manager and n["stock_store_id"] in (None,store)]
+                self.assertEqual(client.get(summary_path,headers=manager_headers).json(),
+                                 {"user_id":manager,"total":len(eligible),"unread":0})
+                with transaction(app.DB) as db:
+                    self.assertEqual(app.rows(db,"SELECT id,user_id,read,stock_store_id FROM notifications ORDER BY id"),
+                                     [{**n,"read":1} if n in eligible else n for n in baseline])
+
+
 
 if __name__=="__main__": unittest.main()
