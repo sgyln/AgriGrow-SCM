@@ -644,8 +644,11 @@ class BrowserAcceptance(unittest.TestCase):
                             for _, query in reads), reads)
         oid = ids[0]
         ref = f"ORD-{oid:04d}"
+        detail_path = f"{legacy_path}/{oid}"
+        reads.clear()
         page.get_by_role("button", name=f"View {ref}", exact=True).click()
         self.ready(page, ref)
+        self.assertEqual(reads, [(detail_path, {})])
         self.expect(page.locator(".ou-farmer-items")).to_contain_text("₱100.01")
         self.expect(page.locator(".ou-farmer-items")).to_contain_text("₱200.02")
         self.expect(page.locator(".ou-farmer-items")).to_contain_text("Accepted returns")
@@ -660,12 +663,58 @@ class BrowserAcceptance(unittest.TestCase):
         page.get_by_role("button", name="Refresh status", exact=True).press("Enter")
         self.ready(page, ref)
         self.expect(page.get_by_role("button", name="Refresh status", exact=True)).to_be_focused()
+        self.assertEqual(reads, [(detail_path, {}), (detail_path, {})])
+
+        # Even another genuine, internally consistent order for this same
+        # farmer is not a valid answer to the selected-object request. Never
+        # render foreign IDs, wrong ownership, malformed lines or extra fields.
+        main = page.locator("#main")
+        detail_pattern = "**" + detail_path
+        other_owned = next(o for o in actual if o["id"] == ids[1])
+        selected = next(o for o in actual if o["id"] == oid)
+        malformed = (
+            other_owned,
+            {**selected, "farmer_id": foreign_user},
+            {**selected, "lines": [{**selected["lines"][0], "qty": 99}]},
+            {**selected, "unexpected_private_field": "Synthetic private marker"},
+        )
+        for invalid in malformed:
+            def bad_detail(route):
+                route.fulfill(status=200, json=invalid)
+            page.route(detail_pattern, bad_detail)
+            try:
+                page.get_by_role("button", name="Refresh status", exact=True).click()
+                self.expect(main.locator(".workspace-error")).to_contain_text("Order data unavailable")
+                self.expect(main.locator(".ou-detail-grid")).to_have_count(0)
+                self.expect(main.locator('#ou-operation-form')).to_have_count(0)
+                self.expect(main).not_to_contain_text(f"ORD-{ids[1]:04d}")
+                self.expect(main).not_to_contain_text("Synthetic private marker")
+            finally:
+                page.unroute(detail_pattern, bad_detail)
+            before_retry = len(reads)
+            page.get_by_role("button", name="Retry", exact=True).click()
+            self.ready(page, ref)
+            self.assertEqual(reads[before_retry:], [(detail_path, {})])
+        self.assertTrue(all(path == detail_path for path, _ in reads), reads)
+
+        # A direct link to someone else's order and a nonexistent reference
+        # are indistinguishable under the actual SQLite HTTP authorization.
+        error_messages = []
+        for missing_id in (ids[-1], 2147483647):
+            denied_path = f"{legacy_path}/{missing_id}"
+            with page.expect_response(lambda response: urlsplit(response.url).path == denied_path) as pending:
+                page.goto(self.url + f"/#/order-detail/{missing_id}")
+            self.assertEqual(pending.value.status, 404)
+            error_messages.append(pending.value.json())
+            self.ready(page, "Order unavailable")
+            self.expect(main.locator(".ou-detail-grid")).to_have_count(0)
+            self.expect(main.locator("#ou-operation-form")).to_have_count(0)
+            self.expect(main).not_to_contain_text(f"ORD-{missing_id:04d}")
+        self.assertEqual(error_messages[0], error_messages[1])
+        self.assertFalse(any(path == legacy_path for path, _ in reads), reads)
         page.get_by_role("button", name="Back to orders", exact=True).click()
         self.ready(page, "Order history")
         self.expect(count).to_contain_text("Showing 11–13 of 13 matching orders")
-        # Detail and action paths still use the complete snapshot; ordinary
-        # history since returning to the queue must not use it.
-        self.assertTrue(any(path == legacy_path for path, _ in reads), reads)
         reads.clear()
         page.set_viewport_size({"width": 390, "height": 900})
         shortcuts.locator('[data-ou-status="Confirmed"]').click()
@@ -2903,13 +2952,62 @@ class BrowserAcceptance(unittest.TestCase):
         card(staff, "Ready").click()
         self.assertEqual(rows(staff), {fixtures["Ready"]["id"]})
         self.expect(staff.locator("#ou-tracking")).to_contain_text(ref("Ready"))
+        selected_reads, selected_writes = [], []
+        def track_selected(req):
+            path = urlsplit(req.url).path
+            if path.startswith("/api/v1/orders"):
+                if req.method == "GET":
+                    selected_reads.append(path)
+                else:
+                    selected_writes.append((req.method, path))
+        staff.on("request", track_selected)
+        selected_path = f"/api/v1/orders/{fixtures['Ready']['id']}"
         staff.get_by_role("button", name="View " + ref("Ready"), exact=True).click()
         self.ready(staff, ref("Ready"))
         self.expect(staff.get_by_role("button", name="Complete handover", exact=True)).to_be_visible()
         self.expect(staff.get_by_role("button", name="Record return", exact=True)).to_have_count(0)
+        self.assertEqual(selected_reads, [selected_path])
+
+        # A forged store-scoped detail may not open an action form. The
+        # actual selected-order endpoint must be reread before preflight.
+        def foreign_detail(route):
+            route.fulfill(status=200, json=fixtures["Foreign"])
+        staff.route("**" + selected_path, foreign_detail)
+        try:
+            staff.get_by_role("button", name="Complete handover", exact=True).click()
+            self.expect(staff.locator("#main .workspace-error")).to_contain_text("Order data unavailable")
+            self.expect(staff.locator("#ou-operation-form")).to_have_count(0)
+            self.expect(staff.locator("#main")).not_to_contain_text(ref("Foreign"))
+        finally:
+            staff.unroute("**" + selected_path, foreign_detail)
+        staff.get_by_role("button", name="Retry", exact=True).click()
+        self.ready(staff, "Complete handover")
+        self.expect(staff.locator("#ou-operation-form")).to_be_visible()
+        self.assertEqual(selected_reads, [selected_path, selected_path, selected_path])
+        self.assertEqual(selected_writes, [])
+        staff.get_by_role("button", name="Back to order", exact=True).click()
+        self.ready(staff, ref("Ready"))
+        self.assertEqual(selected_reads, [selected_path] * 4)
         staff.get_by_role("button", name="Back to orders", exact=True).click()
         self.ready(staff, "Orders queue")
         clear(staff)
+
+        # The existing manager/staff identities must not retrieve another
+        # store's record, even by direct link. Same record is valid for its
+        # farmer, but each scoped store read is genuinely denied by the API.
+        foreign_id = fixtures["Foreign"]["id"]
+        denied_path = f"/api/v1/orders/{foreign_id}"
+        for actor in (manager, staff):
+            with actor.expect_response(lambda response: urlsplit(response.url).path == denied_path) as blocked:
+                actor.goto(self.url + f"/#/order-detail/{foreign_id}")
+            self.assertEqual(blocked.value.status, 404)
+            self.ready(actor, "Order unavailable")
+            self.expect(actor.locator(".ou-detail-grid")).to_have_count(0)
+            self.expect(actor.locator("#ou-operation-form")).to_have_count(0)
+            self.expect(actor.locator("#main")).not_to_contain_text(ref("Foreign"))
+            actor.get_by_role("button", name="Back to orders", exact=True).click()
+            self.ready(actor, "Orders queue")
+        self.assertEqual(selected_writes, [])
 
         # Scope mismatch and malformed line totals must fail closed and retry
         # the real endpoint. An empty valid snapshot is not a failure.

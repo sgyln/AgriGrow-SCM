@@ -37,6 +37,62 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.get("/admin/users","manager").status_code,403)
         self.assertTrue(all(x["store_id"]==2 for x in self.get("/inventory","manager2").json()))
         self.assertTrue(all("cost" not in x for x in self.get("/purchase-orders","staff").json()))
+    def test_selected_order_detail_scope_and_no_mutation(self):
+        uid=self.get("/me","farmer").json()["id"]
+        fixture="Selected order detail QA"
+        own=[]; foreign=None
+        with app.db(True) as c:
+            other=app.insert_id(c,"INSERT INTO users(name,email,hash,role) VALUES(?,?,?,'farmer')",
+                                ("Synthetic detail farmer","detail-foreign@test.invalid","invalid"))
+            for owner,sid in ((uid,1),(uid,2),(other,1)):
+                stamp="2026-12-26T16:00:00+00:00"
+                oid=app.insert_id(c,"""INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,
+                    payment_status,contact,address,total,created,updated,notes) VALUES(?,?,'Submitted','Pickup',
+                    'Cash','Unpaid',?,'',579,?,?,?)""",(sid,owner,"Synthetic detail contact",stamp,stamp,fixture))
+                c.execute("""INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price)
+                    VALUES(?,?,?,?,?,3,193)""",(oid,1 if sid==1 else 7,"Snapshot detail item","DETAIL-SNAPSHOT","bag"))
+                if owner==uid: own.append(oid)
+                else: foreign=oid
+        try:
+            with app.db() as c:
+                baseline={t:app.rows(c,f"SELECT * FROM {t} ORDER BY id") for t in ("orders","order_lines","audit")}
+                idempotency=app.rows(c,"SELECT * FROM idempotency ORDER BY user_id,operation,key")
+            snapshots={r:{o["id"]:o for o in self.get("/orders",r).json()}
+                       for r in ("farmer","manager","staff","manager2")}
+            for role,oid in (("farmer",own[0]),("farmer",own[1]),("manager",own[0]),
+                             ("staff",own[0]),("manager",foreign),("manager2",own[1])):
+                response=self.get(f"/orders/{oid}",role)
+                self.assertEqual(response.status_code,200,response.text)
+                self.assertEqual(response.headers.get("cache-control"),"no-store")
+                self.assertEqual(response.json(),snapshots[role][oid])
+                self.assertEqual([l["sku"] for l in response.json()["lines"]],["DETAIL-SNAPSHOT"])
+            for role,oid in (("farmer",foreign),("manager",own[1]),("staff",own[1]),
+                             ("manager2",own[0]),("manager2",foreign)):
+                response=self.get(f"/orders/{oid}",role)
+                missing=self.get("/orders/2147483647",role)
+                self.assertEqual(response.status_code,404)
+                self.assertEqual(missing.status_code,404)
+                self.assertEqual(response.json(),missing.json())
+                self.assertEqual(response.headers.get("cache-control"),"no-store")
+            self.assertEqual(self.get(f"/orders/{own[0]}","admin").status_code,403)
+            self.assertEqual(self.client.get(f"/api/v1/orders/{own[0]}").status_code,401)
+            self.assertEqual(self.client.get(f"/api/v1/orders/{own[0]}",
+                headers={"Authorization":"Bearer invalid"}).status_code,401)
+            for ref in ("0","-1","01","1.0","1e0","not-a-number","2147483648","9999999999999999999999"):
+                self.assertEqual(self.get(f"/orders/{ref}","farmer").status_code,422,ref)
+            for q in ("?farmer_id=2","?store_id=1","?id=1&id=2","?extra="):
+                self.assertEqual(self.get(f"/orders/{own[0]}{q}","farmer").status_code,422,q)
+            # Static history is not captured by the selected-order route.
+            self.assertEqual(self.get("/orders/history","farmer").status_code,200)
+            with app.db() as c:
+                for t,data in baseline.items():
+                    self.assertEqual(app.rows(c,f"SELECT * FROM {t} ORDER BY id"),data)
+                self.assertEqual(app.rows(c,"SELECT * FROM idempotency ORDER BY user_id,operation,key"),idempotency)
+        finally:
+            with app.db(True) as c:
+                c.execute("DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE notes=?)",(fixture,))
+                c.execute("DELETE FROM orders WHERE notes=?",(fixture,))
+                c.execute("DELETE FROM users WHERE id=?",(other,))
     def test_farmer_order_history_bounded_and_filtered(self):
         path="/api/v1/orders/history"
         statuses=("Submitted","Confirmed","Ready","Completed","Cancelled")

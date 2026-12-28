@@ -301,6 +301,17 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdHistoryPage){fixture.holdHistoryPage=false;return await new Promise(resolve=>fixture.releaseHistoryPage=()=>resolve(result));}
    return result;
   }
+  const selectedOrderPath=endpoint.match(/^\/orders\/(\d+)$/);
+  if(selectedOrderPath){
+   const id=Number(selectedOrderPath[1]);
+   const rows=Object.hasOwn(fixture,"dashboardOrders")?fixture.dashboardOrders:[order,completed,...(fixture.checkoutCreated?[fixture.checkoutCreated]:[])];
+   const selected=Array.isArray(rows)?rows.find(o=>o?.id===id):rows;
+   const payload=Object.hasOwn(fixture,"selectedOrder")?fixture.selectedOrder:fixture.modifySelectedOrder?fixture.modifySelectedOrder(selected,id):selected;
+   const result=fixture.selectedOrderFailure?response({detail:"Synthetic private upstream detail <unsafe>"},fixture.selectedOrderFailureStatus??503):
+    payload===undefined?response({detail:"Record not found"},404):response(payload);
+   if(fixture.holdSelectedOrder){fixture.holdSelectedOrder=false;return await new Promise(resolve=>fixture.releaseSelectedOrder=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},fixture.orderQueueFailureStatus??503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
   if(endpoint==="/orders"&&role==="farmer"&&fixture.checkoutCreated){
@@ -3490,7 +3501,84 @@ test("order read validates manager and staff store scope and farmers' own orders
  }
  const admin=await harness("admin");
  await assert.rejects(admin.action("order:201"),/unavailable/i);
- assert.ok(admin.requests.every(r=>r.endpoint!=="/orders"));
+ assert.ok(admin.requests.every(r=>!r.endpoint.startsWith("/orders")));
+});
+
+test("selected detail and action read only the requested order, never the complete queue",async()=>{
+ for(const role of ["farmer","manager","staff"]){
+  const h=await harness(role);
+  h.fixture.dashboardOrders=[order,completed,{id:999,contact:"Unrelated invalid order"}];
+  h.fixture.orderQueueFailure=true;
+  const markup=await h.action("order:201");
+  assert.match(markup,/ORD-0201/);assert.doesNotMatch(markup,/Unrelated invalid order|ORD-0202/);
+  assert.equal(h.run("state.orders.length"),1);
+  assert.equal(h.run("state.orders[0].id"),201);
+  if(role==="farmer")await h.action("order-refresh");
+  else await h.action("transition:201:handover");
+  const reads=h.requests.filter(r=>r.endpoint.startsWith("/orders"));
+  assert.deepEqual(reads.map(r=>[r.method,r.endpoint]),[["GET","/orders/201"],["GET","/orders/201"]]);
+  assert.ok(reads.every(r=>Object.keys(r.query).length===0));
+ }
+});
+
+test("selected order validates exact record identity, scope, fields and consistency; 404 stays generic",async()=>{
+ const h=await harness("manager");
+ const invalid=[
+  null,[order],{...order,id:202},{...order,store_id:99,contact:"Foreign private contact"},
+  {...order,total:order.total-1},{...order,unexpected:"Private receipt detail"},
+  Object.fromEntries(Object.entries(order).filter(([k])=>k!=="notes")),
+  {...order,updated:"2020-01-01T00:00:00Z"},
+  {...order,lines:[{...order.lines[0],order_id:202}]},
+  {...order,lines:[{...order.lines[0],returned:1}]},
+  {...order,lines:[{...order.lines[0],private:"Private receipt detail"}]}
+ ];
+ for(const record of invalid){
+  h.fixture.selectedOrder=record;
+  await assert.rejects(h.action("order:201"),/Order data unavailable/i);
+  assert.equal(h.run("state.orders"),null);
+ }
+ delete h.fixture.selectedOrder;
+ h.fixture.selectedOrderFailure=true;h.fixture.selectedOrderFailureStatus=404;
+ const missing=await h.action("order:201");
+ assert.match(missing,/Order unavailable/);assert.match(missing,/data-act="orderqueue"/);
+ assert.doesNotMatch(missing,/Synthetic private upstream detail|ORD-0201|data-act="transition:|data-act="return:/);
+ assert.equal(h.run("state.orders"),null);
+ assert.ok(h.requests.filter(r=>r.endpoint.startsWith("/orders")).every(r=>r.endpoint==="/orders/201"&&r.method==="GET"));
+});
+
+test("selected order reload with upstream failure discards previous detail and restores only verified data",async()=>{
+ const h=await harness("manager",{hash:"#/order-detail/201",bootstrapOnly:true,session:"fixture-existing"});
+ h.run("farmerBind=orderBind=managementBind=biBind=procurementBind=commonBind=()=>{}");
+ const main=()=>h.run('document.querySelector("#main").innerHTML');
+ await h.run('action("reload")');
+ assert.match(main(),/ORD-0201/);
+ h.fixture.selectedOrderFailure=true;
+ await h.run('action("reload")');
+ assert.match(main(),/data-act="reload"/);
+ assert.doesNotMatch(main(),/ORD-0201|data-act="transition:/);
+ assert.equal(h.run("state.orders"),null);
+ delete h.fixture.selectedOrderFailure;
+ await h.run('action("reload")');
+ assert.match(main(),/ORD-0201/);
+ assert.equal(h.run("state.orders[0].id"),201);
+ assert.ok(h.requests.filter(r=>r.endpoint.startsWith("/orders")).every(r=>r.endpoint==="/orders/201"&&r.method==="GET"));
+});
+
+test("late selected order cannot replace a newer selection or populate a changed session",async()=>{
+ const h=await harness("manager");
+ await h.action("order:201");
+ h.fixture.holdSelectedOrder=true;
+ const delayed=h.run("orderScreen()");
+ assert.equal(typeof h.fixture.releaseSelectedOrder,"function");
+ await h.action("order:202");h.fixture.releaseSelectedOrder();
+ assert.equal(await delayed,null);
+ assert.equal(h.run("state.orders[0].id"),202);
+ h.fixture.holdSelectedOrder=true;
+ const previousSession=h.run("orderScreen()");
+ h.run("user={...user};state={}");
+ h.fixture.releaseSelectedOrder();
+ assert.equal(await previousSession,null);
+ assert.equal(h.run("state.orders"),undefined);
 });
 
 test("farmer history requests bounded verified pages, clamps refresh and intersects server filters",async()=>{

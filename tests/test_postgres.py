@@ -1667,6 +1667,45 @@ class PostgresIntegration(unittest.TestCase):
                           "?start=2026-11-27&end=2026-11-26"):
                     self.assertEqual(client.get(history_path+q,headers=farmer_headers).status_code,422)
                 self.assertEqual(client.get("/api/v1/orders",headers=farmer_headers).json(),legacy)
+                # Selected-order read works with the same restricted runtime
+                # role. Own cross-store history remains permitted to a farmer;
+                # managers/staff are store-scoped, and admin has no detail grant.
+                main_order=next(o for o in legacy if o["store_id"]==store and o["notes"]=="CI isolated history fixture")
+                neighbor_order=next(o for o in legacy if o["store_id"]==foreign_store and o["notes"]=="CI isolated history fixture")
+                with transaction(app.DB) as db:
+                    foreign_order=app.one(db,"SELECT * FROM orders WHERE farmer_id=? AND store_id=?",(foreign_uid,store))
+                    foreign_order["lines"]=app.rows(db,"SELECT * FROM order_lines WHERE order_id=?",(foreign_order["id"],))
+                    detail_snapshot={
+                        t:app.rows(db,f"SELECT * FROM {t} ORDER BY id") for t in ("orders","order_lines","audit")}
+                    detail_idempotency=app.rows(db,"SELECT * FROM idempotency ORDER BY user_id,operation,key")
+                selected_path="/api/v1/orders/"
+                for h,o in ((farmer_headers,main_order),(farmer_headers,neighbor_order),
+                            (manager_headers,main_order),(sh,main_order),(manager_headers,foreign_order),
+                            (mh2,neighbor_order)):
+                    response=client.get(selected_path+str(o["id"]),headers=h)
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    self.assertEqual(response.json(),o)
+                for h,o in ((farmer_headers,foreign_order),(manager_headers,neighbor_order),
+                            (sh,neighbor_order),(mh2,main_order),(mh2,foreign_order)):
+                    response=client.get(selected_path+str(o["id"]),headers=h)
+                    missing=client.get(selected_path+"2147483647",headers=h)
+                    self.assertEqual(response.status_code,404,response.text)
+                    self.assertEqual(missing.status_code,404,missing.text)
+                    self.assertEqual(response.json(),missing.json())
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                target=selected_path+str(main_order["id"])
+                self.assertEqual(client.get(target,headers=ah).status_code,403)
+                self.assertEqual(client.get(target,headers=fh).status_code,401)
+                self.assertEqual(client.get(target).status_code,401)
+                for ref in ("0","-1","01","1.0","1e0","2147483648","999999999999999999","bad"):
+                    self.assertEqual(client.get(selected_path+ref,headers=farmer_headers).status_code,422,ref)
+                for q in ("?farmer_id=1","?store_id=1","?id=1&id=2","?extra="):
+                    self.assertEqual(client.get(target+q,headers=farmer_headers).status_code,422,q)
+                with transaction(app.DB) as db:
+                    for t,data in detail_snapshot.items():
+                        self.assertEqual(app.rows(db,f"SELECT * FROM {t} ORDER BY id"),data)
+                    self.assertEqual(app.rows(db,"SELECT * FROM idempotency ORDER BY user_id,operation,key"),detail_idempotency)
 
 
 
