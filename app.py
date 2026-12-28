@@ -608,66 +608,103 @@ ORDER_HISTORY_STATUSES=("Submitted","Confirmed","Ready","Completed","Cancelled")
 ORDER_HISTORY_FILTERS=("status","search","start","end","fulfillment","payment")
 ORDER_HISTORY_PAGE_SIZE=10
 
-@app.get("/api/v1/orders/history")
-def farmer_order_history(request:Request,u=Depends(auth)):
-    require(u,"farmer")
+def order_page_filters(request,label):
     params=request.query_params
     if any(k not in (*ORDER_HISTORY_FILTERS,"page") or len(params.getlist(k))!=1 for k in params):
-        fail(422,"Invalid order history filters")
+        fail(422,f"Invalid order {label} filters")
     f={k:params.get(k,"All" if k=="status" else "") for k in ORDER_HISTORY_FILTERS}
     if (f["status"] not in ("All",*ORDER_HISTORY_STATUSES) or
         f["fulfillment"] not in ("","Pickup","Delivery") or
         f["payment"] not in ("","Paid","Unpaid")):
-        fail(422,"Invalid order history filter")
+        fail(422,f"Invalid order {label} filter")
     if len(f["search"])>200 or any(ord(ch)<32 or ord(ch)==127 for ch in f["search"]):
-        fail(422,"Invalid order history search")
+        fail(422,f"Invalid order {label} search")
     f["search"]=f["search"].strip()
     for key in ("start","end"):
         if f[key]:
             try: parse_date(f[key])
-            except ValueError: fail(422,"Invalid order history date")
+            except ValueError: fail(422,f"Invalid order {label} date")
     if f["start"] and f["end"] and f["start"]>f["end"]:
-        fail(422,"Invalid order history date range")
-    requested=audit_positive(params.get("page","1"),"page")
-    with authorized_db(u) as c:
-        # Counts are global to this farmer; the matching count and selected
-        # records share the same read-only transaction as authorization.
-        counts={s:0 for s in ("All",*ORDER_HISTORY_STATUSES)}
-        for row in rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE farmer_id=? GROUP BY status",(u["id"],)):
-            if row["status"] not in ORDER_HISTORY_STATUSES: fail(409,"Invalid order history status")
-            counts[row["status"]]=int(row["count"])
-        counts["All"]=sum(counts.values())
-        terms=["o.farmer_id=?"]; args=[u["id"]]
-        for key,col in (("status","status"),("fulfillment","fulfillment"),("payment","payment_status")):
-            if f[key] and f[key]!="All": terms.append(f"o.{col}=?"); args.append(f[key])
-        if f["start"] or f["end"]:
-            # Existing storage records ISO-8601 timestamps as text. Use the
-            # Philippine local calendar day, including the UTC+08 boundary.
-            day=("CAST(CAST(o.created AS timestamptz) AT TIME ZONE 'Asia/Manila' AS DATE)"
-                 if backend()=="supabase" else "date(o.created,'+8 hours')")
-            bound="CAST(? AS DATE)" if backend()=="supabase" else "?"
-            for key,op in (("start",">="),("end","<=")):
-                if f[key]: terms.append(f"{day}{op}{bound}"); args.append(f[key])
-        if f["search"]:
-            # Literal field-wise search; no contact/address or current catalog
-            # joins. Historical item names and SKUs come from order snapshots.
-            pattern="%"+f["search"].replace("!","!!").replace("%","!%").replace("_","!_")+"%"
-            oid="CAST(o.id AS TEXT)"
-            ref=f"('ORD-' || CASE WHEN LENGTH({oid})<4 THEN SUBSTR('0000',1,4-LENGTH({oid})) || {oid} ELSE {oid} END)"
-            terms.append(f"""(LOWER({ref}) LIKE LOWER(?) ESCAPE '!'
-                OR {oid} LIKE ? ESCAPE '!' OR CAST(o.store_id AS TEXT) LIKE ? ESCAPE '!'
-                OR EXISTS(SELECT 1 FROM order_lines ol WHERE ol.order_id=o.id AND
-                    (LOWER(ol.name) LIKE LOWER(?) ESCAPE '!' OR LOWER(ol.sku) LIKE LOWER(?) ESCAPE '!')))""")
-            args.extend([pattern]*5)
-        where=" AND ".join(terms)
-        count=int(one(c,f"SELECT COUNT(*) AS count FROM orders o WHERE {where}",tuple(args))["count"])
-        page=min(requested,max(1,(count+ORDER_HISTORY_PAGE_SIZE-1)//ORDER_HISTORY_PAGE_SIZE))
-        ids=rows(c,f"SELECT o.id FROM orders o WHERE {where} ORDER BY o.id DESC LIMIT ? OFFSET ?",
-            tuple(args)+(ORDER_HISTORY_PAGE_SIZE,(page-1)*ORDER_HISTORY_PAGE_SIZE))
-        return {"farmer_id":u["id"],"total":counts["All"],"counts":counts,"count":count,"page":page,
-                "page_size":ORDER_HISTORY_PAGE_SIZE,"filters":f,"items":[order(c,x["id"],u) for x in ids]}
+        fail(422,f"Invalid order {label} date range")
+    return f,audit_positive(params.get("page","1"),"page")
 
-# Keep the static /orders/history route above the selected-record route.
+def order_page_day(column):
+    # Only developer-selected timestamp columns may enter SQL. Dates are
+    # stored as ISO-8601 text; both engines compare the Philippine local day.
+    assert column in ("o.created","o.completed_at")
+    return (f"CAST(CAST({column} AS timestamptz) AT TIME ZONE 'Asia/Manila' AS DATE)"
+            if backend()=="supabase" else f"date({column},'+8 hours')")
+
+def order_page_projection(c,u,f,requested,store_queue=False):
+    scope="store_id" if store_queue else "farmer_id"
+    scope_id=store(u) if store_queue else u["id"]
+    label="queue" if store_queue else "history"
+    # Global counts and the filtered page share the already-authorized
+    # read-only transaction. No client-supplied scope or sort expression.
+    counts={s:0 for s in ("All",*ORDER_HISTORY_STATUSES)}
+    for row in rows(c,f"SELECT status,COUNT(*) AS count FROM orders WHERE {scope}=? GROUP BY status",(scope_id,)):
+        if row["status"] not in ORDER_HISTORY_STATUSES: fail(409,f"Invalid order {label} status")
+        counts[row["status"]]=int(row["count"])
+    counts["All"]=sum(counts.values())
+    terms=[f"o.{scope}=?"]; args=[scope_id]
+    for key,col in (("status","status"),("fulfillment","fulfillment"),("payment","payment_status")):
+        if f[key] and f[key]!="All": terms.append(f"o.{col}=?"); args.append(f[key])
+    bound="CAST(? AS DATE)" if backend()=="supabase" else "?"
+    if f["start"] or f["end"]:
+        day=order_page_day("o.created")
+        for key,op in (("start",">="),("end","<=")):
+            if f[key]: terms.append(f"{day}{op}{bound}"); args.append(f[key])
+    if f["search"]:
+        # Literal field-wise matching only. Store staff already have scoped
+        # contact access; farmer history must not search contact or address.
+        # Both search historical order-line name/SKU, not current catalog.
+        pattern="%"+f["search"].replace("!","!!").replace("%","!%").replace("_","!_")+"%"
+        oid="CAST(o.id AS TEXT)"
+        ref=f"('ORD-' || CASE WHEN LENGTH({oid})<4 THEN SUBSTR('0000',1,4-LENGTH({oid})) || {oid} ELSE {oid} END)"
+        fields=[f"LOWER({ref}) LIKE LOWER(?) ESCAPE '!'",f"{oid} LIKE ? ESCAPE '!'",
+                "CAST(o.store_id AS TEXT) LIKE ? ESCAPE '!'"]
+        if store_queue:
+            fields.extend(("CAST(o.farmer_id AS TEXT) LIKE ? ESCAPE '!'","LOWER(o.contact) LIKE LOWER(?) ESCAPE '!'"))
+        field_count=len(fields)+2
+        fields.append("""EXISTS(SELECT 1 FROM order_lines ol WHERE ol.order_id=o.id AND
+            (LOWER(ol.name) LIKE LOWER(?) ESCAPE '!' OR LOWER(ol.sku) LIKE LOWER(?) ESCAPE '!'))""")
+        terms.append("("+ " OR ".join(fields)+")")
+        args.extend([pattern]*field_count)
+    where=" AND ".join(terms)
+    count=int(one(c,f"SELECT COUNT(*) AS count FROM orders o WHERE {where}",tuple(args))["count"])
+    page=min(requested,max(1,(count+ORDER_HISTORY_PAGE_SIZE-1)//ORDER_HISTORY_PAGE_SIZE))
+    ordering=("CASE o.status WHEN 'Submitted' THEN 1 WHEN 'Confirmed' THEN 2 WHEN 'Ready' THEN 3 "
+              "WHEN 'Completed' THEN 4 WHEN 'Cancelled' THEN 5 END, o.id DESC" if store_queue else "o.id DESC")
+    ids=rows(c,f"SELECT o.id FROM orders o WHERE {where} ORDER BY {ordering} LIMIT ? OFFSET ?",
+        tuple(args)+(ORDER_HISTORY_PAGE_SIZE,(page-1)*ORDER_HISTORY_PAGE_SIZE))
+    result={scope:scope_id,"total":counts["All"],"counts":counts,"count":count,"page":page,
+            "page_size":ORDER_HISTORY_PAGE_SIZE,"filters":f,"items":[order(c,x["id"],u) for x in ids]}
+    if store_queue:
+        # One PHT day captured for both the count and the response. This is
+        # recorded handover, not dispatch/driver/delivery-confirmation data.
+        today=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
+        completed=order_page_day("o.completed_at")
+        delivery=one(c,f"""SELECT COUNT(CASE WHEN o.status='Ready' THEN 1 END) AS ready,
+            COUNT(CASE WHEN o.status='Completed' AND {completed}={bound} THEN 1 END) AS completed_today
+            FROM orders o WHERE o.store_id=? AND o.fulfillment='Delivery'""",(today,scope_id))
+        result["delivery"]={"ready":int(delivery["ready"]),"completed_today":int(delivery["completed_today"]),"day":today}
+    return result
+
+@app.get("/api/v1/orders/history")
+def farmer_order_history(request:Request,u=Depends(auth)):
+    require(u,"farmer")
+    f,requested=order_page_filters(request,"history")
+    with authorized_db(u) as c:
+        return order_page_projection(c,u,f,requested)
+
+@app.get("/api/v1/orders/queue")
+def store_order_queue(request:Request,u=Depends(auth)):
+    require(u,"manager","staff")
+    f,requested=order_page_filters(request,"queue")
+    with authorized_db(u) as c:
+        return order_page_projection(c,u,f,requested,store_queue=True)
+
+# Keep both static order-page routes above the selected-record route.
 @app.get("/api/v1/orders/{id}")
 def order_detail(id:str,request:Request,u=Depends(auth)):
     require(u,"farmer","manager","staff")
