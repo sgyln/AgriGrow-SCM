@@ -459,6 +459,17 @@ Local evidence: 27 purchasing tests (21 existing + 5 attached-schema SQLite sour
 
 Next: verify paired CI; rehearse transactional multi-line draft and all-line approval semantics with disposable data and no expanded grants; define migration/cutover and workflow idempotency before runtime API/UI. The one-shot grouping is not synchronized with later v1 purchases. Multi-line writes/UI, draft editing, lot/expiry allocation policies, restricted Supabase staging, representative UAT, visual/design acceptance, performance/continuity, hardening and release remain open.
 
+
+### 2026-12-29 — S13 disposable atomic multi-line draft creation (FR-04 / AT-04)
+
+Prior detail-loader head f12ae39797c45692ac8d9fdd96610d0a86c22a5d passed GitHub Actions run 52383322108 / job 162029153440: local regression, restricted disposable PostgreSQL integration and all real Chromium checks completed successfully.
+
+Added `create_preview_purchase_draft` in purchasing_v2.py, an owner-connection rehearsal only in explicitly guarded loopback agrigrow_ci, no application route or grants. Reuses the existing advisory write lock and active manager/store/session revalidation inside one write transaction. Strict canonical payload validates 1–50 ordered unique listings (conservative preview limit), positive bounded quantities, scoped active supplier/listings, real ETA and exact centavo arithmetic. One header, all authoritative pos lines and memberships, one audit event and a durable actor/key/payload correlation record commit atomically. Staff/other roles and foreign sources are denied. No inventory/receipt/ledger mutation. Same-key recovery reconciles the current authorized immutable group against the normalized payload and stored acknowledgement; changed input or corrupt cache rejects, and historical creation state is not confused with current status. Legacy single-line routes, reports, schema and permissions are unchanged; no live Supabase data touched.
+
+Local QA: all 33 purchasing tests passed (6 new normalization/shape/bounds/ack/guard tests); 88 executed Python tests passed (141 discovered, 53 opt-in skips) including 309/309 Node cases. Python compile passed; independent review found no blocking concerns. PostgreSQL test expanded to cover committed synthetic two-line draft, same-key concurrent independent connections, staff readback/redaction, exact replay after synthetic status advance/deactivation, corrupt cache, cross-scope/role/source/guard and restricted runtime denials, injected second-line constraint rollback, and row-for-row cleanup. New real PostgreSQL test awaits CI; no disposable database configured locally. Existing production v1 remains the only operational purchase workflow, not a completed S13 multi-line UI.
+
+Next: verify paired CI, then isolate all-line approval and per-line receiving, confirm cutover/backfill/rollback and explicit runtime access before enabling v2 UI. Draft edit and lot/expiry allocation/policy, restricted Supabase staging and data verification, representative UAT, visual/design acceptance, performance/continuity, security hardening and release gates remain open.
+
 ## Release gates (all must pass)
 
 | Gate | Pass condition | Evidence at this increment |

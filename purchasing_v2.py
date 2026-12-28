@@ -1,13 +1,15 @@
-"""Pre-activation v2 purchase-order read projection.
+"""Pre-activation v2 purchase-order projection and disposable CI rehearsal.
 
 The pure projection consumes complete, consistently read, already-authorized
-database records. The isolated CI loader below rehearses the consistent read
-and session check using an explicitly supplied disposable PostgreSQL connection.
-Neither opens a connection, writes, changes privileges, or exposes an API.
-No runtime use of the disposable preview schema is authorized here.
+database records. The isolated read and draft helpers below use an explicitly
+supplied disposable PostgreSQL connection; neither opens a connection,
+changes privileges or exposes an API. The draft helper writes synthetic
+records only in the dedicated CI database. No runtime activation is authorized.
 """
 import datetime as dt
 import re
+import json
+from contextlib import contextmanager
 from collections.abc import Mapping
 
 MAX_FIELD = 2_147_483_647  # Existing API integer bound.
@@ -292,19 +294,19 @@ def _load_purchase_snapshot(cur, role, store_id, header_id):
         listings=listings, receipts=receipts, movements=movements)
 
 
-def load_preview_purchase_order(conn, *, session_digest, user_id, role, store_id, header_id):
-    """Owner-only disposable CI rehearsal; not an application/API entry point.
+MAX_DRAFT_LINES = 50  # Conservative preview limit, subject to staging load review.
+DRAFT_OPERATION = "po-v2-create-preview"
 
-    Uses an existing explicitly supplied idle, autocommit PostgreSQL connection.
-    Owns a repeatable-read, read-only transaction including the fresh session
-    check. Does not connect, write, grant permissions or fall back to v1.
-    """
+
+@contextmanager
+def _preview_transaction(conn, *, session_digest, user_id, role, store_id, write=False):
+    """Own a guarded transaction; no connection opening or permission changes."""
     import os
     _check(os.environ.get("AGRIGROW_ENV") == "ci" and not os.environ.get("VERCEL"))
     _check(type(role) is str and role in ("manager", "staff"))
+    _check(not write or role == "manager")
     _int(user_id)
     _int(store_id)
-    _int(header_id)
     _check(type(session_digest) is str and
            re.fullmatch(r"[a-f0-9]{64}", session_digest) is not None)
 
@@ -313,16 +315,15 @@ def load_preview_purchase_order(conn, *, session_digest, user_id, role, store_id
     from psycopg.rows import dict_row
     from fastapi import HTTPException
     from app import session_user
+    from database import WRITE_LOCK
 
-    _check(isinstance(conn, psycopg.Connection) and conn.autocommit and
-           not conn.closed and conn.info.host in ("127.0.0.1", "localhost") and
+    _check(isinstance(conn, psycopg.Connection) and not conn.closed and
+           conn.autocommit and conn.info.host in ("127.0.0.1", "localhost") and
            conn.info.hostaddr in ("127.0.0.1", "::1") and
            conn.info.dbname == "agrigrow_ci" and
            conn.info.transaction_status == TransactionStatus.IDLE)
 
     class SessionCursor:
-        # Reuse the application's existing session validation in this same
-        # transaction, including active store, account and expiry checks.
         def __init__(self, cursor):
             self.cursor = cursor
 
@@ -332,17 +333,130 @@ def load_preview_purchase_order(conn, *, session_digest, user_id, role, store_id
     try:
         with conn.transaction():
             with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                if write:
+                    # Match the existing serialized writer's isolation and lock
+                    # order. Recheck session only after acquiring the lock.
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE")
+                else:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 cur.execute("SET LOCAL search_path TO agrigrow, pg_catalog, pg_temp")
                 cur.execute("SET LOCAL statement_timeout TO '15s'")
-                # Verify the actual database; PostgreSQL in a CI service
-                # container may report a non-loopback *server* address.
                 scope = cur.execute("SELECT current_database() AS db").fetchone()
                 _check(scope["db"] == "agrigrow_ci")
-                current = session_user(SessionCursor(cur), session_digest)
+                if write:
+                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (WRITE_LOCK,))
+                adapter = SessionCursor(cur)
+                current = session_user(adapter, session_digest)
                 _check((current["id"], current["role"], current["store_id"]) ==
                        (user_id, role, store_id))
-                return _load_purchase_snapshot(cur, role, store_id, header_id)
-    except (psycopg.Error, HTTPException):
-        # Do not expose driver details, tokens, record data or role differences.
+                yield cur, adapter, current
+    except (psycopg.Error, HTTPException, json.JSONDecodeError):
         raise ProjectionError("Purchase order snapshot unavailable or inconsistent") from None
+
+
+def load_preview_purchase_order(conn, *, session_digest, user_id, role, store_id, header_id):
+    """Owner-only disposable CI read rehearsal; not an application/API entry point."""
+    _int(header_id)
+    with _preview_transaction(conn, session_digest=session_digest, user_id=user_id,
+                              role=role, store_id=store_id) as (cur, _, _):
+        return _load_purchase_snapshot(cur, role, store_id, header_id)
+
+
+def _normalize_preview_draft(payload, store_id):
+    """Validate strict draft fields and exact centavo arithmetic before I/O.
+
+    The input list order defines line numbers and is part of idempotency.
+    Never trust a client tenant, status, header/line ID, total or timestamp.
+    """
+    store_id = _int(store_id)
+    _check(type(payload) is dict and set(payload) == {"supplier_id", "eta", "lines"})
+    supplier_id = _int(payload["supplier_id"])
+    eta = _date(payload["eta"])
+    _check(type(payload["lines"]) is list and 1 <= len(payload["lines"]) <= MAX_DRAFT_LINES)
+    lines, seen, total = [], set(), 0
+    for item in payload["lines"]:
+        _check(type(item) is dict and set(item) == {"listing_id", "qty", "cost"})
+        listing_id = _int(item["listing_id"])
+        _check(listing_id not in seen)
+        seen.add(listing_id)
+        qty, cost = _int(item["qty"]), _int(item["cost"], 0)
+        total = _int(total + _int(qty * cost, 0, MAX_SAFE), 0, MAX_SAFE)
+        lines.append({"listing_id": listing_id, "qty": qty, "cost": cost})
+    return {"store_id": store_id, "supplier_id": supplier_id, "eta": eta, "lines": lines}
+
+
+def _draft_ack(snapshot):
+    """Allowlisted immutable creation acknowledgement from a verified projection.
+
+    A retry may occur after a later status change; created_state is historical,
+    not the current status. Current names and receipt details are not cached.
+    """
+    _check(snapshot["legacy_po_id"] is None)
+    lines = snapshot["lines"]
+    _check(1 <= len(lines) <= MAX_DRAFT_LINES and
+           snapshot["line_count"] == len(lines))
+    _check([line["line_no"] for line in lines] == list(range(1, len(lines) + 1)))
+    return {
+        **{k: snapshot[k] for k in ("id", "store_id", "supplier_id", "eta", "created",
+                                    "legacy_po_id", "line_count", "ordered_cost")},
+        "created_state": "Draft",
+        "lines": [{k: line[k] for k in ("id", "line_no", "listing_id", "qty", "cost")}
+                  for line in lines],
+    }
+
+
+def create_preview_purchase_draft(conn, *, session_digest, user_id, role, store_id,
+                                  key, payload):
+    """Atomically create a grouped draft only in disposable CI; no runtime route."""
+    _check(type(key) is str and bool(key.strip()) and len(key) <= 150)
+    normalized = _normalize_preview_draft(payload, store_id)
+    with _preview_transaction(conn, session_digest=session_digest, user_id=user_id,
+                              role=role, store_id=store_id, write=True) as (cur, adapter, user):
+        from app import once, audit, now
+
+        def create():
+            # Validate every source before inserting anything. Source changes
+            # and application mutations share the existing writer lock.
+            supplier_id, eta = normalized["supplier_id"], normalized["eta"]
+            _check(cur.execute("""SELECT id FROM agrigrow.suppliers
+                WHERE id=%s AND store_id=%s AND active=1""",
+                (supplier_id, store_id)).fetchone() is not None)
+            for line in normalized["lines"]:
+                _check(cur.execute("""SELECT id FROM agrigrow.listings
+                    WHERE id=%s AND store_id=%s AND active=1""",
+                    (line["listing_id"], store_id)).fetchone() is not None)
+            created = now()
+            header_id = _int(cur.execute("""INSERT INTO agrigrow.po_headers_v2
+                (store_id,supplier_id,eta,created) VALUES(%s,%s,%s,%s)
+                RETURNING id""", (store_id, supplier_id, eta, created)).fetchone()["id"])
+            for line_no, line in enumerate(normalized["lines"], 1):
+                po_id = _int(cur.execute("""INSERT INTO agrigrow.pos
+                    (store_id,supplier_id,listing_id,qty,cost,eta,created)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (store_id, supplier_id, line["listing_id"], line["qty"],
+                     line["cost"], eta, created)).fetchone()["id"])
+                cur.execute("""INSERT INTO agrigrow.po_header_lines_v2
+                    (header_id,po_id,store_id,supplier_id,listing_id,line_no)
+                    VALUES(%s,%s,%s,%s,%s,%s)""",
+                    (header_id, po_id, store_id, supplier_id, line["listing_id"], line_no))
+            detail = _load_purchase_snapshot(cur, "manager", store_id, header_id)
+            _check(detail["status"] == "Draft")
+            ack = _draft_ack(detail)
+            audit(adapter, user, store_id, "PO V2 Preview", header_id, "Drafted")
+            return ack
+
+        # Existing durable actor/operation/key correlation, but namespace,
+        # normalized fingerprint and minimal acknowledgement are v2-specific.
+        result = once(adapter, user, DRAFT_OPERATION, key, normalized, create)
+        _check(type(result) is dict)
+        current = _draft_ack(_load_purchase_snapshot(
+            cur, "manager", store_id, _int(result.get("id"))))
+        # Reconcile stored acknowledgement against current immutable identity
+        # and the requested draft (including every line and its position).
+        expected = {k: current[k] for k in ("store_id", "supplier_id", "eta")}
+        expected["lines"] = [{k: line[k] for k in ("listing_id", "qty", "cost")}
+                             for line in current["lines"]]
+        _check(expected == normalized)
+        _check(json.dumps(result, sort_keys=True, separators=(",", ":")) ==
+               json.dumps(current, sort_keys=True, separators=(",", ":")))
+        return current
