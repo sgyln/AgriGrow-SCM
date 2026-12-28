@@ -140,7 +140,7 @@ function orderUIProgress(a,b){
 const orderUITrim=v=>v.replace(/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,"");
 const orderUIReasonValid=v=>typeof v==="string"&&v.length<=500&&!!orderUITrim(v);
 function orderUIRequestValid(r){
- if(!r||!orderUIValid([r.before])||!orderUIConsistent(r.before)||r.orderId!==r.before.id||!orderUIAllowed(r.before,r.operation,r.lineId)||!r.payload||typeof r.key!=="string"||!r.key)return false;
+ if(!r||!orderUISelectedValid(r.before,r.orderId)||!orderUIAllowed(r.before,r.operation,r.lineId)||!r.payload||typeof r.key!=="string"||!r.key)return false;
  if(r.operation!=="return"&&r.lineId!=null)return false;
  const p=r.payload,keys=(...expected)=>Object.keys(p).length===expected.length&&expected.every(k=>Object.hasOwn(p,k));
  if(r.operation==="cancel")return keys("reason")&&orderUIReasonValid(p.reason);
@@ -153,7 +153,7 @@ function orderUIRequestValid(r){
  return ["confirm","prepare"].includes(r.operation)&&keys();
 }
 function orderUIAcknowledged(ack,r){
- if(!orderUIRequestValid(r)||!orderUIProgress(ack,r.before))return false;
+ if(!orderUIRequestValid(r)||!orderUISelectedValid(ack,r.orderId)||!orderUIProgress(ack,r.before))return false;
  const target={confirm:"Confirmed",prepare:"Ready",handover:"Completed",cancel:"Cancelled",return:"Completed"}[r.operation];
  if(target&&ack.status!==target)return false;
  if(r.operation==="handover"&&(ack.notes!==r.payload.notes||Date.parse(ack.completed_at)<Date.parse(r.before.updated)||ack.lines.some(l=>l.returned!==0)))return false;
@@ -167,9 +167,8 @@ function orderUIAcknowledged(ack,r){
  }
  return true;
 }
-function orderUIVerified(ack,rows,r){
- if(!orderUIAcknowledged(ack,r)||!orderUIValid(rows))return false;
- const fresh=rows.find(o=>o.id===r.orderId);
+function orderUIVerified(ack,fresh,r){
+ if(!orderUIAcknowledged(ack,r)||!orderUISelectedValid(fresh,r.orderId))return false;
  return orderUIProgress(fresh,ack)&&(r.operation!=="payment"||fresh.payment_status==="Paid");
 }
 const orderUIMoney=price=>{
@@ -556,7 +555,7 @@ async function orderScreen() {
   if(!current())return null;
   if(!orderUISelectedValid(o,id))throw Error("Order data unavailable. Refresh to load valid scoped order details.");
   // The selected record is a fresh operation baseline. The independent
-  // post-write proof below still reads the complete authorized list.
+  // post-write proof below reads the same scoped resource again.
   state.orders=[o];
   return requestedPage==="Order detail"?orderUIDetail(o):orderUIActionScreen(o,operation,lineId);
 }
@@ -700,8 +699,8 @@ function orderBind() {
   if (!form) return;
   const view=orderUIState(),operation=view.action,orderId=view.orderId,lineId=view.lineId;
   const before=Array.isArray(state.orders)?state.orders.find(x=>x.id===orderId):null;
-  const boundRender=renderId,boundUser=user,boundState=state;
-  const sameSession=()=>user===boundUser&&state===boundState&&state.orderWorkspace===view;
+  const boundRender=renderId,boundUser=user,boundToken=token,boundState=state;
+  const sameSession=()=>user===boundUser&&token===boundToken&&state===boundState&&state.orderWorkspace===view;
   const formCurrent=()=>sameSession()&&form.isConnected&&page==="Order action"&&renderId===boundRender&&view.orderId===orderId&&view.action===operation&&view.lineId===lineId&&Array.isArray(state.orders)&&state.orders.find(x=>x.id===orderId)===before;
   // Pending payloads are immutable and recovery uses a separate read-only form.
   const preview = form.querySelector("#ou-return-preview");
@@ -771,10 +770,13 @@ function orderBind() {
     }
     if(!sameSession())return;
     if(!orderUIAcknowledged(ack,request)){await uncertain();return;}
-    let rows;
-    try{rows=await api("/orders");}catch{await uncertain();return;}
+    // Independently corroborate the acknowledgement against only the selected
+    // order. A missing, malformed or contradictory response never clears the
+    // original attempt or falls back to the complete order collection.
+    let fresh;
+    try{fresh=await api("/orders/"+orderId);}catch{await uncertain();return;}
     if(!sameSession())return;
-    if(!orderUIVerified(ack,rows,request)){await uncertain();return;}
+    if(!orderUIVerified(ack,fresh,request)){await uncertain();return;}
     delete view.pending[pendingKey];
     toast(orderUIActions[operation]+" · acknowledged");await refresh();
   });

@@ -267,7 +267,7 @@ function farmerCheckoutPayloadValid(p,items){
  return items.every((x,i)=>p.lines[i]?.listing_id===x.id&&p.lines[i].quantity===x.qty&&p.lines[i].expected_unit_price===x.price);
 }
 function farmerConfirmationValid(result,payload,items){
- if(!farmerCheckoutPayloadValid(payload,items)||!orderUIValid([result])||!orderUIConsistent(result)||
+ if(!farmerCheckoutPayloadValid(payload,items)||!orderUISelectedValid(result,result?.id)||
  result.status!=="Submitted"||result.payment_status!=="Unpaid"||result.notes!==""||
  result.store_id!==payload.store_id||result.fulfillment!==payload.fulfillment||result.payment_method!==payload.payment_method||
  result.contact!==farmerServerText(payload.contact)||result.address!==farmerServerText(payload.address)||result.lines.length!==payload.lines.length)return false;
@@ -306,11 +306,11 @@ async function farmerSubmitCheckout(ev,ctx){
   // A valid replay acknowledgement pins the original identity and exact body,
   // even if the following scoped read fails. No private fields are persisted.
   attempt.ack=result;attempt.restored=false;
-  const rows=await api("/orders");
+  // Re-read exactly the acknowledged order using the separately authorized
+  // selected-order endpoint. Any failure leaves the original checkout pending.
+  fresh=await api("/orders/"+result.id);
   if(!sameAttempt())return;
-  if(!orderUIValid(rows))throw Error("Order history could not be verified.");
-  fresh=rows.find(o=>o.id===result.id);
-  if(!fresh||!orderUIProgress(fresh,result))throw Error("The latest order could not be matched to the submission.");
+  if(!orderUISelectedValid(fresh,result.id)||!orderUIProgress(fresh,result))throw Error("The latest order could not be matched to the submission.");
  }catch(err){
   if(!sameAttempt())return;
   attempt.inFlight=false;
