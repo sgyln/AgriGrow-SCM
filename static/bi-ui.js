@@ -205,80 +205,109 @@ async function biSalesDetail(date){
   if(biSalesDetailCurrent(view))panel.focus();
  }
 }
-// Order-status drill-through uses live pages of order references, not private
-// customer/line/payment data. Each page's current count must match the report.
-const biOrderDetailPageSize=25;
-function biOrderDetailCurrent(v){
- const record=state.report?.orders?.find(x=>x.status===v.status);
- return user?.role==="manager"&&state.biOrderDetailRequest===v&&biScopedExportReady("orders",v.report)&&
-  biReportIdentityCurrent(v)&&v.version===renderId&&v.sectionVersion===state.biSectionVersion&&
-  biSameFilters(v.filters,state.filters)&&record?.count===v.count;
+// Status drill-through uses live pages, never private customer/supplier data.
+// A fresh aggregate count (and procurement quantities) must match the report.
+const biStatusDetailPageSize=25;
+const biStatusDetailConfig={
+ orders:{key:"orders",panel:"#biOrderDetail",prefix:"bi-order",endpoint:"order-detail",noun:"order",plural:"orders",heading:"Order references",tab:"Orders"},
+ purchasing:{key:"procurement",panel:"#biPurchaseDetail",prefix:"bi-purchase",endpoint:"procurement-detail",noun:"purchase order",plural:"purchase orders",heading:"Purchase order references",tab:"Purchasing"}
+};
+function biStatusDetailRecord(v){
+ return state.report?.[v.config.key]?.find(x=>x.status===v.status);
 }
-function biOrderDetailValid(p,v){
+function biStatusDetailCurrent(v){
+ const record=biStatusDetailRecord(v);
+ return user?.role==="manager"&&state.biStatusDetailRequest===v&&biScopedExportReady(v.section,v.report)&&
+  biReportIdentityCurrent(v)&&v.version===renderId&&v.sectionVersion===state.biSectionVersion&&
+  biSameFilters(v.filters,state.filters)&&record?.count===v.count&&
+  (v.section!=="purchasing"||record?.ordered===v.ordered&&record?.received===v.received);
+}
+function biStatusDetailValid(p,v){
  const exact=(x,keys)=>!!x&&typeof x==="object"&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
  const id=n=>Number.isSafeInteger(n)&&n>0;
  const day=d=>typeof d==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(d)&&Number.isFinite(Date.parse(d))&&new Date(d+"T00:00:00Z").toISOString().slice(0,10)===d;
- if(!exact(p,["start","end","category","status","store_id","count","limit","before_id","items","next_before_id"])||
+ const purchase=v.section==="purchasing",extra=purchase?["ordered","received"]:[];
+ if(!exact(p,["start","end","category","status","store_id","count","limit","before_id","items","next_before_id",...extra])||
   p.start!==v.filters.start||p.end!==v.filters.end||p.category!==v.filters.category||p.status!==v.status||p.store_id!==v.store||
-  p.count!==v.count||p.limit!==biOrderDetailPageSize||p.before_id!==v.before||!Array.isArray(p.items)||
-  p.items.length>Math.min(p.limit,p.count)||(v.before===null&&p.items.length!==Math.min(p.limit,p.count)))return false;
- let last=v.before??Infinity;
+  p.count!==v.count||p.limit!==biStatusDetailPageSize||p.before_id!==v.before||!Array.isArray(p.items)||
+  p.items.length>Math.min(p.limit,p.count)||(v.before===null&&p.items.length!==Math.min(p.limit,p.count))||
+  purchase&&(p.ordered!==v.ordered||p.received!==v.received))return false;
+ let last=v.before??Infinity,ordered=0n,received=0n;
  for(const x of p.items){
-  if(!exact(x,["id","store_id","status","date"])||!id(x.id)||x.id>=last||x.store_id!==v.store||x.status!==v.status||
-   !day(x.date)||x.date<v.filters.start||x.date>v.filters.end)return false;
+  if(!exact(x,["id","store_id","status","date",...(purchase?["listing_id","sku","unit","category",...extra]:[])])||
+   !id(x.id)||x.id>=last||x.store_id!==v.store||x.status!==v.status||!day(x.date)||x.date<v.filters.start||x.date>v.filters.end)return false;
+  if(purchase){
+   if(!id(x.listing_id)||!["sku","unit","category"].every(k=>typeof x[k]==="string"&&x[k].trim())||
+    v.filters.category&&x.category!==v.filters.category||!id(x.ordered)||!Number.isSafeInteger(x.received)||x.received<0||x.received>x.ordered||
+    (x.status==="Received"?x.received!==x.ordered:x.received===x.ordered))return false;
+   ordered+=BigInt(x.ordered);received+=BigInt(x.received);
+  }
   last=x.id;
  }
+ if(purchase&&(ordered>BigInt(v.ordered)||received>BigInt(v.received)||
+  ordered-received>BigInt(v.ordered-v.received)||
+  v.before===null&&p.count<=p.limit&&(ordered!==BigInt(v.ordered)||received!==BigInt(v.received))))return false;
  if(v.before===null&&p.count>p.limit&&p.next_before_id===null)return false;
  return p.next_before_id===null||p.items.length===p.limit&&p.count>p.limit&&id(p.next_before_id)&&p.next_before_id===last;
 }
-async function biOrderDetail(status,before=null){
- if(user?.role!=="manager"||!biScopedExportReady("orders"))throw Error("Open the current verified Orders report first.");
- const record=state.report.orders.find(x=>x.status===status&&x.count>0);
- if(!record)throw Error("Select a status in the current Orders report.");
- const panel=document.querySelector("#biOrderDetail");if(!panel)throw Error("Open the current verified Orders report first.");
- const previous=state.biOrderDetailRequest;
- if(previous?.pending&&previous.status===status&&previous.before===before&&biOrderDetailCurrent(previous))return;
+function biStatusDetailTable(items,purchase){
+ return purchase?table(["Purchase order","Created (UTC)","Current status","Listing SKU","Current category","Unit","Ordered","Accepted","Outstanding","Action"],items.map(x=>[
+  e(poRef(x.id)),e(x.date),pill(x.status),e(x.sku),e(x.category),e(x.unit),fmt(x.ordered),fmt(x.received),fmt(x.ordered-x.received),
+  btn("View purchase order","po:"+x.id,"secondary","View purchase order "+poRef(x.id))])):
+  table(["Order","Created (UTC)","Current status","Action"],items.map(x=>[
+   e(orderRef(x.id)),e(x.date),pill(x.status),btn("View order","order:"+x.id,"secondary","View order "+orderRef(x.id))]));
+}
+async function biStatusDetail(section,status,before=null){
+ const config=biStatusDetailConfig[section],purchase=section==="purchasing";
+ if(user?.role!=="manager"||!biScopedExportReady(section))throw Error("Open the current verified "+config.tab+" report first.");
+ const record=state.report[config.key].find(x=>x.status===status&&x.count>0);
+ if(!record)throw Error("Select a status in the current "+config.tab+" report.");
+ const panel=document.querySelector(config.panel);if(!panel)throw Error("Open the current verified "+config.tab+" report first.");
+ const previous=state.biStatusDetailRequest;
+ if(previous?.pending&&previous.section===section&&previous.status===status&&previous.before===before&&biStatusDetailCurrent(previous))return;
  const v={...biReportIdentity(),report:state.report,version:renderId,sectionVersion:state.biSectionVersion,
-  filters:{...state.filters},status,count:record.count,before,next:null,pending:true};
- state.biOrderDetailRequest=v;
- const current=()=>biOrderDetailCurrent(v)&&document.querySelector("#biOrderDetail")===panel;
- const heading=biHead("Order references · "+status,biRangeLabel(v.filters)+" · UTC creation dates · "+(v.filters.category||"All categories"),btn("Close detail","bi-order-close","secondary"));
- panel.innerHTML=heading+'<p role="status">Loading order references…</p>';
+  filters:{...state.filters},section,config,status,count:record.count,ordered:record.ordered,received:record.received,before,next:null,pending:true};
+ state.biStatusDetailRequest=v;
+ const current=()=>biStatusDetailCurrent(v)&&document.querySelector(config.panel)===panel;
+ const heading=biHead(config.heading+" · "+status,biRangeLabel(v.filters)+" · UTC creation dates · "+(v.filters.category||"All categories"),btn("Close detail",config.prefix+"-close","secondary"));
+ panel.innerHTML=heading+'<p role="status">Loading '+config.noun+' references…</p>';
  try{
-  const query=new URLSearchParams({start:v.filters.start,end:v.filters.end,category:v.filters.category,status,limit:String(biOrderDetailPageSize)});
+  const query=new URLSearchParams({start:v.filters.start,end:v.filters.end,category:v.filters.category,status,limit:String(biStatusDetailPageSize)});
   if(before!==null)query.set("before_id",String(before));
-  const result=await api("/reports/order-detail?"+query);
+  const result=await api("/reports/"+config.endpoint+"?"+query);
   if(!current())return;
-  if(!biOrderDetailValid(result,v))throw Error("Order detail does not match the applied report.");
+  if(!biStatusDetailValid(result,v))throw Error("Status detail does not match the applied report.");
   v.next=result.next_before_id;
-  panel.innerHTML=heading+'<p role="status">'+fmt(result.items.length)+' references on this page · '+fmt(result.count)+' current matching orders</p>'+
-   (result.items.length?table(["Order","Created (UTC)","Current status","Action"],result.items.map(x=>[
-    e(orderRef(x.id)),e(x.date),pill(x.status),btn("View order","order:"+x.id,"secondary","View order "+orderRef(x.id))])):biEmpty("No older matching references","The current order population may have changed. Return to newest records or refresh the report."))+
-   '<div class="actions">'+(before!==null?btn("Newest matching orders","bi-order-newest","secondary"):"")+
-   (v.next!==null?btn("Older matching orders","bi-order-older","secondary"):"")+'</div>'+
-   '<p class="bi-note">The current matching count agrees with the applied report. Each page is a fresh read, not a frozen snapshot; status changes may affect pages. A category filter includes each order once if any line matches. No customer details are included.</p>';
+  panel.innerHTML=heading+'<p role="status">'+fmt(result.items.length)+' references on this page · '+fmt(result.count)+' current matching '+config.plural+'</p>'+
+   (purchase?'<p class="bi-note">Matching status totals: '+fmt(v.ordered)+' ordered · '+fmt(v.received)+' accepted · '+fmt(v.ordered-v.received)+' outstanding recorded listing units (not converted).</p>':"")+
+   (result.items.length?biStatusDetailTable(result.items,purchase):biEmpty("No older matching references","The current population may have changed. Return to newest records or refresh the report."))+
+   '<div class="actions">'+(before!==null?btn("Newest matching "+config.plural,config.prefix+"-newest","secondary"):"")+
+   (v.next!==null?btn("Older matching "+config.plural,config.prefix+"-older","secondary"):"")+'</div>'+
+   '<p class="bi-note">'+(purchase?"The current matching count and quantities agree with the applied report. Each page is a fresh read, not a frozen snapshot; status and receipts may affect pages. Current listing category and unit; no supplier, cost or contact details are included.":"The current matching count agrees with the applied report. Each page is a fresh read, not a frozen snapshot; status changes may affect pages. A category filter includes each order once if any line matches. No customer details are included.")+'</p>';
  }catch{
   if(!current())return;
-  panel.innerHTML=heading+biEmpty("Order detail unavailable","The current references could not be verified against the applied report. Retry this page or refresh the report.")+btn("Retry order detail","bi-order-retry","secondary");
+  panel.innerHTML=heading+biEmpty(purchase?"Purchase order detail unavailable":"Order detail unavailable","The current references could not be verified against the applied report. Retry this page or refresh the report.")+btn("Retry "+config.noun+" detail",config.prefix+"-retry","secondary");
  }finally{
   v.pending=false;if(current())panel.focus();
  }
 }
-async function biOrderDetailAction(op,val){
- if(!["bi-order-detail","bi-order-close","bi-order-retry","bi-order-older","bi-order-newest"].includes(op))return false;
- if(user?.role!=="manager"||!biScopedExportReady("orders"))throw Error("Open the current verified Orders report first.");
- if(op==="bi-order-detail"){await biOrderDetail(val);return true;}
- const v=state.biOrderDetailRequest;
- if(op==="bi-order-close"){
-  delete state.biOrderDetailRequest;
-  const panel=document.querySelector("#biOrderDetail");if(panel)panel.innerHTML="";
-  if(v)document.querySelector('[data-act="bi-order-detail:'+v.status+'"]')?.focus();
+async function biStatusDetailAction(op,val){
+ const match=/^bi-(order|purchase)-(detail|close|retry|older|newest)$/.exec(op);
+ if(!match)return false;
+ const section=match[1]==="order"?"orders":"purchasing",config=biStatusDetailConfig[section],action=match[2];
+ if(user?.role!=="manager"||!biScopedExportReady(section))throw Error("Open the current verified "+config.tab+" report first.");
+ if(action==="detail"){await biStatusDetail(section,val);return true;}
+ const v=state.biStatusDetailRequest;
+ if(action==="close"){
+  delete state.biStatusDetailRequest;
+  const panel=document.querySelector(config.panel);if(panel)panel.innerHTML="";
+  if(v?.section===section)document.querySelector('[data-act="'+config.prefix+'-detail:'+v.status+'"]')?.focus();
   return true;
  }
- if(!v||!biOrderDetailCurrent(v))throw Error("Open a status detail first.");
+ if(!v||v.section!==section||!biStatusDetailCurrent(v))throw Error("Open a status detail first.");
  if(v.pending)return true;
- if(op==="bi-order-older"&&v.next===null)throw Error("No older verified references.");
- await biOrderDetail(v.status,op==="bi-order-older"?v.next:op==="bi-order-newest"?null:v.before);
+ if(action==="older"&&v.next===null)throw Error("No older verified references.");
+ await biStatusDetail(section,v.status,action==="older"?v.next:action==="newest"?null:v.before);
  return true;
 }
 function biOrderPanel(r,compact=false){
@@ -340,9 +369,10 @@ function biPurchasePanel(r,compact=false){
   ${biHead("Purchase orders","Current status and accepted quantities for POs created within the selected UTC dates.",actions)}
   ${purchases.length?`<div class="bi-mini-metrics"><div><span>POs created</span><strong>${fmt(total)}</strong></div><div><span>Ordered units</span><strong>${fmt(ordered)}</strong></div><div><span>Accepted units</span><strong>${fmt(received)}</strong></div></div>
    <div class="bi-status-list">${purchases.map(x=>`<div class="bi-status-row"><div>${pill(x.status)}<strong>${fmt(x.count)} POs · ${fmt(x.received)}/${fmt(x.ordered)} units</strong></div><div class="bi-bar-track"><div class="bi-bar-fill" style="--bi-size:${biPct(x.received,x.ordered)}%"></div></div></div>`).join("")}</div>
-   ${compact?"":`<details class="bi-details" open><summary>Purchasing source totals</summary>${table(["Current status","Purchase orders","Ordered units","Accepted units","Remaining units"],purchases.map(x=>[pill(x.status),fmt(x.count),fmt(x.ordered),fmt(x.received),fmt(Math.max(0,Number(x.ordered)-Number(x.received)))]))}</details>`}
+   ${compact?"":`<details class="bi-details" open><summary>Purchasing source totals</summary>${table(["Current status","Purchase orders","Ordered units","Accepted units","Remaining units",...(biActions()?["Action"]:[])],purchases.map(x=>[pill(x.status),fmt(x.count),fmt(x.ordered),fmt(x.received),fmt(Math.max(0,Number(x.ordered)-Number(x.received))),...(biActions()?[btn("View purchase orders","bi-purchase-detail:"+x.status,"secondary","View purchase orders with status "+x.status)]:[])]))}</details>`}
    <p class="bi-note">Units combine recorded listing units without pack or weight conversion. Acceptance is measured against ordered quantity, not a supplier performance score.</p>`:biEmpty("No matching purchase orders","No purchase orders match the selected date range and category.")}
   ${exportButton?'<p class="bi-note">CSV contains current status, PO counts and ordered, accepted and outstanding listing units only. Units combine recorded listing units without pack or weight conversion. Outstanding is ordered minus accepted. Uses applied filters and fresh server data.</p>':""}
+  ${!compact&&biActions()?'<div id="biPurchaseDetail" class="bi-sales-detail" tabindex="-1" aria-live="polite"></div>':""}
  </section>`;
 }
 // An absent or malformed aggregate is not a verified empty period. Do not
@@ -549,7 +579,7 @@ async function biScreen(){
 function biSwitchTab(val){
  if(!biReportReady())return false;
  if(biSections()!==val)state.biSectionVersion=(state.biSectionVersion||0)+1;
- delete state.biSalesDetailRequest;delete state.biOrderDetailRequest;
+ delete state.biSalesDetailRequest;delete state.biStatusDetailRequest;
  state.biTab=val;
  const panel=document.querySelector("#biBreakdown");
  if(!panel)return false;
@@ -599,7 +629,7 @@ async function biExport(kind="sales"){
  }
 }
 async function biAction(op,val,other){
- if(await biOrderDetailAction(op,val))return true;
+ if(await biStatusDetailAction(op,val))return true;
  if(!["bi-sales-detail","bi-sales-close","bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
  if(op==="bi-sales-detail"){await biSalesDetail(val);return true;}
