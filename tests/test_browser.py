@@ -2871,6 +2871,9 @@ class BrowserAcceptance(unittest.TestCase):
         ids = {o["id"] for o in orders}
         self.assertTrue(all(o["store_id"] == 1 for o in orders))
         self.assertNotIn(fixtures["Foreign"]["id"], ids)
+        priority = ("Submitted", "Confirmed", "Ready", "Completed", "Cancelled")
+        first_page_ids = {o["id"] for o in sorted(
+            orders, key=lambda o: (priority.index(o["status"]), -o["id"]))[:10]}
         counts = {status: sum(o["status"] == status for o in orders)
                   for status in ("Submitted", "Confirmed", "Ready", "Completed")}
 
@@ -2888,7 +2891,12 @@ class BrowserAcceptance(unittest.TestCase):
                 self.expect(metric).to_contain_text(label)
                 self.expect(metric.locator("strong")).to_have_text(f"{counts[status]:,}")
 
-        def rows(page):
+        def rows(page, expected):
+            buttons = page.locator('#ou-results [data-act^="order:"]')
+            self.expect(page.locator("#ou-results")).not_to_have_attribute("aria-busy", "true")
+            self.expect(buttons).to_have_count(len(expected))
+            for oid in expected:
+                self.expect(page.locator(f'#ou-results [data-act="order:{oid}"]')).to_have_count(1)
             return set(page.locator('#ou-results [data-act^="order:"]').evaluate_all(
                 "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"))
 
@@ -2903,15 +2911,15 @@ class BrowserAcceptance(unittest.TestCase):
             page.locator("#ou-filters").get_by_role("button", name="Clear filters", exact=True).click()
             self.expect(page.locator("#ou-filters [name='status']")).to_have_value("")
             self.expect(page.locator("#ou-filters [name='q']")).to_have_value("")
-            self.assertEqual(rows(page), ids)
+            self.assertEqual(rows(page, first_page_ids), first_page_ids)
 
         check_summary(manager)
-        self.assertEqual(rows(manager), ids)
+        self.assertEqual(rows(manager, first_page_ids), first_page_ids)
         self.expect(manager.locator("#ou-results")).not_to_contain_text(ref("Foreign"))
         filters = manager.locator("#ou-filters")
         filters.get_by_label("Search orders").fill(prefix)
         fixture_ids = {fixtures[label]["id"] for label in counts}
-        self.assertEqual(rows(manager), fixture_ids)
+        self.assertEqual(rows(manager, fixture_ids), fixture_ids)
 
         # Choose the actual delivered/handed-over order rather than a copied
         # prototype timeline; payment and fulfillment remain independent.
@@ -2925,31 +2933,32 @@ class BrowserAcceptance(unittest.TestCase):
         card(manager, "Ready").click()
         self.expect(card(manager, "Ready")).to_have_attribute("aria-pressed", "true")
         self.expect(filters.locator('[name="status"]')).to_have_value("Ready")
-        self.assertEqual(rows(manager), {fixtures["Ready"]["id"]})
+        self.assertEqual(rows(manager, {fixtures["Ready"]["id"]}), {fixtures["Ready"]["id"]})
         self.expect(panel).to_contain_text(ref("Ready"))
         self.expect(panel.locator('[aria-current="step"]')).to_contain_text("Ready for handover")
         self.expect(panel).to_contain_text("Time not recorded separately")
         filters.locator('[name="fulfillment"]').select_option("Pickup")
         self.expect(manager.locator("#ou-results")).to_contain_text("No orders match")
-        self.assertEqual(rows(manager), set())
+        self.assertEqual(rows(manager, set()), set())
         self.expect(panel).not_to_contain_text(ref("Ready"))
         self.expect(card(manager, "Ready").locator("strong")).to_have_text(f"{counts['Ready']:,}")
         filters.locator('[name="fulfillment"]').select_option("Delivery")
-        self.assertEqual(rows(manager), {fixtures["Ready"]["id"]})
+        self.assertEqual(rows(manager, {fixtures["Ready"]["id"]}), {fixtures["Ready"]["id"]})
         card(manager, "Ready").click()
         self.expect(card(manager, "Ready")).to_have_attribute("aria-pressed", "false")
         self.expect(filters.locator('[name="status"]')).to_have_value("")
-        self.assertEqual(rows(manager), {fixtures["Confirmed"]["id"], fixtures["Ready"]["id"],
+        self.assertEqual(rows(manager, {fixtures["Confirmed"]["id"], fixtures["Ready"]["id"],
+                                         fixtures["Completed"]["id"]}), {fixtures["Confirmed"]["id"], fixtures["Ready"]["id"],
                                          fixtures["Completed"]["id"]})
         filters.locator('[name="payment"]').select_option("Paid")
-        self.assertEqual(rows(manager), {fixtures["Completed"]["id"]})
+        self.assertEqual(rows(manager, {fixtures["Completed"]["id"]}), {fixtures["Completed"]["id"]})
         self.expect(panel).to_contain_text(ref("Completed"))
         from datetime import datetime, timedelta, timezone
         pht_day = datetime.fromisoformat(fixtures["Completed"]["created"]).astimezone(
             timezone(timedelta(hours=8))).date().isoformat()
         filters.locator('[name="from"]').fill(pht_day)
         filters.locator('[name="to"]').fill(pht_day)
-        self.assertEqual(rows(manager), {fixtures["Completed"]["id"]})
+        self.assertEqual(rows(manager, {fixtures["Completed"]["id"]}), {fixtures["Completed"]["id"]})
         total_cents = fixtures["Completed"]["total"]
         self.expect(manager.locator("#ou-results tbody tr")).to_contain_text(
             f"₱{total_cents // 100:,}.{total_cents % 100:02d}")
@@ -2959,11 +2968,14 @@ class BrowserAcceptance(unittest.TestCase):
         filters.locator('[name="to"]').fill("2000-01-01")
         self.expect(filters.locator("#ou-filter-error")).to_have_text(
             "Start date must not be after end date.")
-        self.assertEqual(rows(manager), set())
+        self.assertEqual(rows(manager, set()), set())
         self.expect(manager.locator('#ou-results [data-ou-track]')).to_have_count(0)
         self.expect(panel).not_to_contain_text(ref("Completed"))
-        check_summary(manager)
+        for status in counts:
+            self.expect(card(manager, status).locator("strong")).to_have_text("—")
         clear(manager)
+        manager.locator("#ou-filters").get_by_label("Search orders").fill(prefix)
+        self.assertEqual(rows(manager, fixture_ids), fixture_ids)
 
         # Resize with both the queue and the real tracking preview displayed.
         track(manager, "Confirmed")
@@ -2979,12 +2991,12 @@ class BrowserAcceptance(unittest.TestCase):
         staff = self.start_role("staff", 390)
         self.go(staff, "Orders", 390)
         self.ready(staff, "Orders queue")
-        self.assertEqual(rows(staff), ids)
+        self.assertEqual(rows(staff, first_page_ids), first_page_ids)
         check_summary(staff)
         self.expect(staff.locator("#ou-results")).not_to_contain_text(ref("Foreign"))
         staff.locator("#ou-filters").get_by_label("Search orders").fill(prefix)
         card(staff, "Ready").click()
-        self.assertEqual(rows(staff), {fixtures["Ready"]["id"]})
+        self.assertEqual(rows(staff, {fixtures["Ready"]["id"]}), {fixtures["Ready"]["id"]})
         self.expect(staff.locator("#ou-tracking")).to_contain_text(ref("Ready"))
         selected_reads, selected_writes = [], []
         def track_selected(req):
@@ -3045,14 +3057,16 @@ class BrowserAcceptance(unittest.TestCase):
 
         # Scope mismatch and malformed line totals must fail closed and retry
         # the real endpoint. An empty valid snapshot is not a failure.
-        pattern = "**/api/v1/orders"
+        pattern = re.compile(r"/api/v1/orders/queue(?:\?.*)?$")
         foreign = fixtures["Foreign"]
         def invalid_scope(route):
-            route.fulfill(json=[*route.fetch().json(), foreign])
+            result = route.fetch().json()
+            result["items"][0] = foreign
+            route.fulfill(json=result)
 
         def invalid_line(route):
             result = route.fetch().json()
-            result[0]["lines"][0]["qty"] += 1
+            result["items"][0]["lines"][0]["qty"] += 1
             route.fulfill(json=result)
 
         for handler in (invalid_scope, invalid_line):
@@ -3067,16 +3081,20 @@ class BrowserAcceptance(unittest.TestCase):
                 staff.unroute(pattern, handler)
             staff.get_by_role("button", name="Retry", exact=True).click()
             self.ready(staff, "Orders queue")
-            self.assertEqual(rows(staff), ids)
+            self.assertEqual(rows(staff, first_page_ids), first_page_ids)
 
         def empty_orders(route):
-            route.fulfill(json=[])
+            result = route.fetch().json()
+            result.update(total=0, count=0, page=1, items=[],
+                          counts={status: 0 for status in result["counts"]})
+            result["delivery"].update(ready=0, completed_today=0)
+            route.fulfill(json=result)
         staff.route(pattern, empty_orders)
         try:
             staff.reload()
             self.ready(staff, "Orders queue")
             self.expect(staff.locator("#ou-results")).to_contain_text("No orders yet.")
-            self.assertEqual(rows(staff), set())
+            self.assertEqual(rows(staff, set()), set())
             for status in counts:
                 self.expect(card(staff, status).locator("strong")).to_have_text("0")
         finally:
@@ -3152,7 +3170,11 @@ class BrowserAcceptance(unittest.TestCase):
         def ref(label):
             return f"ORD-{fixtures[label]['id']:04d}"
 
-        def ids(page):
+        def ids(page, expected):
+            self.expect(page.locator("#ou-results")).not_to_have_attribute("aria-busy", "true")
+            self.expect(page.locator('#ou-results [data-act^="order:"]')).to_have_count(len(expected))
+            for oid in expected:
+                self.expect(page.locator(f'#ou-results [data-act="order:{oid}"]')).to_have_count(1)
             return set(page.locator('#ou-results [data-act^="order:"]').evaluate_all(
                 "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))"))
 
@@ -3183,17 +3205,17 @@ class BrowserAcceptance(unittest.TestCase):
         filters = manager.locator("#ou-filters")
         filters.get_by_label("Search orders").fill(prefix)
         filters.locator('[name="status"]').select_option("Ready")
-        self.assertEqual(ids(manager), {fixtures["Ready"]["id"], fixtures["Pickup"]["id"]})
+        self.assertEqual(ids(manager, {fixtures["Ready"]["id"], fixtures["Pickup"]["id"]}), {fixtures["Ready"]["id"], fixtures["Pickup"]["id"]})
         shortcut.click()
         self.expect(shortcut).to_have_attribute("aria-pressed", "true")
         self.expect(filters.locator('[name="fulfillment"]')).to_have_value("Delivery")
         self.expect(filters.locator('[name="q"]')).to_have_value(prefix)
         self.expect(filters.locator('[name="status"]')).to_have_value("Ready")
-        self.assertEqual(ids(manager), {fixtures["Ready"]["id"]})
+        self.assertEqual(ids(manager, {fixtures["Ready"]["id"]}), {fixtures["Ready"]["id"]})
         verify_metrics(manager)
         filters.locator('[name="status"]').select_option("")
         delivery_ids = {fixtures["Ready"]["id"], fixtures["Completed"]["id"]}
-        self.assertEqual(ids(manager), delivery_ids)
+        self.assertEqual(ids(manager, delivery_ids), delivery_ids)
         table = manager.locator("#ou-results")
         completed_row = table.locator("tbody tr").filter(has_text=ref("Completed"))
         self.expect(completed_row).to_contain_text("Handover recorded (PHT)")
@@ -3205,13 +3227,14 @@ class BrowserAcceptance(unittest.TestCase):
             self.expect(summary).to_be_visible()
             self.no_page_overflow(manager)
         filters.get_by_label("Search orders").fill(prefix + "-unknown")
-        self.assertEqual(ids(manager), set())
+        self.assertEqual(ids(manager, set()), set())
         verify_metrics(manager)
         filters.locator('[name="from"]').fill("2099-12-31")
         filters.locator('[name="to"]').fill("2000-01-01")
         self.expect(filters.locator("#ou-filter-error")).to_have_text("Start date must not be after end date.")
-        self.assertEqual(ids(manager), set())
-        verify_metrics(manager)
+        self.assertEqual(ids(manager, set()), set())
+        for metric in ("ready", "completed-today"):
+            self.expect(summary.locator(f'[data-ou-delivery-metric="{metric}"] strong')).to_have_text("Unavailable")
         shortcut.click()
         self.expect(shortcut).to_have_attribute("aria-pressed", "false")
         self.expect(filters.locator('[name="fulfillment"]')).to_have_value("")
@@ -3231,7 +3254,7 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(staff, "Orders queue")
         staff.locator("#ou-filters").get_by_label("Search orders").fill(prefix)
         staff.locator('[data-ou-delivery]').click()
-        self.assertEqual(ids(staff), delivery_ids)
+        self.assertEqual(ids(staff, delivery_ids), delivery_ids)
         verify_metrics(staff)
         self.expect(staff.locator("#ou-results")).not_to_contain_text(ref("Foreign"))
         staff.get_by_role("button", name="View " + ref("Ready"), exact=True).click()
@@ -3311,7 +3334,7 @@ class BrowserAcceptance(unittest.TestCase):
         staff.get_by_role("button", name="Back to orders", exact=True).click()
         self.ready(staff, "Orders queue")
         verify_metrics(staff)
-        self.assertEqual(ids(staff), delivery_ids)
+        self.assertEqual(ids(staff, delivery_ids), delivery_ids)
         self.expect(staff.locator("#ou-results tbody tr").filter(has_text=ref("Ready"))).to_contain_text(
             "Handover recorded (PHT)")
 
@@ -3331,6 +3354,169 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(farmer.locator(".ou-detail-top .pill")).to_have_text("Completed")
         self.expect(farmer.get_by_role("button", name="Complete handover", exact=True)).to_have_count(0)
         self.expect(farmer.get_by_role("button", name="Record return", exact=True)).to_have_count(0)
+
+    def test_store_order_queue_pagination_and_exact_page_recovery(self):
+        # Seed only read-model records in this disposable SQLite fixture.
+        # Compare each rendered page to independently sorted store records.
+        from datetime import datetime, timedelta, timezone
+
+        manager = self.start_role("manager", 1440)
+        token = manager.evaluate("sessionStorage.getItem('agri_token')")
+        headers = {"Authorization": "Bearer " + token}
+        me = manager.request.get(self.url + "/api/v1/me", headers=headers).json()
+        prefix = "QA-QUEUE-" + secrets.token_hex(5)
+        stamp = datetime.now(timezone.utc).isoformat()
+        ids = []
+        priority = ("Submitted", "Confirmed", "Ready", "Completed", "Cancelled")
+        with sqlite3.connect(self.fixture_db) as db:
+            farmer_id = db.execute("SELECT id FROM users WHERE role='farmer' ORDER BY id LIMIT 1").fetchone()[0]
+            store = me["store_id"]
+            neighbor = db.execute("SELECT id FROM stores WHERE id<>? ORDER BY id LIMIT 1",
+                                  (store,)).fetchone()[0]
+            listings = {sid: db.execute("SELECT id FROM listings WHERE store_id=? LIMIT 1",
+                                        (sid,)).fetchone()[0] for sid in (store, neighbor)}
+            for index in range(15):
+                store_id = store if index < 14 else neighbor
+                status = priority[index % len(priority)]
+                oid = db.execute(
+                    "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,"
+                    "payment_status,contact,address,total,created,updated,completed_at,notes) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (store_id, farmer_id, status, "Delivery", "Cash",
+                     "Paid" if index % 2 else "Unpaid", prefix + " contact",
+                     "Synthetic private destination", 20002, stamp, stamp,
+                     stamp if status == "Completed" else None, ""),
+                ).lastrowid
+                ids.append(oid)
+                db.execute(
+                    "INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price,returned) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (oid, listings[store_id], f"{prefix} {index}", f"{prefix}-{index}", "pack", 2, 10001, 0),
+                )
+
+        def cleanup():
+            with sqlite3.connect(self.fixture_db) as db:
+                for oid in ids:
+                    db.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+                    db.execute("DELETE FROM orders WHERE id=?", (oid,))
+        self.addCleanup(cleanup)
+
+        response = manager.request.get(self.url + "/api/v1/orders", headers=headers)
+        self.assertEqual(response.status, 200)
+        actual = response.json()
+        fixtures = [o for o in actual if o["id"] in ids]
+        expected = sorted(fixtures, key=lambda o: (priority.index(o["status"]), -o["id"]))
+        self.assertEqual(len(expected), 14)
+        self.assertNotIn(ids[-1], [o["id"] for o in expected])
+        reads, writes = [], []
+        queue_path = "/api/v1/orders/queue"
+        legacy_path = "/api/v1/orders"
+
+        def track(req):
+            path = urlsplit(req.url).path
+            if path.startswith(legacy_path):
+                if req.method == "GET":
+                    reads.append((path, parse_qs(urlsplit(req.url).query)))
+                else:
+                    writes.append((req.method, path))
+
+        def check_global_counts(page):
+            for status in priority[:4]:
+                n = sum(o["status"] == status for o in actual)
+                self.expect(page.locator(f'[data-ou-status="{status}"] strong')).to_have_text(f"{n:,}")
+            today = datetime.now(timezone(timedelta(hours=8))).date()
+            deliveries = [o for o in actual if o["fulfillment"] == "Delivery"]
+            ready = sum(o["status"] == "Ready" for o in deliveries)
+            done = sum(o["status"] == "Completed" and
+                       datetime.fromisoformat(o["completed_at"]).astimezone(timezone(timedelta(hours=8))).date() == today
+                       for o in deliveries)
+            for metric, n in (("ready", ready), ("completed-today", done)):
+                self.expect(page.locator(f'[data-ou-delivery-metric="{metric}"] strong')).to_have_text(f"{n:,}")
+
+        def visible_ids(page):
+            return page.locator('#ou-results button[data-act^="order:"]').evaluate_all(
+                "(buttons) => buttons.map(b => Number(b.dataset.act.split(':')[1]))")
+
+        for role, page, width in (("manager", manager, 1440), ("staff", self.start_role("staff", 390), 390)):
+            with self.subTest(role=role):
+                reads.clear()
+                page.on("request", track)
+                self.go(page, "Orders", width)
+                self.ready(page, "Orders queue")
+                page.locator("#ou-filters").get_by_label("Search orders").fill(prefix)
+                page.locator("[data-ou-delivery]").click()
+                count = page.locator("#ou-results-count")
+                table = page.locator("#ou-results")
+                pager = page.get_by_role("navigation", name="Order queue pages")
+                panel = page.locator("#ou-tracking")
+                self.expect(count).to_contain_text("Showing 1–10 of 14 matching orders")
+                self.assertEqual(visible_ids(page), [o["id"] for o in expected[:10]])
+                self.expect(table).not_to_contain_text(f"ORD-{ids[-1]:04d}")
+                self.expect(table).not_to_contain_text("Synthetic private destination")
+                self.expect(table).not_to_contain_text(prefix + " contact")
+                self.expect(pager.get_by_role("button", name="Previous")).to_be_disabled()
+                check_global_counts(page)
+                selected = expected[0]["id"]
+                page.locator(f'#ou-results [data-ou-track="{selected}"]').click()
+                self.expect(panel).to_contain_text(f"ORD-{selected:04d}")
+
+                # A failed page 2 cannot leave old rows or selected track actionable.
+                failed = []
+                pattern = re.compile(r"/api/v1/orders/queue(?:\?.*)?$")
+                def bad_page(route):
+                    query = parse_qs(urlsplit(route.request.url).query)
+                    if query.get("page") != ["2"]:
+                        route.continue_()
+                        return
+                    failed.append(query)
+                    if role == "manager":
+                        route.fulfill(status=503, json={"detail": "Synthetic upstream error"})
+                    else:
+                        payload = route.fetch().json()
+                        payload["items"][0]["store_id"] = neighbor
+                        route.fulfill(json=payload)
+                page.route(pattern, bad_page)
+                try:
+                    pager.get_by_role("button", name="Next").press("Enter")
+                    retry = table.locator("[data-ou-history-retry]")
+                    self.expect(retry).to_be_visible()
+                    self.expect(table.locator('button[data-act^="order:"]')).to_have_count(0)
+                    self.expect(panel.locator('button[data-act^="order:"]')).to_have_count(0)
+                    self.expect(panel).not_to_contain_text(f"ORD-{selected:04d}")
+                    self.expect(pager).to_have_count(0)
+                    for status in priority[:4]:
+                        self.expect(page.locator(f'[data-ou-status="{status}"] strong')).to_have_text("—")
+                    for metric in ("ready", "completed-today"):
+                        self.expect(page.locator(f'[data-ou-delivery-metric="{metric}"] strong')).to_have_text("Unavailable")
+                    self.assertEqual(len(failed), 1)
+                finally:
+                    page.unroute(pattern, bad_page)
+                with page.expect_response(lambda r: urlsplit(r.url).path == queue_path) as retry_response:
+                    retry.click()
+                self.assertEqual(parse_qs(urlsplit(retry_response.value.url).query), failed[0])
+                self.assertEqual(retry_response.value.status, 200)
+                self.expect(count).to_contain_text("Showing 11–14 of 14 matching orders")
+                self.assertEqual(visible_ids(page), [o["id"] for o in expected[10:]])
+                self.expect(panel).not_to_contain_text(f"ORD-{selected:04d}")
+                self.expect(count).to_be_focused()
+                self.expect(pager.get_by_role("button", name="Next")).to_be_disabled()
+                check_global_counts(page)
+
+                # Intersecting filters start at page one; summary still covers
+                # all orders, even those beyond the first visible page.
+                page.locator("#ou-filters [name='status']").select_option("Ready")
+                ready_ids = [o["id"] for o in expected if o["status"] == "Ready"]
+                self.expect(count).to_contain_text(f"Showing 1–{len(ready_ids)} of {len(ready_ids)} matching orders")
+                self.assertEqual(visible_ids(page), ready_ids)
+                self.expect(pager).to_have_count(0)
+                check_global_counts(page)
+                self.assertTrue(all(path == queue_path for path, _ in reads), reads)
+                self.assertTrue(any(q.get("page") == ["2"] and q.get("search") == [prefix]
+                                    for _, q in reads), reads)
+                self.assertTrue(all("store_id" not in q for _, q in reads), reads)
+                self.assertEqual(writes, [])
+                self.no_page_overflow(page)
+                page.remove_listener("request", track)
 
     def test_purchase_order_list_scoped_metrics_filters_and_recovery(self):
         # The entire browser suite uses a temporary SQLite database and a

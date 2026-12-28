@@ -278,27 +278,33 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdPoDetail){fixture.holdPoDetail=false;return await new Promise(resolve=>fixture.releasePoDetail=()=>resolve(result));}
    return result;
   }
-  if(endpoint==="/orders/history"&&method==="GET"){
-   if(role!=="farmer")return response({detail:"Access denied"},403);
+  if(["/orders/history","/orders/queue"].includes(endpoint)&&method==="GET"){
+   const queue=endpoint==="/orders/queue";
+   if(queue?!["manager","staff"].includes(role):role!=="farmer")return response({detail:"Access denied"},403);
    const statuses=["All","Submitted","Confirmed","Ready","Completed","Cancelled"];
    const filters={status:query.status||"All",search:(query.search||"").trim(),start:query.start||"",end:query.end||"",fulfillment:query.fulfillment||"",payment:query.payment||""};
    const source=Object.hasOwn(fixture,"dashboardOrders")?fixture.dashboardOrders:[order,completed,...(fixture.checkoutCreated?[fixture.checkoutCreated]:[])];
    const requested=Number(query.page||1),size=10;
    const counts=Object.fromEntries(statuses.map(status=>[status,Array.isArray(source)?source.filter(o=>status==="All"||o?.status===status).length:0]));
-   const day=o=>{const t=new Date(o?.created).getTime();return Number.isFinite(t)?new Date(t+8*3600000).toISOString().slice(0,10):"";};
+   const day=t=>{const ms=new Date(t).getTime();return Number.isFinite(ms)?new Date(ms+8*3600000).toISOString().slice(0,10):"";};
    const filtered=Array.isArray(source)?source.filter(o=>{
     if(!o)return true; // Malformed fixture is intentionally passed to client validation.
-    const fields=[String(o.id),String(o.store_id),"ORD-"+String(o.id).padStart(4,"0"),...(o.lines||[]).flatMap(l=>[l?.name,l?.sku])];
+    const fields=[String(o.id),String(o.store_id),"ORD-"+String(o.id).padStart(4,"0"),...(queue?[String(o.farmer_id),o.contact]:[]),...(o.lines||[]).flatMap(l=>[l?.name,l?.sku])];
     return (filters.status==="All"||o.status===filters.status)&&
       (!filters.search||fields.some(v=>String(v??"").toLowerCase().includes(filters.search.toLowerCase())))&&
       (!filters.fulfillment||o.fulfillment===filters.fulfillment)&&(!filters.payment||o.payment_status===filters.payment)&&
-      (!filters.start||day(o)>=filters.start)&&(!filters.end||day(o)<=filters.end);
-   }).sort((a,b)=>(b?.id||0)-(a?.id||0)):[];
+      (!filters.start||day(o.created)>=filters.start)&&(!filters.end||day(o.created)<=filters.end);
+   }).sort((a,b)=>(queue?statuses.indexOf(a?.status)-statuses.indexOf(b?.status):0)||((b?.id||0)-(a?.id||0))):[];
    const count=filtered.length,page=Math.max(1,Math.min(requested,Math.ceil(count/size))),items=filtered.slice((page-1)*size,page*size);
-   const payload=Array.isArray(source)?{farmer_id:who.id,total:source.length,counts,count,page,page_size:size,filters,items}:source;
-   const projected=Object.hasOwn(fixture,"historyPage")?fixture.historyPage:fixture.modifyHistoryPage?fixture.modifyHistoryPage(payload):payload;
-   const result=fixture.historyFailure||fixture.orderQueueFailure?response({detail:"History unavailable"},fixture.historyFailureStatus??fixture.orderQueueFailureStatus??503):response(projected);
-   if(fixture.holdHistoryPage){fixture.holdHistoryPage=false;return await new Promise(resolve=>fixture.releaseHistoryPage=()=>resolve(result));}
+   const today=fixture.deliveryDay||day(new Date());
+   const deliveries=Array.isArray(source)?source.filter(o=>o?.fulfillment==="Delivery"):[];
+   const delivery={day:today,ready:deliveries.filter(o=>o.status==="Ready").length,completed_today:deliveries.filter(o=>o.status==="Completed"&&day(o.completed_at)===today).length};
+   const payload=Array.isArray(source)?{...(queue?{store_id:who.store_id,delivery}:{farmer_id:who.id}),total:source.length,counts,count,page,page_size:size,filters,items}:source;
+   const key=queue?"queuePage":"historyPage",modify=queue?fixture.modifyQueuePage:fixture.modifyHistoryPage;
+   const projected=Object.hasOwn(fixture,key)?fixture[key]:modify?modify(payload):payload;
+   const result=(queue?fixture.orderQueueFailure:fixture.historyFailure||fixture.orderQueueFailure)?response({detail:queue?"Queue unavailable":"History unavailable"},(queue?fixture.orderQueueFailureStatus:fixture.historyFailureStatus??fixture.orderQueueFailureStatus)??503):response(projected);
+   const holdKey=queue?"holdQueuePage":"holdHistoryPage",releaseKey=queue?"releaseQueuePage":"releaseHistoryPage";
+   if(fixture[holdKey]){fixture[holdKey]=false;return await new Promise(resolve=>fixture[releaseKey]=()=>resolve(result));}
    return result;
   }
   const selectedOrderPath=endpoint.match(/^\/orders\/(\d+)$/);
@@ -3414,7 +3420,9 @@ test("store order queue cards count actual scoped statuses and retain independen
   assert.match(html,/Order tracking/i);
   assert.doesNotMatch(html,/Synthetic delivery address|QA &lt;unsafe&gt; contact/,"Queue should not display contact/address");
   assert.ok(h.requests.every(r=>r.method==="GET"));
-  assert.ok(h.requests.filter(r=>r.endpoint==="/orders").every(r=>!Object.hasOwn(r.query,"store_id")));
+  assert.ok(h.requests.some(r=>r.endpoint==="/orders/queue"));
+  assert.equal(h.requests.filter(r=>r.endpoint==="/orders").length,0);
+  assert.ok(h.requests.filter(r=>r.endpoint==="/orders/queue").every(r=>!Object.hasOwn(r.query,"store_id")));
   if(role==="staff")assert.doesNotMatch(html,/data-act="return:|data-act="neworder/);
  }
 });
@@ -3425,8 +3433,10 @@ test("order queue filters intersect and use Manila calendar days; invalid dates 
   queueFilters(h,filters);
   const html=await h.render("Orders");
   assert.deepEqual(queueActionIds(html),expected);
-  queueCard(html,"Submitted","Awaiting confirmation",2);
-  queueCard(html,"Confirmed","Processing",1);
+  if(!(filters.from&&filters.to&&filters.from>filters.to)){
+   queueCard(html,"Submitted","Awaiting confirmation",2);
+   queueCard(html,"Confirmed","Processing",1);
+  }
   return html;
  };
  await apply({status:"Submitted"},[211,212]);
@@ -3724,6 +3734,129 @@ test("farmer history filter races and failed page retries retain current scope a
  assert.ok(h.requests.every(r=>r.method==="GET"));
 });
 
+test("store queue filter races, failed-page retries and retained tracking use only latest bounded result",async()=>{
+ const h=await harness("manager"),records=Array.from({length:26},(_,i)=>orderFixture(2000+i,{
+  status:i%2?"Ready":"Confirmed",line:{sku:i%2?"READY-SKU":"CONFIRMED-SKU"}
+ }));
+ h.fixture.dashboardOrders=records;await h.render("Orders");
+ const values={q:"",status:"",fulfillment:"",payment:"",from:"",to:""};
+ const controls=Object.keys(values).map(name=>({name,get value(){return values[name]},set value(v){values[name]=v}}));
+ for(const c of controls)controls[c.name]=c;
+ const events={},resultEvents={},filters=node(),results=node(),count=node(),error=node(),tracking=node();
+ filters.elements=controls;Object.defineProperty(filters,"_values",{get:()=>values});
+ filters.addEventListener=(type,fn)=>{events[type]=fn};filters.querySelector=()=>error;
+ results.addEventListener=(type,fn)=>{resultEvents[type]=fn};
+ count.focus=()=>{count.focused=true};
+ const shortcuts=["","Submitted","Confirmed","Ready","Completed","Cancelled"].map(status=>{
+  const n=node();n.dataset.ouStatus=status;n.strong=node();n.querySelector=()=>n.strong;
+  n.setAttribute=(_name,value)=>{n.pressed=value};n.addEventListener=(type,fn)=>{n[type]=fn};return n;
+ });
+ const fallback=h.context.document.querySelector,all=h.context.document.querySelectorAll;
+ h.context.document.querySelector=s=>s==="#ou-operation-form"?null:({"#ou-filters":filters,"#ou-results":results,"#ou-results-count":count,"#ou-tracking":tracking}[s]||fallback(s));
+ h.context.document.querySelectorAll=s=>s==="[data-ou-status]"?shortcuts:all(s);
+ h.run("orderBind()");
+ const clickPage=which=>resultEvents.click({target:{closest:s=>s==="[data-ou-page]"?{dataset:{ouPage:which},disabled:false}:null}});
+ h.fixture.holdQueuePage=true;values.q="CONFIRMED-SKU";
+ const older=events.input();await new Promise(setImmediate);
+ assert.match(results.innerHTML,/Loading orders/);assert.doesNotMatch(tracking.innerHTML,/ORD-/);
+ const release=h.fixture.releaseQueuePage;assert.equal(typeof release,"function");
+ values.q="READY-SKU";await events.input();
+ assert.match(count.textContent,/Showing 1–10 of 13 matching orders/);
+ const ready=[...records].filter(o=>o.status==="Ready").sort((a,b)=>b.id-a.id);
+ assert.deepEqual(queueActionIds(results.innerHTML),ready.slice(0,10).map(o=>o.id).sort((a,b)=>a-b));
+ assert.equal(h.run("orderUIState().trackingId"),ready[0].id);
+ release();await older;
+ assert.deepEqual(queueActionIds(results.innerHTML),ready.slice(0,10).map(o=>o.id).sort((a,b)=>a-b),"Obsolete filter response cannot replace current result");
+ h.fixture.orderQueueFailure=true;await clickPage("next");
+ assert.match(results.innerHTML,/data-ou-history-retry/);assert.deepEqual(queueActionIds(results.innerHTML),[]);
+ assert.doesNotMatch(tracking.innerHTML,/ORD-/);
+ const failed={...h.requests.filter(r=>r.endpoint==="/orders/queue").at(-1).query};assert.equal(failed.page,"2");
+ delete h.fixture.orderQueueFailure;await resultEvents.click({target:{closest:s=>s==="[data-ou-history-retry]"?{}:null}});
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/orders/queue").at(-1).query,failed);
+ assert.deepEqual(queueActionIds(results.innerHTML),ready.slice(10).map(o=>o.id).sort((a,b)=>a-b));
+ assert.match(count.textContent,/Showing 11–13 of 13 matching orders/);assert.equal(count.focused,true);
+ assert.equal(h.run("orderUIState().trackingId"),ready[10].id);
+ const before=h.requests.length;values.from="2026-12-20";values.to="2026-12-19";await events.input();
+ assert.equal(h.requests.length,before);assert.equal(count.textContent,"Invalid date range");assert.deepEqual(queueActionIds(results.innerHTML),[]);
+ assert.ok(h.requests.every(r=>r.method==="GET"&&r.endpoint!=="/orders"));
+});
+
+test("store queue traverses bounded pages in task-priority order and retains store-wide counts",async()=>{
+ const statuses=["Submitted","Confirmed","Ready","Completed","Cancelled"];
+ for(const role of ["manager","staff"]){
+  const h=await harness(role),records=Array.from({length:43},(_,i)=>orderFixture(3100+i,{
+   status:statuses[i%5],completed_at:i%5===3?date:null,
+   fulfillment:i%2?"Delivery":"Pickup",address:i%2?"Synthetic address":"",
+   contact:"QA customer "+i,payment_status:i%4===1?"Paid":"Unpaid",
+   line:{sku:"QA%_SKU-"+i}
+  }));
+  h.fixture.dashboardOrders=records;h.fixture.deliveryDay="2026-12-17";
+  const sorted=[...records].sort((a,b)=>statuses.indexOf(a.status)-statuses.indexOf(b.status)||b.id-a.id),seen=[];
+  const rows=markup=>[...markup.matchAll(/<tr(?:\s[^>]*)?>[\s\S]*?<\/tr>/g)].map(m=>m[0].match(/data-act="order:(\d+)"/)?.[1]).filter(Boolean).map(Number);
+  for(let offset=0;offset<sorted.length;offset+=10){
+   const requested=offset/10+1;h.run("orderUIState().historyPage="+requested);
+   const html=await h.render("Orders"),ids=rows(html);
+   assert.deepEqual(ids,sorted.slice(offset,offset+10).map(o=>o.id));seen.push(...ids);
+   assert.match(html,/Order queue pages/);
+   assert.match(html,new RegExp("Showing "+(offset+1)+"–"+Math.min(offset+10,43)+" of 43 matching orders · 43 total"));
+   queueCard(html,"Submitted","Awaiting confirmation",9);
+   queueCard(html,"Ready","Ready for handover",9);
+   assert.equal(h.run("state.orders.length"),ids.length);
+   assert.equal(h.run("orderUIState().trackingId"),ids[0]);
+   assert.equal(h.requests.filter(r=>r.endpoint==="/orders/queue").at(-1).query.page,String(requested));
+  }
+  assert.equal(new Set(seen).size,43);
+  queueFilters(h,{status:"Ready",q:"qa%_sku",fulfillment:"Delivery",payment:"Paid"});h.run("orderUIState().historyPage=99");
+  const matching=records.filter(o=>o.status==="Ready"&&o.fulfillment==="Delivery"&&o.payment_status==="Paid");
+  const html=await h.render("Orders");
+  assert.deepEqual(queueActionIds(html),matching.map(o=>o.id).sort((a,b)=>a-b));
+  assert.equal(h.run("orderUIState().historyPage"),1,"Server clamps requested page");
+  queueCard(html,"Ready","Ready for handover",9);
+  deliveryCard(html,"ready",records.filter(o=>o.status==="Ready"&&o.fulfillment==="Delivery").length);
+  deliveryCard(html,"completed-today",records.filter(o=>o.status==="Completed"&&o.fulfillment==="Delivery").length);
+  const last=h.requests.filter(r=>r.endpoint==="/orders/queue").at(-1);
+  assert.deepEqual(last.query,{status:"Ready",search:"qa%_sku",start:"",end:"",fulfillment:"Delivery",payment:"Paid",page:"99"});
+  assert.ok(h.requests.every(r=>r.method==="GET"&&r.endpoint!=="/orders"));
+ }
+});
+
+test("store queue rejects wrong scope, malformed paging, priority, filter echoes and delivery metadata",async()=>{
+ const h=await harness("manager");h.fixture.deliveryDay="2026-12-17";
+ h.fixture.dashboardOrders=Array.from({length:23},(_,i)=>orderFixture(3200+i,{
+  status:i<11?"Submitted":"Ready",fulfillment:"Delivery",address:"QA synthetic address"
+ }));
+ const malformed=[
+  x=>({...x,store_id:2}),x=>({...x,total:99}),x=>({...x,count:-1}),
+  x=>({...x,page:2}),x=>({...x,page_size:99}),x=>({...x,count:9}),
+  x=>({...x,counts:{...x.counts,Submitted:99}}),
+  x=>({...x,filters:{...x.filters,search:"unrequested"}}),
+  x=>({...x,items:x.items.slice(1)}),
+  x=>({...x,items:[...x.items].reverse()}),
+  x=>({...x,items:[x.items[0],...x.items.slice(0,-1)]}),
+  x=>({...x,items:[{...x.items[0],store_id:2},...x.items.slice(1)]}),
+  x=>({...x,items:[{...x.items[0],status:"Ready"},...x.items.slice(1)]}),
+  x=>({...x,delivery:{...x.delivery,ready:x.counts.Ready+1}}),
+  x=>({...x,delivery:{...x.delivery,completed_today:1}}),
+  x=>({...x,delivery:{...x.delivery,day:"2026-02-30"}}),
+  x=>({...x,delivery:{...x.delivery,ready:-1}}),
+  x=>({...x,delivery:{...x.delivery,other:0}}),
+  x=>({...x,extra:"Synthetic private debug"})
+ ];
+ for(const transform of malformed){
+  delete h.fixture.modifyQueuePage;
+  assert.match(await h.render("Orders"),/Showing 1–10 of 23 matching orders/);
+  h.fixture.modifyQueuePage=transform;
+  await assert.rejects(h.render("Orders"),/unavailable|invalid/i);
+  assert.ok(!h.run("state.orders")||h.run("state.orders.length")===0);
+ }
+ delete h.fixture.modifyQueuePage;
+ queueFilters(h,{status:"Submitted",q:"synthetic contact"});
+ h.fixture.modifyQueuePage=x=>({...x,items:[{...x.items[0],contact:"Wrong field",lines:x.items[0].lines.map(l=>({...l,name:"Other product",sku:"OTHER"}))},...x.items.slice(1)]});
+ await assert.rejects(h.render("Orders"),/unavailable|invalid/i);
+ delete h.fixture.modifyQueuePage;
+ assert.equal(h.requests.filter(r=>r.endpoint==="/orders").length,0);
+});
+
 test("order tracking uses actual submitted/completed timestamps and never invents dispatch events",async()=>{
  const h=await harness("manager");
  const created="2026-12-19T15:55:00Z",completed_at="2026-12-19T18:00:00Z";
@@ -3815,43 +3948,43 @@ test("order status shortcuts and selected tracking synchronize with live filters
  // Bind the real event handlers to the VM fixtures. The CI browser tests
  // exercise the actual DOM, keyboard and responsive implementation separately.
  h.run("orderBind()");
- events.input();
+ await events.input();
  assert.deepEqual(queueActionIds(result.innerHTML),[211,212,213,214,215,216]);
  assert.match(tracking.innerHTML,/ORD-0212/);
- resultEvents.click({target:{closest:()=>tracks[0]}});
+ await resultEvents.click({target:{closest:s=>s==="[data-ou-track]"?tracks[0]:null}});
  assert.match(tracking.innerHTML,/ORD-0211/);
  assert.equal(h.run("orderUIState().trackingId"),211);
  assert.equal(tracks[0].pressed,"true");assert.equal(tracks[1].pressed,"false");
- values.fulfillment="Delivery";events.input();
+ values.fulfillment="Delivery";await events.input();
  assert.deepEqual(queueActionIds(result.innerHTML),[213,214]);
  assert.match(tracking.innerHTML,/ORD-0213/);
  assert.match(tracking.innerHTML,/Dispatch and in-transit tracking are not available/);
- shortcuts[2].click();
+ await shortcuts[2].click();
  assert.equal(values.status,"Ready");assert.equal(values.fulfillment,"Delivery");
  assert.equal(shortcuts[2].pressed,"true");
  assert.deepEqual(queueActionIds(result.innerHTML),[214]);
  assert.match(tracking.innerHTML,/ORD-0214/);
  // The previously selected row is not visible: a stale track click cannot
  // restore its details while filters are active.
- resultEvents.click({target:{closest:()=>tracks[0]}});
+ await resultEvents.click({target:{closest:s=>s==="[data-ou-track]"?tracks[0]:null}});
  assert.match(tracking.innerHTML,/ORD-0214/);
- shortcuts[2].click();
+ await shortcuts[2].click();
  assert.equal(values.status,"");assert.equal(values.fulfillment,"Delivery");
  assert.equal(shortcuts[2].pressed,"false");
  assert.deepEqual(queueActionIds(result.innerHTML),[213,214]);
  assert.match(tracking.innerHTML,/ORD-0214/,"Keep selected order if still visible");
- values.from="2026-12-20";values.to="2026-12-19";events.input();
+ values.from="2026-12-20";values.to="2026-12-19";await events.input();
  assert.match(error.textContent,/Start date must not be after end date/);
  assert.match(count.textContent,/Invalid date range/);
  assert.deepEqual(queueActionIds(result.innerHTML),[]);
  assert.match(tracking.innerHTML,/No order selected/);
  assert.doesNotMatch(tracking.innerHTML,/ORD-0214/);
  assert.equal(h.run("orderUIState().trackingId"),null);
- values.from="";values.to="";events.input();
+ values.from="";values.to="";await events.input();
  assert.equal(error.textContent,"");
- assert.match(count.textContent,/2 of 6 orders/);
+ assert.match(count.textContent,/Showing 1–2 of 2 matching orders · 6 total/);
  assert.match(tracking.innerHTML,/ORD-0213/);
- values.q="missing";events.input();
+ values.q="missing";await events.input();
  assert.match(result.innerHTML,/No orders match your filters/);
  assert.match(tracking.innerHTML,/No order selected/);
  assert.ok(h.requests.every(r=>r.method==="GET"));
@@ -3931,23 +4064,26 @@ test("manual delivery cards use actual delivery-only ready and completion counts
  assert.match(shortcut,/Delivery orders/i);
  assert.match(shortcut,/aria-pressed="true"/);
  assert.deepEqual(queueActionIds(html),[501,502,503,504,505,506,507,508]);
- h.context.deliveryRows=deliveryBoundaryOrders;
+
  // Explicit calendar boundary: April 9 in Manila is April 8 16:00 UTC
  // through April 9 15:59:59 UTC. Completion date, not creation, is used.
- const summary=now=>h.run('orderUIDeliverySummary(deliveryRows,{fulfillment:"Delivery"},new Date('+JSON.stringify(now)+'))');
- for(const [now,count] of [["2030-04-08T15:59:59Z",1],["2030-04-08T16:00:00Z",2],["2030-04-09T15:59:59Z",2],["2030-04-09T16:00:00Z",1]]){
-  const result=summary(now);
+
+ for(const [day,count] of [["2030-04-08",1],["2030-04-09",2],["2030-04-10",1]]){
+  h.fixture.deliveryDay=day;
+  const result=await h.render("Orders");
   deliveryCard(result,"ready",2);
   deliveryCard(result,"completed-today",count);
   deliveryCard(result,"transit","Unavailable");
   deliveryCard(result,"delayed","Unavailable");
  }
  // The delivery summary is store-wide, independent of the query filters.
- h.context.deliveryFilters={fulfillment:"Delivery",q:"not an order",status:"Cancelled",payment:"Unpaid",from:"2040-01-01",to:"2040-01-02"};
- const filteredSummary=h.run('orderUIDeliverySummary(deliveryRows,deliveryFilters,new Date("2030-04-09T05:00:00Z"))');
+ h.fixture.deliveryDay="2030-04-09";
+ queueFilters(h,{fulfillment:"Delivery",q:"not an order",status:"Cancelled",payment:"Unpaid",from:"2040-01-01",to:"2040-01-02"});
+ const filteredSummary=await h.render("Orders");
  deliveryCard(filteredSummary,"ready",2);
  deliveryCard(filteredSummary,"completed-today",2);
- const empty=h.run('orderUIDeliverySummary([],{fulfillment:"Delivery"},new Date("2030-04-09T05:00:00Z"))');
+ h.fixture.dashboardOrders=[];queueFilters(h,{fulfillment:"Delivery"});
+ const empty=await h.render("Orders");
  deliveryCard(empty,"ready",0);
  deliveryCard(empty,"completed-today",0);
  deliveryCard(empty,"transit","Unavailable");
@@ -3978,6 +4114,7 @@ test("manual delivery presentation preserves store scope and ordinary pickup fil
   assert.match(noMatches,/No orders match your filters/i);
   assert.deepEqual(queueActionIds(noMatches),[]);
   h.fixture.dashboardOrders=[deliveryFixture(511,{store_id:2})];
+  queueFilters(h,{fulfillment:"Delivery"});
   await assert.rejects(h.render("Orders"),/Order data unavailable/i);
   assert.equal(h.run("state.orders"),null);
   assert.equal(h.run('applyRoute("#/delivery")'),false);
@@ -4024,11 +4161,11 @@ test("manual delivery shortcut toggles the fulfillment filter without losing liv
  })[s]||fallback(s);
  h.context.document.querySelectorAll=s=>s==="[data-ou-delivery]"?[delivery]:allFallback(s);
  h.run("orderBind()");
- events.input();
+ await events.input();
  assert.equal(delivery.pressed,"false");
  assert.deepEqual(queueActionIds(result.innerHTML),[]);
  assert.equal(typeof deliveryEvents.click,"function");
- deliveryEvents.click();
+ await deliveryEvents.click();
  assert.equal(values.fulfillment,"Delivery");
  assert.equal(values.status,"Ready");
  assert.equal(values.payment,"Paid");
@@ -4036,12 +4173,12 @@ test("manual delivery shortcut toggles the fulfillment filter without losing liv
  assert.deepEqual(queueActionIds(result.innerHTML),[502]);
  assert.match(tracking.innerHTML,/ORD-0502/);
  deliveryCard(summary.innerHTML,"ready",2);
- values.fulfillment="Pickup";events.input();
+ values.fulfillment="Pickup";await events.input();
  assert.equal(delivery.pressed,"false");
  assert.deepEqual(queueActionIds(result.innerHTML),[]);
- values.status="";values.payment="";values.q="";deliveryEvents.click();
+ values.status="";values.payment="";values.q="";await deliveryEvents.click();
  assert.deepEqual(queueActionIds(result.innerHTML),[501,502,503,504,505,506,507,508]);
- deliveryEvents.click();
+ await deliveryEvents.click();
  assert.equal(values.fulfillment,"");
  assert.equal(delivery.pressed,"false");
  assert.deepEqual(queueActionIds(result.innerHTML),deliveryBoundaryOrders.map(o=>o.id).sort((a,b)=>a-b));
