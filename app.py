@@ -1020,11 +1020,22 @@ def inventory_snapshot(c,sid,category):
         WHERE (CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
         AND l.active=1""",(sid,sid,category,category))
 
+# One completed-line population for daily sales, CSV and scoped detail.
+SALES_REPORT_JOIN="""orders o JOIN order_lines ol ON ol.order_id=o.id
+    JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id"""
+SALES_REPORT_SCOPE="""o.status='Completed' AND (CAST(? AS BIGINT) IS NULL OR l.store_id=?)
+    AND (?='' OR l.category=?) AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=?"""
+SALES_REPORT_TOTALS="""COALESCE(SUM((ol.qty-ol.returned)*ol.price),0) AS sales,
+    COALESCE(SUM(ol.qty-ol.returned),0) AS units"""
+SALES_DETAIL_FIELDS="""o.id AS order_id,o.store_id,substr(o.completed_at,1,10) AS date,
+    ol.id AS line_id,ol.listing_id,ol.name,ol.sku,ol.unit,l.category,ol.qty,ol.returned,ol.price"""
+
 def report(c,u,start,end,category,store_id=None,include_movements=True):
     sid=report_window(u,start,end,store_id)
-    w="(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)"; args=(sid,sid,category,category)
     inv=inventory_snapshot(c,sid,category)
-    sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date, SUM((ol.qty-ol.returned)*ol.price) AS sales, SUM(ol.qty-ol.returned) AS units FROM orders o JOIN order_lines ol ON ol.order_id=o.id JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id WHERE o.status='Completed' AND {w} AND substr(o.completed_at,1,10)>=? AND substr(o.completed_at,1,10)<=? GROUP BY date ORDER BY date""",args+(start,end))
+    sales=rows(c,f"""SELECT substr(o.completed_at,1,10) AS date,{SALES_REPORT_TOTALS}
+        FROM {SALES_REPORT_JOIN} WHERE {SALES_REPORT_SCOPE} GROUP BY date ORDER BY date""",
+        (sid,sid,category,category,start,end))
     os=order_status_report(c,sid,start,end,category)
     procurement=procurement_status_report(c,sid,start,end,category)
     for record in sales:
@@ -1048,17 +1059,37 @@ def sales_detail(request:Request,date:str,category:str="",u=Depends(auth)):
     if len(category)>500 or "\x00" in category: fail(422,"Invalid category")
     with authorized_db(u) as c:
         sid=store(u)
-        items=rows(c,"""SELECT o.id AS order_id,o.store_id,substr(o.completed_at,1,10) AS date,
-            ol.id AS line_id,ol.listing_id,ol.name,ol.sku,ol.unit,l.category,
-            ol.qty,ol.returned,ol.price
-            FROM orders o JOIN order_lines ol ON ol.order_id=o.id
-            JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id
-            WHERE o.status='Completed' AND o.store_id=? AND substr(o.completed_at,1,10)=?
-            AND (?='' OR l.category=?)
-            ORDER BY o.id,ol.id LIMIT 501""",(sid,date,category,category))
+        items=rows(c,f"""SELECT {SALES_DETAIL_FIELDS}
+            FROM {SALES_REPORT_JOIN} WHERE {SALES_REPORT_SCOPE}
+            ORDER BY o.id,ol.id LIMIT 501""",(sid,sid,category,category,date,date))
         # Never claim partial detail reconciles to a whole-day aggregate.
         if len(items)>500: fail(422,"Completion date exceeds the supported 500-line detail limit")
         return {"date":date,"category":category,"store_id":sid,"items":items}
+
+@app.get("/api/v1/reports/sales-detail-page")
+def sales_detail_page(request:Request,date:str,category:str="",u=Depends(auth)):
+    require(u,"manager")
+    params=request.query_params
+    if any(k not in ("date","category","limit","before_id") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid sales detail filters")
+    try: parse_date(date)
+    except ValueError: fail(422,"Invalid completion date")
+    if len(category)>500 or "\x00" in category: fail(422,"Invalid category")
+    limit=audit_positive(params.get("limit","25"),"page size",50)
+    before=audit_positive(params["before_id"],"cursor") if "before_id" in params else None
+    with authorized_db(u) as c:
+        sid=store(u)
+        args=(sid,sid,category,category,date,date)
+        where=SALES_REPORT_SCOPE
+        totals=one(c,f"SELECT COUNT(*) AS count,{SALES_REPORT_TOTALS} FROM {SALES_REPORT_JOIN} WHERE {where}",args)
+        if before is not None:
+            where+=" AND ol.id<?"; args+=(before,)
+        matches=rows(c,f"""SELECT {SALES_DETAIL_FIELDS} FROM {SALES_REPORT_JOIN}
+            WHERE {where} ORDER BY ol.id DESC LIMIT ?""",args+(limit+1,))
+        page=matches[:limit]
+        return {"date":date,"category":category,"store_id":sid,
+                **{k:int(totals[k]) for k in ("count","sales","units")},"limit":limit,
+                "before_id":before,"items":page,"next_before_id":page[-1]["line_id"] if len(matches)>limit else None}
 
 @app.get("/api/v1/reports/export")
 def export(request:Request,start:str="2000-01-01",end:str="2099-12-31",category:str="",store_id:str|None=None,u=Depends(auth)):
