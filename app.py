@@ -698,6 +698,20 @@ def notifications(u=Depends(auth)):
             sid=n.pop("stock_store_id")
             if sid is not None: n.update(kind="stock_alert",store_id=sid)
         return result
+@app.get("/api/v1/notifications/summary")
+def notification_summary(request:Request,u=Depends(auth)):
+    # Navigation needs counts only, not the entire private message history.
+    # Use the exact same recipient/current-store predicate as the inbox and
+    # broad read update; the client cannot choose a recipient or store.
+    if request.query_params: fail(422,"Unexpected notification summary filter")
+    with authorized_db(u) as c:
+        summary=one(c,"""SELECT COUNT(*) AS total,
+            COUNT(CASE WHEN read=0 THEN 1 END) AS unread,
+            COUNT(CASE WHEN read IN (0,1) THEN 1 END) AS valid
+            FROM notifications WHERE user_id=? AND (stock_store_id IS NULL OR stock_store_id=?)""",notification_scope(u))
+        if summary["valid"]!=summary["total"]: fail(503,"Notification count unavailable")
+        return {"user_id":u["id"],"total":summary["total"],"unread":summary["unread"]}
+
 @app.post("/api/v1/notifications/read")
 def mark_read(u=Depends(auth)):
     with authorized_db(u,True) as c:
