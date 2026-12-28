@@ -651,5 +651,129 @@ class PreviewLoaderGuard(unittest.TestCase):
                     load_preview_purchase_order(None, **{**valid, **change})
 
 
+def draft_payload():
+    return {
+        "supplier_id": 12, "eta": ETA,
+        "lines": [{"listing_id": 33, "qty": 3, "cost": 209},
+                  {"listing_id": 31, "qty": 10, "cost": 511}],
+    }
+
+
+class PreviewDraftContract(unittest.TestCase):
+    def normalize(self, payload, store_id=11):
+        from purchasing_v2 import _normalize_preview_draft
+        return _normalize_preview_draft(payload, store_id)
+
+    def test_normalization_preserves_line_order_and_copies_payload(self):
+        original = draft_payload()
+        before = copy.deepcopy(original)
+        output = self.normalize(original)
+        self.assertEqual(output, {"store_id": 11, **before})
+        self.assertEqual(original, before)
+        self.assertIsNot(output["lines"], original["lines"])
+        self.assertIsNot(output["lines"][0], original["lines"][0])
+        output["lines"][0]["qty"] = 1
+        self.assertEqual(original, before)
+        other = copy.deepcopy(before)
+        other["lines"].reverse()
+        self.assertEqual(self.normalize(other)["lines"], other["lines"])
+        self.assertNotEqual(self.normalize(other), self.normalize(before))
+
+    def test_payload_shape_and_scope_must_be_exact(self):
+        base = draft_payload()
+        for candidate in (None, [], {}, {**base, "store_id": 11},
+                          {**base, "ignored": True}, {**base, "lines": []},
+                          {**base, "lines": None},
+                          {**base, "lines": [None]},
+                          {**base, "lines": [{**base["lines"][0], "status": "Approved"}]},
+                          {"supplier_id": 12, "lines": base["lines"]},
+                          {**base, "lines": [{"listing_id": 33, "qty": 3}]},
+                          {**base, "lines": [base["lines"][0], base["lines"][0]]}):
+            with self.subTest(candidate=candidate), self.assertRaises(ProjectionError):
+                self.normalize(candidate)
+        for invalid_store in (0, -1, True, "11", MAX_I32+1):
+            with self.subTest(store=invalid_store), self.assertRaises(ProjectionError):
+                self.normalize(base, invalid_store)
+
+    def test_integer_and_canonical_calendar_date_bounds(self):
+        base = draft_payload()
+        for field in ("supplier_id", "listing_id", "qty", "cost"):
+            values = [False, True, -1, 1.0, "1", None, MAX_I32+1]
+            if field != "cost":
+                values.append(0)
+            for value in values:
+                candidate = copy.deepcopy(base)
+                if field == "supplier_id":
+                    candidate[field] = value
+                else:
+                    candidate["lines"][0][field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(ProjectionError):
+                    self.normalize(candidate)
+        for bad_date in ("2027-2-01", "2027-02-29", "2027-01-01 ", "", None,
+                         "2027-01-01T00:00:00Z"):
+            with self.subTest(eta=bad_date), self.assertRaises(ProjectionError):
+                self.normalize({**base, "eta": bad_date})
+        self.assertEqual(self.normalize({**base, "eta": "2028-02-29"})["eta"], "2028-02-29")
+        self.assertEqual(self.normalize({**base, "lines": [{"listing_id": MAX_I32,
+                     "qty": MAX_I32, "cost": 0}]})["lines"][0]["cost"], 0)
+
+    def test_line_count_and_exact_aggregate_cost_bounds(self):
+        base = draft_payload()
+        def lines(n):
+            return [{"listing_id": i+1, "qty": 1, "cost": 0} for i in range(n)]
+        self.assertEqual(len(self.normalize({**base, "lines": lines(1)})["lines"]), 1)
+        self.assertEqual(len(self.normalize({**base, "lines": lines(50)})["lines"]), 50)
+        with self.assertRaises(ProjectionError):
+            self.normalize({**base, "lines": lines(51)})
+        # Each line fits individually; the combined centavo total does not.
+        excessive = [{"listing_id": i+1, "qty": MAX_I32, "cost": 3_000_000}
+                     for i in range(2)]
+        self.assertLess(excessive[0]["qty"]*excessive[0]["cost"], MAX_SAFE)
+        self.assertGreater(sum(x["qty"]*x["cost"] for x in excessive), MAX_SAFE)
+        for over in (excessive, [{"listing_id": 1, "qty": MAX_I32, "cost": MAX_I32}]):
+            with self.assertRaises(ProjectionError):
+                self.normalize({**base, "lines": over})
+
+    def test_creation_ack_is_allowlisted_and_independent_of_mutable_state(self):
+        from purchasing_v2 import _draft_ack
+        raw = snapshot()
+        draft = copy.deepcopy(raw)
+        blank_states(draft, [("Draft", 0), ("Draft", 0)])
+        ack = _draft_ack(project_purchase_order(**draft))
+        expected = {"id": 88, "store_id": 11, "supplier_id": 12, "eta": ETA,
+                    "created": CREATED, "legacy_po_id": None, "created_state": "Draft",
+                    "line_count": 2, "ordered_cost": 10*511+3*209,
+                    "lines": [{"id": 41, "line_no": 1, "listing_id": 31,
+                               "qty": 10, "cost": 511},
+                              {"id": 43, "line_no": 2, "listing_id": 33,
+                               "qty": 3, "cost": 209}]}
+        self.assertEqual(ack, expected)
+        # Live detail might now be partial and supplier/listing labels renamed;
+        # replay acknowledgement still represents the original creation event.
+        raw["supplier"]["name"] = "Renamed supplier"
+        raw["listings"][0]["name"] = "Renamed item"
+        self.assertEqual(_draft_ack(project_purchase_order(**raw)), expected)
+
+    def test_creation_environment_identity_and_payload_guard_before_driver(self):
+        import os
+        from unittest.mock import patch
+        from purchasing_v2 import create_preview_purchase_draft
+        valid = dict(session_digest="a"*64, user_id=1, role="manager", store_id=11,
+                     key="synthetic-preview-key", payload=draft_payload())
+        for env in ({}, {"AGRIGROW_ENV": "production"}, {"AGRIGROW_ENV": "development"},
+                    {"AGRIGROW_ENV": "ci", "VERCEL": "1"}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ProjectionError):
+                    create_preview_purchase_draft(None, **valid)
+        with patch.dict(os.environ, {"AGRIGROW_ENV": "ci"}, clear=True):
+            for change in ({"session_digest": "not-a-digest"}, {"role": "staff"},
+                           {"role": "admin"}, {"role": "farmer"}, {"store_id": False},
+                           {"user_id": 0}, {"key": ""}, {"key": " "},
+                           {"key": "z"*151}, {"key": 1}, {"payload": {}},
+                           {"payload": {"supplier_id": True, "eta": ETA, "lines": []}}):
+                with self.subTest(change=change), self.assertRaises(ProjectionError):
+                    create_preview_purchase_draft(None, **{**valid, **change})
+
+
 if __name__ == "__main__":
     unittest.main()

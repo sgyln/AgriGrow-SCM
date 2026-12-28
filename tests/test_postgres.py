@@ -464,6 +464,191 @@ class PostgresIntegration(unittest.TestCase):
                             self.assertEqual(staff_actual,project_purchase_order(role="staff",
                                 store_id=store,header_id=hid,**snapshot))
                             assert_staff_redacted(staff_actual)
+                        # Exercise the isolated draft writer with a real manager
+                        # session and committed disposable sources. These rows
+                        # are deliberately removed before legacy API/report gates.
+                        from purchasing_v2 import create_preview_purchase_draft
+                        draft_supplier=owner.execute("""INSERT INTO agrigrow.suppliers
+                            (store_id,name,lead_days) VALUES(%s,'CI v2 draft supplier',1)
+                            RETURNING id""",(store,)).fetchone()[0]
+                        foreign_draft_supplier=owner.execute("""INSERT INTO agrigrow.suppliers
+                            (store_id,name,lead_days) VALUES(%s,'CI v2 foreign supplier',1)
+                            RETURNING id""",(foreign_store,)).fetchone()[0]
+                        def draft_listing(sid,sku):
+                            return owner.execute("""INSERT INTO agrigrow.listings
+                                (store_id,sku,name,category,unit,price)
+                                VALUES(%s,%s,'CI v2 draft listing','CI preview','bag',100)
+                                RETURNING id""",(sid,sku)).fetchone()[0]
+                        draft_lid1=draft_listing(store,"CI-V2-DRAFT-1")
+                        draft_lid2=draft_listing(store,"CI-V2-DRAFT-2")
+                        foreign_draft_lid=draft_listing(foreign_store,"CI-V2-DRAFT-F")
+                        draft_args=dict(session_digest=manager_digest,user_id=manager,
+                                        role="manager",store_id=store)
+                        draft_key="ci-v2-draft-preview-create"
+                        fail_key="ci-v2-draft-preview-fail"
+                        draft_payload={"supplier_id":draft_supplier,"eta":"2027-01-01","lines":[
+                            {"listing_id":draft_lid1,"qty":2,"cost":100},
+                            {"listing_id":draft_lid2,"qty":3,"cost":200}]}
+                        def draft_state():
+                            return (legacy_snapshot(),
+                                    owner.execute("SELECT * FROM agrigrow.po_headers_v2 ORDER BY id").fetchall(),
+                                    owner.execute("SELECT * FROM agrigrow.po_header_lines_v2 ORDER BY po_id").fetchall())
+                        try:
+                            before_draft=draft_state()
+                            # Same actor/key/body on independent connections
+                            # serializes into one group and one immutable reply.
+                            def race_draft(_):
+                                with psycopg.connect(TEST_URL,autocommit=True) as connection:
+                                    return create_preview_purchase_draft(connection,**draft_args,
+                                        key=draft_key,payload=draft_payload)
+                            with ThreadPoolExecutor(max_workers=2) as pool:
+                                created=list(pool.map(race_draft,range(2)))
+                            self.assertEqual(created[0],created[1])
+                            draft=created[0]
+                            draft_id=draft["id"]
+                            self.assertEqual((draft["store_id"],draft["supplier_id"],draft["eta"],
+                                draft["legacy_po_id"],draft["created_state"],draft["line_count"],draft["ordered_cost"]),
+                                (store,draft_supplier,"2027-01-01",None,"Draft",2,800))
+                            self.assertEqual([(line["line_no"],line["listing_id"],line["qty"],line["cost"])
+                                              for line in draft["lines"]],
+                                             [(1,draft_lid1,2,100),(2,draft_lid2,3,200)])
+                            read=load_preview_purchase_order(owner,**draft_args,header_id=draft_id)
+                            self.assertEqual((read["status"],read["line_count"],read["ordered_cost"]),
+                                             ("Draft",2,800))
+                            self.assertEqual([line["id"] for line in draft["lines"]],
+                                             [line["id"] for line in read["lines"]])
+                            assert_staff_redacted(load_preview_purchase_order(owner,
+                                **{**staff_args,"header_id":draft_id}))
+                            after_draft=draft_state()
+                            self.assertEqual(len(after_draft[1]),len(before_draft[1])+1)
+                            self.assertEqual(len(after_draft[2]),len(before_draft[2])+2)
+                            self.assertEqual(len(after_draft[0]["pos"]),len(before_draft[0]["pos"])+2)
+                            self.assertEqual(len(after_draft[0]["audit"]),len(before_draft[0]["audit"])+1)
+                            self.assertEqual(len(after_draft[0]["idempotency"]),len(before_draft[0]["idempotency"])+1)
+                            for table in ("receipts","movements","listings"):
+                                self.assertEqual(after_draft[0][table],before_draft[0][table])
+                            self.assertEqual(create_preview_purchase_draft(owner,**draft_args,
+                                key=draft_key,payload=draft_payload),draft)
+                            # Historical creation acknowledgement must not lie
+                            # about current status or reinsert lines after
+                            # the synthetic group advances.
+                            owner.execute("""UPDATE agrigrow.pos SET status='Approved'
+                                WHERE id IN (SELECT po_id FROM agrigrow.po_header_lines_v2
+                                             WHERE header_id=%s)""",(draft_id,))
+                            try:
+                                self.assertEqual(load_preview_purchase_order(owner,**draft_args,
+                                    header_id=draft_id)["status"],"Approved")
+                                self.assertEqual(create_preview_purchase_draft(owner,**draft_args,
+                                    key=draft_key,payload=draft_payload),draft)
+                            finally:
+                                owner.execute("""UPDATE agrigrow.pos SET status='Draft'
+                                    WHERE id IN (SELECT po_id FROM agrigrow.po_header_lines_v2
+                                                 WHERE header_id=%s)""",(draft_id,))
+                            self.assertEqual(draft_state(),after_draft)
+                            # Do not return an inconsistent cached receipt, even
+                            # if its key and fingerprint match the request.
+                            stored=owner.execute("""SELECT response FROM agrigrow.idempotency
+                                WHERE user_id=%s AND operation='po-v2-create-preview' AND key=%s""",
+                                (manager,draft_key)).fetchone()[0]
+                            import json
+                            for corrupt in ('invalid-json',json.dumps({**draft,"ordered_cost":801})):
+                                owner.execute("""UPDATE agrigrow.idempotency SET response=%s
+                                    WHERE user_id=%s AND operation='po-v2-create-preview' AND key=%s""",
+                                    (corrupt,manager,draft_key))
+                                try:
+                                    with self.assertRaises(ProjectionError):
+                                        create_preview_purchase_draft(owner,**draft_args,
+                                            key=draft_key,payload=draft_payload)
+                                finally:
+                                    owner.execute("""UPDATE agrigrow.idempotency SET response=%s
+                                        WHERE user_id=%s AND operation='po-v2-create-preview' AND key=%s""",
+                                        (stored,manager,draft_key))
+                            self.assertEqual(draft_state(),after_draft)
+                            wrong_inputs=(
+                                ({**draft_args,"role":"staff"},draft_payload,fail_key),
+                                ({"session_digest":staff_digest,"user_id":staff_uid,"role":"staff",
+                                  "store_id":store},draft_payload,fail_key),
+                                ({"session_digest":staff_digest,"user_id":staff_uid,"role":"manager",
+                                  "store_id":store},draft_payload,fail_key),
+                                ({**draft_args,"store_id":foreign_store},draft_payload,fail_key),
+                                ({"session_digest":foreign_digest,"user_id":foreign_uid,"role":"manager",
+                                  "store_id":foreign_store},draft_payload,fail_key),
+                                ({**draft_args,"session_digest":secrets.token_hex(32)},draft_payload,fail_key),
+                                (draft_args,{**draft_payload,"supplier_id":foreign_draft_supplier},fail_key),
+                                (draft_args,{**draft_payload,"lines":[draft_payload["lines"][0],
+                                  {"listing_id":foreign_draft_lid,"qty":3,"cost":200}]},fail_key),
+                                (draft_args,{**draft_payload,"eta":"2027-01-02"},draft_key),
+                                (draft_args,{**draft_payload,"lines":[{**draft_payload["lines"][0],"qty":3},
+                                  draft_payload["lines"][1]]},draft_key),
+                            )
+                            for candidate,body,key_value in wrong_inputs:
+                                with self.assertRaises(ProjectionError):
+                                    create_preview_purchase_draft(owner,**candidate,key=key_value,payload=body)
+                                self.assertEqual(draft_state(),after_draft)
+                            # Inactive source is forbidden for fresh creates,
+                            # but immutable exact replay survives deactivation.
+                            owner.execute("UPDATE agrigrow.listings SET active=0 WHERE id=%s",(draft_lid2,))
+                            try:
+                                inactive_state=draft_state()
+                                with self.assertRaises(ProjectionError):
+                                    create_preview_purchase_draft(owner,**draft_args,
+                                        key=fail_key,payload=draft_payload)
+                                self.assertEqual(create_preview_purchase_draft(owner,**draft_args,
+                                    key=draft_key,payload=draft_payload),draft)
+                                self.assertEqual(draft_state(),inactive_state)
+                            finally:
+                                owner.execute("UPDATE agrigrow.listings SET active=1 WHERE id=%s",(draft_lid2,))
+                            self.assertEqual(draft_state(),after_draft)
+                            with psycopg.connect(runtime,autocommit=True) as restricted:
+                                with self.assertRaises(ProjectionError):
+                                    create_preview_purchase_draft(restricted,**draft_args,
+                                        key=fail_key,payload=draft_payload)
+                            self.assertEqual(draft_state(),after_draft)
+                            with owner.transaction():
+                                with self.assertRaises(ProjectionError):
+                                    create_preview_purchase_draft(owner,**draft_args,
+                                        key=fail_key,payload=draft_payload)
+                            with patch.dict(os.environ,{"AGRIGROW_ENV":"development"}):
+                                with self.assertRaises(ProjectionError):
+                                    create_preview_purchase_draft(owner,**draft_args,
+                                        key=fail_key,payload=draft_payload)
+                            with psycopg.connect(make_conninfo(TEST_URL,dbname="postgres"),
+                                                 autocommit=True) as wrong_db:
+                                with self.assertRaises(ProjectionError):
+                                    create_preview_purchase_draft(wrong_db,**draft_args,
+                                        key=fail_key,payload=draft_payload)
+                            self.assertEqual(draft_state(),after_draft)
+                            # Inject a disposable SQL constraint that rejects
+                            # the second line only, after otherwise valid input.
+                            # All header/line/audit/key writes must roll back.
+                            owner.execute("""ALTER TABLE agrigrow.pos ADD CONSTRAINT
+                                ci_v2_preview_draft_fault CHECK (qty <> 7777)""")
+                            try:
+                                fault_payload={**draft_payload,"lines":[draft_payload["lines"][0],
+                                    {**draft_payload["lines"][1],"qty":7777}]}
+                                with self.assertRaises(ProjectionError):
+                                    create_preview_purchase_draft(owner,**draft_args,
+                                        key=fail_key,payload=fault_payload)
+                                self.assertEqual(draft_state(),after_draft)
+                            finally:
+                                owner.execute("ALTER TABLE agrigrow.pos DROP CONSTRAINT ci_v2_preview_draft_fault")
+                        finally:
+                            # Only disposable synthetic rows/keys, never the
+                            # legacy preview rows or a production database.
+                            owner.execute("""DELETE FROM agrigrow.audit
+                                WHERE entity='PO V2 Preview' AND ref IN
+                                (SELECT id FROM agrigrow.po_headers_v2 WHERE supplier_id=%s)""",(draft_supplier,))
+                            owner.execute("""DELETE FROM agrigrow.idempotency WHERE user_id=%s
+                                AND operation='po-v2-create-preview' AND key IN (%s,%s)""",
+                                (manager,draft_key,fail_key))
+                            owner.execute("DELETE FROM agrigrow.po_header_lines_v2 WHERE supplier_id=%s",(draft_supplier,))
+                            owner.execute("DELETE FROM agrigrow.po_headers_v2 WHERE supplier_id=%s",(draft_supplier,))
+                            owner.execute("DELETE FROM agrigrow.pos WHERE supplier_id=%s",(draft_supplier,))
+                            owner.execute("DELETE FROM agrigrow.listings WHERE id IN (%s,%s,%s)",
+                                (draft_lid1,draft_lid2,foreign_draft_lid))
+                            owner.execute("DELETE FROM agrigrow.suppliers WHERE id IN (%s,%s)",
+                                (draft_supplier,foreign_draft_supplier))
+                        self.assertEqual(legacy_snapshot(),before_preview)
                         # Valid active session for another store cannot read this
                         # otherwise valid, existing header. Reject stale identity
                         # even when caller presents a valid digest.
