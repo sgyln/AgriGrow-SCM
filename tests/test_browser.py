@@ -5627,7 +5627,7 @@ class BrowserAcceptance(unittest.TestCase):
                 if details.get_attribute("open") is None:
                     details.get_by_text("Purchasing source totals", exact=True).click()
                 self.expect(details.locator("table")).to_be_visible()
-                self.assertEqual([row.locator("td").all_inner_texts()
+                self.assertEqual([row.locator("td").all_inner_texts()[:5]
                                   for row in details.locator("tbody tr").all()], expected)
             else:
                 self.expect(panel).to_contain_text("No matching purchase orders")
@@ -5674,6 +5674,26 @@ class BrowserAcceptance(unittest.TestCase):
         manager.locator('#biReportFilters input[name="end"]').fill("2097-04-22")
         manager.locator('#biReportFilters select[name="category"]').select_option(value="Tools")
         verify(manager, manager_expected)
+        # Actual manager-only transaction references use the same applied
+        # report population, even with unsubmitted edits in the filter form.
+        for width in (390,1024):
+            manager.set_viewport_size({"width":width,"height":900})
+            with manager.expect_request("**/api/v1/reports/procurement-detail?*") as sent:
+                manager.get_by_role("button",name="View purchase orders with status Partial",exact=True).click()
+            self.assertEqual(parse_qs(urlsplit(sent.value.url).query),
+                             {"start":[day],"end":[day],"category":[category],"status":["Partial"],"limit":["25"]})
+            detail=manager.locator("#biPurchaseDetail")
+            self.expect(detail).to_contain_text("15 ordered · 6 accepted · 9 outstanding")
+            self.expect(detail).to_contain_text(f"PO-{pos[0]:04d}")
+            self.expect(detail).to_contain_text(f"PO-{pos[1]:04d}")
+            self.expect(detail).not_to_contain_text(f"PO-{pos[6]:04d}")
+            self.expect(detail).to_contain_text("pack")
+            self.expect(detail).to_contain_text("kg")
+            self.expect(detail).not_to_contain_text("123456")
+            self.expect(detail.locator("tbody tr")).to_have_count(2)
+            self.no_page_overflow(manager)
+            detail.get_by_role("button",name="Close detail",exact=True).click()
+            self.expect(detail.locator("table")).to_have_count(0)
         self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
         self.expect(manager.locator('#biReportFilters input[name="start"]')).to_have_value("2097-04-22")
         self.expect(manager.locator(".bi-scope-bar")).to_contain_text(category)
@@ -5686,6 +5706,7 @@ class BrowserAcceptance(unittest.TestCase):
         verify(admin, aggregate_expected)
         self.expect(store_selector).to_have_value("2")
         self.expect(admin.get_by_role("button", name="Open purchase orders", exact=True)).to_have_count(0)
+        self.expect(admin.get_by_role("button",name="View purchase orders with status Partial",exact=True)).to_have_count(0)
         admin.get_by_role("button", name="Apply filters", exact=True).click()
         self.ready(admin, "Business intelligence")
         self.expect(admin.locator(".bi-scope-bar")).not_to_contain_text("All stores (aggregate)")

@@ -946,6 +946,24 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(endpoint,headers=ah,params=[*po_filters.items(),("store_id",store),("store_id",report_stores[1])]).status_code,422)
                     for invalid_range in ({"start":"2044-07-04"},{"end":"2044-02-30"},{"start":"2044-W26-5"}):
                         self.assertEqual(client.get(endpoint,headers=ah,params={**po_filters,**invalid_range}).status_code,422)
+                detail_path="/api/v1/reports/procurement-detail"
+                query={**po_filters,"status":"Approved","limit":1}
+                response=client.get(detail_path,headers=active_mh,params=query)
+                self.assertEqual(response.status_code,200,response.text)
+                page=response.json()
+                self.assertEqual((page["store_id"],page["count"],page["ordered"],page["received"]),(store,2,16,0))
+                self.assertEqual(page["items"][0]["sku"],"CI-PC-B")
+                self.assertEqual(page["items"][0]["ordered"],5)
+                self.assertEqual(set(page["items"][0]),{"id","store_id","status","date","listing_id","sku","category","unit","ordered","received"})
+                self.assertEqual(page["next_before_id"],page["items"][0]["id"])
+                older=client.get(detail_path,headers=active_mh,params={**query,"before_id":page["next_before_id"]}).json()
+                self.assertEqual((older["count"],older["ordered"],older["received"],older["next_before_id"]),(2,16,0,None))
+                self.assertEqual(older["items"][0]["sku"],"CI-PC-A")
+                other=client.get(detail_path,headers=mh2,params={**query,"status":"Partial"}).json()
+                self.assertEqual((other["store_id"],other["count"],other["ordered"],other["received"]),(report_stores[1],1,9,2))
+                self.assertEqual(client.get(detail_path,headers=active_mh,params={**query,"store_id":store}).status_code,422)
+                for headers in (ah,fh,sh):
+                    self.assertEqual(client.get(detail_path,headers=headers,params=query).status_code,403)
                 # Current inventory CSV shares active-listing scope with BI;
                 # validate manager detail versus admin aggregates under the
                 # same restricted runtime role. No new database grants.

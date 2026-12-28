@@ -1104,6 +1104,33 @@ class SecurityRegressions(unittest.TestCase):
             for invalid_range in ({"start": "2044-07-04"}, {"end": "2044-02-30"}, {"start": "2044-W26-5"}):
                 self.assertEqual(self.get(endpoint, "admin", params={**params, **invalid_range}).status_code, 422)
 
+        # The manager reference register shares the exact aggregate population
+        # and quantities, including inactive listing/supplier history.
+        detail="/reports/procurement-detail"
+        query={**params,"status":"Approved","limit":1}
+        response=self.get(detail,"manager",params=query)
+        self.assertEqual(response.status_code,200,response.text)
+        page=response.json()
+        self.assertEqual(page,{"start":day,"end":day,"category":category,"status":"Approved","store_id":1,
+            "count":2,"ordered":16,"received":0,"limit":1,"before_id":None,"next_before_id":fixture_pos[1],
+            "items":[{"id":fixture_pos[1],"store_id":1,"status":"Approved","date":day,
+                      "listing_id":second,"sku":"QA-PC-B","category":category,"unit":"bag","ordered":5,"received":0}]})
+        self.assertNotIn(marker,response.text)
+        self.assertNotIn("987654321",response.text)
+        older=self.get(detail,"manager",params={**query,"before_id":page["next_before_id"]}).json()
+        self.assertEqual((older["count"],older["ordered"],older["received"],older["next_before_id"]),(2,16,0,None))
+        self.assertEqual(older["items"][0]["id"],fixture_pos[0])
+        self.assertEqual(self.get(detail,"manager2",params=query).json()["items"],[])
+        other=self.get(detail,"manager2",params={**query,"status":"Partial"}).json()
+        self.assertEqual((other["store_id"],other["count"],other["ordered"],other["received"],other["items"][0]["id"]),(2,1,9,2,fixture_pos[8]))
+        self.assertEqual(self.get(detail,None,params=query).status_code,401)
+        for role in ("admin","staff","farmer"):
+            self.assertEqual(self.get(detail,role,params=query).status_code,403)
+        for bad in ({"store_id":2},{"limit":0},{"limit":51},{"status":"Invalid"},{"before_id":0},
+                    {"start":"2044-07-04"},{"end":"2044-02-30"},{"category":"x"*501}):
+            self.assertEqual(self.get(detail,"manager",params={**query,**bad}).status_code,422,bad)
+        self.assertEqual(self.get(detail,"manager",params=[*query.items(),("status","Received")]).status_code,422)
+
     def test_inventory_snapshot_csv_is_scoped_current_and_text_safe(self):
         # The report and CSV share their active-listing population. Snapshot
         # quantities must not depend on UTC date filters, and admins must not

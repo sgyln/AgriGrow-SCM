@@ -154,6 +154,15 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdOrderDetail){fixture.holdOrderDetail=false;return await new Promise(resolve=>fixture.releaseOrderDetail=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/reports/procurement-detail"){
+   const rows=(fixture.purchaseDetailRows||[]).filter(x=>x.status===query.status&&x.date>=query.start&&x.date<=query.end&&(!query.category||x.category===query.category)).sort((a,b)=>b.id-a.id);
+   const before=query.before_id?Number(query.before_id):null,limit=Number(query.limit),matching=rows.filter(x=>before===null||x.id<before),items=matching.slice(0,limit);
+   const payload={start:query.start,end:query.end,category:query.category,status:query.status,store_id:who.store_id,count:rows.length,
+    ordered:rows.reduce((n,x)=>n+x.ordered,0),received:rows.reduce((n,x)=>n+x.received,0),limit,before_id:before,items,next_before_id:matching.length>limit?items.at(-1).id:null};
+   const result=response(fixture.modifyPurchaseDetail?fixture.modifyPurchaseDetail(payload):payload,fixture.purchaseDetailStatus??200);
+   if(fixture.holdPurchaseDetail){fixture.holdPurchaseDetail=false;return await new Promise(resolve=>fixture.releasePurchaseDetail=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/reports/sales-detail"){
    const result=response(fixture.salesDetail,fixture.salesDetailStatus??200);
    if(fixture.holdSalesDetail){fixture.holdSalesDetail=false;return await new Promise(resolve=>fixture.releaseSalesDetail=()=>resolve(result));}
@@ -8663,5 +8672,69 @@ test("order status detail suppresses duplicate and obsolete requests on tab chan
   h.fixture.holdOrderDetail=true;const n=orderDetailReads(h).length,flight=h.action("bi-order-detail:Ready");
   await new Promise(setImmediate);await h.action("bi-order-detail:Ready");assert.equal(orderDetailReads(h).length,n+1);
   await change();const html=orderDetailPanel(h);h.fixture.releaseOrderDetail();await flight;assert.equal(orderDetailPanel(h),html);assert.doesNotMatch(html,/ORD-0825/);
+ }
+});
+
+const purchaseDetailFixtureRows=Array.from({length:26},(_,i)=>({id:800+i,store_id:1,status:"Partial",date:"2026-12-17",listing_id:101+i,sku:"SKU-"+i+(i===25?" <unsafe>":""),category:"Seeds",unit:i%2?"kg":"bag",ordered:5,received:2}));
+const purchaseDetailPanel=h=>h.run('document.querySelector("#biPurchaseDetail").innerHTML');
+const purchaseDetailReads=h=>h.requests.filter(r=>r.endpoint==="/reports/procurement-detail");
+async function openPurchaseStatusDetail(h,rows=purchaseDetailFixtureRows){
+ h.fixture.purchaseDetailRows=rows;
+ h.fixture.dashboardReport={procurement:[{status:"Partial",count:rows.length,ordered:rows.reduce((n,x)=>n+x.ordered,0),received:rows.reduce((n,x)=>n+x.received,0)}]};
+ h.run('state.biTab="purchasing";state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds"}');
+ return await h.render("Reports");
+}
+test("manager procurement drill-through uses applied filters and cursor, actual quantities and listing units",async()=>{
+ const h=await harness("manager");assert.match(await openPurchaseStatusDetail(h),/View purchase orders with status Partial/);
+ assert.equal(purchaseDetailReads(h).length,0);
+ h.run('document.querySelector("#biReportFilters [name=category]").value="Tools"');
+ await h.action("bi-purchase-detail:Partial");
+ const q={start:"2026-12-01",end:"2026-12-31",category:"Seeds",status:"Partial",limit:"25"};
+ assert.deepEqual(purchaseDetailReads(h).at(-1).query,q);
+ assert.match(purchaseDetailPanel(h),/PO-0825/);assert.doesNotMatch(purchaseDetailPanel(h),/PO-0800|<unsafe>/);
+ assert.match(purchaseDetailPanel(h),/SKU-25 &lt;unsafe&gt;/);assert.match(purchaseDetailPanel(h),/kg/);
+ assert.match(purchaseDetailPanel(h),/25 references on this page · 26 current matching purchase orders/);
+ assert.match(purchaseDetailPanel(h),/130 ordered · 52 accepted · 78 outstanding/);
+ assert.match(purchaseDetailPanel(h),/data-act="po:825"/);assert.match(purchaseDetailPanel(h),/not a frozen snapshot/);
+ await h.action("bi-purchase-older");assert.deepEqual(purchaseDetailReads(h).at(-1).query,{...q,before_id:"801"});
+ assert.match(purchaseDetailPanel(h),/PO-0800/);assert.doesNotMatch(purchaseDetailPanel(h),/PO-0825|Older matching purchase orders/);
+ await h.action("bi-purchase-newest");assert.deepEqual(purchaseDetailReads(h).at(-1).query,q);assert.match(purchaseDetailPanel(h),/PO-0825/);
+ await h.action("bi-purchase-close");assert.equal(purchaseDetailPanel(h),"");
+ await assert.rejects(h.action("bi-purchase-detail:Draft"),/Select a status/);
+ assert.ok(h.requests.every(x=>x.method==="GET"));
+ for(const role of ["admin","staff","farmer"]){
+  const x=await harness(role);if(role==="admin")assert.doesNotMatch(await openPurchaseStatusDetail(x),/bi-purchase-detail:/);
+  await assert.rejects(x.action("bi-purchase-detail:Partial"),/current verified Purchasing/);
+  assert.equal(purchaseDetailReads(x).length,0);
+ }
+});
+test("procurement detail rejects changed totals, fields, invalid quantities and complete-page mismatch; retries exact cursor",async()=>{
+ const h=await harness("manager");await openPurchaseStatusDetail(h);
+ for(const modify of [p=>({...p,count:27}),p=>({...p,ordered:131}),p=>({...p,received:53}),p=>({...p,store_id:2}),
+  p=>({...p,items:[{...p.items[0],cost:987654321},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],category:"Tools"},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],received:6},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],ordered:1000},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],received:5},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],store_id:2},...p.items.slice(1)]}),p=>({...p,next_before_id:999})]){
+  h.fixture.modifyPurchaseDetail=modify;await h.action("bi-purchase-detail:Partial");
+  assert.match(purchaseDetailPanel(h),/Purchase order detail unavailable/);assert.doesNotMatch(purchaseDetailPanel(h),/PO-0825|987654321|130 ordered/);
+ }
+ h.fixture.modifyPurchaseDetail=null;await h.action("bi-purchase-retry");assert.match(purchaseDetailPanel(h),/PO-0825/);
+ h.fixture.purchaseDetailStatus=503;await h.action("bi-purchase-older");assert.match(purchaseDetailPanel(h),/Retry purchase order detail/);
+ h.fixture.purchaseDetailStatus=200;await h.action("bi-purchase-retry");assert.equal(purchaseDetailReads(h).at(-1).query.before_id,"801");
+ assert.match(purchaseDetailPanel(h),/PO-0800/);
+ await openPurchaseStatusDetail(h,[purchaseDetailFixtureRows[0]]);
+ h.fixture.modifyPurchaseDetail=p=>({...p,items:[{...p.items[0],ordered:4,received:1}]});
+ await h.action("bi-purchase-detail:Partial");assert.match(purchaseDetailPanel(h),/Purchase order detail unavailable/);
+ h.fixture.modifyPurchaseDetail=null;await h.action("bi-purchase-retry");assert.match(purchaseDetailPanel(h),/PO-0800/);
+});
+test("procurement detail suppresses duplicate and obsolete requests on section changes, refresh, close and session change",async()=>{
+ const h=await harness("manager");
+ for(const change of [()=>h.action("bi-purchase-close"),()=>h.action("bi-tab:orders"),()=>h.render("Reports"),()=>h.run('token="another-session"')]){
+  h.run('token="test-only"');await openPurchaseStatusDetail(h);
+  h.fixture.holdPurchaseDetail=true;const n=purchaseDetailReads(h).length,flight=h.action("bi-purchase-detail:Partial");
+  await new Promise(setImmediate);await h.action("bi-purchase-detail:Partial");assert.equal(purchaseDetailReads(h).length,n+1);
+  await change();const html=purchaseDetailPanel(h);h.fixture.releasePurchaseDetail();await flight;assert.equal(purchaseDetailPanel(h),html);assert.doesNotMatch(html,/PO-0825/);
  }
 });
