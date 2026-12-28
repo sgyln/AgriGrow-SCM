@@ -902,21 +902,46 @@ def movement_report(c,sid,start,end,category):
         for key in ("count","inbound","outbound","net"): row[key]=int(row[key])
     return result
 
-def order_status_report(c,sid,start,end,category):
-    # Count orders (not matching lines), by current status and UTC creation
-    # date. The category match must be within the order's own store. Keep
-    # historical orders even when their store or listing becomes inactive.
-    result=rows(c,"""SELECT o.status,COUNT(*) AS count FROM orders o
-        WHERE (CAST(? AS BIGINT) IS NULL OR o.store_id=?)
+# Shared population for aggregate, CSV and manager-only transaction references.
+# Count orders, not matching lines; historical inactive listings still match.
+ORDER_REPORT_SCOPE="""(CAST(? AS BIGINT) IS NULL OR o.store_id=?)
         AND substr(o.created,1,10)>=? AND substr(o.created,1,10)<=?
         AND (?='' OR EXISTS(
             SELECT 1 FROM order_lines ol
             JOIN listings l ON l.id=ol.listing_id AND l.store_id=o.store_id
             WHERE ol.order_id=o.id AND l.category=?
-        ))
+        ))"""
+ORDER_REPORT_STATUSES=("Submitted","Confirmed","Ready","Completed","Cancelled")
+def order_status_report(c,sid,start,end,category):
+    result=rows(c,f"""SELECT o.status,COUNT(*) AS count FROM orders o
+        WHERE {ORDER_REPORT_SCOPE}
         GROUP BY o.status ORDER BY o.status""",(sid,sid,start,end,category,category))
     for row in result: row["count"]=int(row["count"])
     return result
+
+@app.get("/api/v1/reports/order-detail")
+def order_report_detail(request:Request,start:str,end:str,status:str,category:str="",u=Depends(auth)):
+    require(u,"manager")
+    params=request.query_params
+    if any(k not in ("start","end","status","category","limit","before_id") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid order detail filters")
+    if status not in ORDER_REPORT_STATUSES or len(category)>500 or "\x00" in category:
+        fail(422,"Invalid order detail status or category")
+    limit=audit_positive(params.get("limit","25"),"page size",50)
+    before=audit_positive(params["before_id"],"cursor") if "before_id" in params else None
+    with authorized_db(u) as c:
+        sid=report_window(u,start,end,None)
+        args=(sid,sid,start,end,category,category,status)
+        where=ORDER_REPORT_SCOPE+" AND o.status=?"
+        total=int(one(c,f"SELECT COUNT(*) AS count FROM orders o WHERE {where}",args)["count"])
+        if before is not None:
+            where+=" AND o.id<?"; args+=(before,)
+        matches=rows(c,f"""SELECT o.id,o.store_id,o.status,substr(o.created,1,10) AS date
+            FROM orders o WHERE {where} ORDER BY o.id DESC LIMIT ?""",args+(limit+1,))
+        page=matches[:limit]
+        return {"start":start,"end":end,"category":category,"status":status,"store_id":sid,
+                "count":total,"limit":limit,"before_id":before,"items":page,
+                "next_before_id":page[-1]["id"] if len(matches)>limit else None}
 
 def procurement_status_report(c,sid,start,end,category):
     # Preserve the report's current-status and UTC creation-date basis, using
