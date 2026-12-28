@@ -379,14 +379,115 @@ function biPurchasePanel(r,compact=false){
 // substitute zeroes for missing metrics or combine unlike recorded units.
 function biMovementRows(r){
  const rows=r?.movements;
- return Array.isArray(rows)&&rows.every(x=>x&&typeof x.category==="string"&&typeof x.unit==="string"&&typeof x.kind==="string"&&Number.isSafeInteger(x.count)&&x.count>0&&Number.isSafeInteger(x.inbound)&&x.inbound>=0&&Number.isSafeInteger(x.outbound)&&x.outbound>=0&&Number.isSafeInteger(x.net)&&x.net===x.inbound-x.outbound)?rows:null;
+ return Array.isArray(rows)&&rows.every(x=>x&&typeof x.category==="string"&&typeof x.unit==="string"&&typeof x.kind==="string"&&Number.isSafeInteger(x.count)&&x.count>0&&Number.isSafeInteger(x.inbound)&&x.inbound>=0&&Number.isSafeInteger(x.outbound)&&x.outbound>=0&&Number.isSafeInteger(x.net)&&x.net===x.inbound-x.outbound)&&
+  new Set(rows.map(x=>JSON.stringify([x.category,x.unit,x.kind]))).size===rows.length?rows:null;
+}
+// The group index is local to the verified applied report; never interpolate
+// arbitrary category/unit strings into action selectors or trust pending edits.
+const biMovementKinds=["Opening","Adjustment","Receipt","Issue","Return"];
+function biMovementGroup(index,rows=biMovementRows(state.report)){
+ if(!rows||!Number.isSafeInteger(index)||index<0||index>=rows.length)return null;
+ const x=rows[index];
+ if(!x.category.trim()||!x.unit.trim()||[x.category,x.unit].some(t=>t.length>500||t.includes("\0"))||!biMovementKinds.includes(x.kind))return null;
+ return x;
+}
+function biMovementDetailCurrent(v){
+ if(user?.role!=="manager"||state.biMovementDetailRequest!==v||!biScopedExportReady("movements",v.report)||
+    !biReportIdentityCurrent(v)||v.version!==renderId||v.sectionVersion!==state.biSectionVersion||
+    !biSameFilters(v.filters,state.filters))return false;
+ const group=biMovementGroup(v.index);
+ return !!group&&["category","unit","kind","count","inbound","outbound","net"].every(k=>group[k]===v.group[k]);
+}
+function biMovementDetailValid(p,v){
+ const exact=(x,keys)=>!!x&&typeof x==="object"&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
+ const id=n=>Number.isSafeInteger(n)&&n>0;
+ const day=d=>typeof d==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(d)&&Number.isFinite(Date.parse(d))&&new Date(d+"T00:00:00Z").toISOString().slice(0,10)===d;
+ const g=v.group,limit=biStatusDetailPageSize;
+ if(!exact(p,["start","end","category","group_category","unit","kind","store_id","count","inbound","outbound","net","limit","before_id","items","next_before_id"])||
+    p.start!==v.filters.start||p.end!==v.filters.end||p.category!==v.filters.category||p.group_category!==g.category||
+    p.unit!==g.unit||p.kind!==g.kind||p.store_id!==v.store||p.limit!==limit||p.before_id!==v.before||
+    !["count","inbound","outbound","net"].every(k=>p[k]===g[k])||
+    !Array.isArray(p.items)||p.items.length>Math.min(limit,g.count)||
+    v.before===null&&p.items.length!==Math.min(limit,g.count))return false;
+ let last=v.before??Infinity,inbound=0n,outbound=0n;
+ for(const x of p.items){
+  if(!exact(x,["id","store_id","listing_id","sku","category","unit","kind","date","delta"])||!id(x.id)||x.id>=last||
+    x.store_id!==v.store||!id(x.listing_id)||typeof x.sku!=="string"||!x.sku.trim()||x.category!==g.category||
+    x.unit!==g.unit||x.kind!==g.kind||!day(x.date)||x.date<v.filters.start||x.date>v.filters.end||
+    !Number.isSafeInteger(x.delta)||x.delta===0)return false;
+  if(x.delta>0)inbound+=BigInt(x.delta);else outbound-=BigInt(x.delta);
+  last=x.id;
+ }
+ if(inbound>BigInt(g.inbound)||outbound>BigInt(g.outbound)||
+    v.before===null&&g.count<=limit&&(inbound!==BigInt(g.inbound)||outbound!==BigInt(g.outbound)))return false;
+ if(v.before===null&&g.count>limit&&p.next_before_id===null)return false;
+ return p.next_before_id===null||p.items.length===limit&&g.count>limit&&id(p.next_before_id)&&p.next_before_id===last;
+}
+async function biMovementDetail(index,before=null){
+ if(user?.role!=="manager"||!biScopedExportReady("movements"))throw Error("Open the current verified Movements report first.");
+ const group=biMovementGroup(index),panel=document.querySelector("#biMovementDetail");
+ if(!group||!panel||state.filters.category&&group.category!==state.filters.category)throw Error("Select a verified movement group.");
+ const previous=state.biMovementDetailRequest;
+ if(previous?.pending&&previous.index===index&&previous.before===before&&biMovementDetailCurrent(previous))return;
+ const v={...biReportIdentity(),report:state.report,version:renderId,sectionVersion:state.biSectionVersion,
+  filters:{...state.filters},group:{...group},index,before,next:null,pending:true};
+ state.biMovementDetailRequest=v;
+ const current=()=>biMovementDetailCurrent(v)&&document.querySelector("#biMovementDetail")===panel;
+ const heading=biHead("Stock movement references · "+group.category+" · "+group.unit+" · "+group.kind,
+  biRangeLabel(v.filters)+" · UTC posting dates",btn("Close detail","bi-movement-close","secondary"));
+ panel.innerHTML=heading+'<p role="status">Loading movement references…</p>';
+ try{
+  const query=new URLSearchParams({start:v.filters.start,end:v.filters.end,category:v.filters.category,group_category:group.category,
+   unit:group.unit,kind:group.kind,limit:String(biStatusDetailPageSize)});
+  if(before!==null)query.set("before_id",String(before));
+  const result=await api("/reports/movement-detail?"+query);
+  if(!current())return;
+  if(!biMovementDetailValid(result,v))throw Error("Movement detail does not match the applied report.");
+  v.next=result.next_before_id;
+  panel.innerHTML=heading+'<p role="status">'+fmt(result.items.length)+' references on this page · '+fmt(group.count)+' current matching movements</p>'+
+   '<p class="bi-note">Matching group totals: '+fmt(group.inbound)+' inbound · '+fmt(group.outbound)+' outbound · '+fmt(group.net)+' net recorded '+e(group.unit)+' units.</p>'+
+   (result.items.length?table(["Movement","Posted (UTC)","Listing SKU","Movement type","Unit","Change"],result.items.map(x=>[
+    e("MOV-"+String(x.id).padStart(4,"0")),e(x.date),e(x.sku),e(x.kind),e(x.unit),(x.delta>0?"+":"")+fmt(x.delta)])):
+    biEmpty("No older matching references","The current population may have changed. Return to newest records or refresh the report."))+
+   '<div class="actions">'+(before!==null?btn("Newest matching movements","bi-movement-newest","secondary"):"")+
+   (v.next!==null?btn("Older matching movements","bi-movement-older","secondary"):"")+'</div>'+
+   '<p class="bi-note">Current matching count and quantities agree with the applied report. Each page is a fresh read, not a frozen snapshot. Current listing category and unit; no actor, source or reason details. This is recorded movement, not historical stock balance.</p>';
+ }catch{
+  if(!current())return;
+  panel.innerHTML=heading+biEmpty("Movement detail unavailable","The current references could not be verified against the applied report. Retry this page or refresh the report.")+btn("Retry movement detail","bi-movement-retry","secondary");
+ }finally{
+  v.pending=false;if(current())panel.focus();
+ }
+}
+async function biMovementDetailAction(op,val){
+ const match=/^bi-movement-(detail|close|retry|older|newest)$/.exec(op);
+ if(!match)return false;
+ if(user?.role!=="manager"||!biScopedExportReady("movements"))throw Error("Open the current verified Movements report first.");
+ const action=match[1];
+ if(action==="detail"){
+  if(typeof val!=="string"||! /^(0|[1-9][0-9]*)$/.test(val))throw Error("Select a verified movement group.");
+  await biMovementDetail(Number(val));return true;
+ }
+ const v=state.biMovementDetailRequest;
+ if(action==="close"){
+  delete state.biMovementDetailRequest;
+  const panel=document.querySelector("#biMovementDetail");if(panel)panel.innerHTML="";
+  if(v)document.querySelector('[data-act="bi-movement-detail:'+v.index+'"]')?.focus();
+  return true;
+ }
+ if(!v||!biMovementDetailCurrent(v))throw Error("Open a movement detail first.");
+ if(v.pending)return true;
+ if(action==="older"&&v.next===null)throw Error("No older verified references.");
+ await biMovementDetail(v.index,action==="older"?v.next:action==="newest"?null:v.before);
+ return true;
 }
 function biMovementPanel(r,compact=false){
  const rows=biMovementRows(r);
  const action=compact?btn("View movement report","bi-open:movements","secondary"):rows!==null?'<button type="button" class="secondary" data-act="bi-movements-export" '+(biExportBusy()?"disabled":"")+'>Export movements CSV</button>':"";
- const content=rows===null?biEmpty("Movement data unavailable","The report did not include valid stock movement totals. Refresh to try again."):!rows.length?biEmpty("No matching stock movements","No posted stock movement records match the applied date, category and store filters."):compact?'<p><strong>'+fmt(rows.length)+'</strong> category, unit and movement-type groups in scope.</p>':table(["Category","Unit","Movement type","Entries","Inbound units","Outbound units","Net change"],rows.map(x=>[e(x.category),e(x.unit),e(x.kind),fmt(x.count),fmt(x.inbound),fmt(x.outbound),fmt(x.net)]));
+ const content=rows===null?biEmpty("Movement data unavailable","The report did not include valid stock movement totals. Refresh to try again."):!rows.length?biEmpty("No matching stock movements","No posted stock movement records match the applied date, category and store filters."):compact?'<p><strong>'+fmt(rows.length)+'</strong> category, unit and movement-type groups in scope.</p>':table(["Category","Unit","Movement type","Entries","Inbound units","Outbound units","Net change",...(biActions()?["Action"]:[])],rows.map((x,i)=>[e(x.category),e(x.unit),e(x.kind),fmt(x.count),fmt(x.inbound),fmt(x.outbound),fmt(x.net),...(biActions()?[biMovementGroup(i,rows)?btn("View entries","bi-movement-detail:"+i,"secondary","View stock movements for "+x.category+" · "+x.unit+" · "+x.kind):"—"]:[])]));
  return `<section class="card">${biHead("Stock movements","Posted stock ledger entries within the selected UTC dates.",action)}
- ${content}<p class="bi-note">Inbound adds stock; outbound removes stock (shown as a positive magnitude); net change is inbound less outbound. Entry counts are ledger records, not units. Totals are grouped by the listing’s current category and unit and by movement type, including history from inactive listings. Unlike units are not added or converted. This is period movement, not a historical stock balance or inventory accuracy measure.</p></section>`;
+ ${content}<p class="bi-note">Inbound adds stock; outbound removes stock (shown as a positive magnitude); net change is inbound less outbound. Entry counts are ledger records, not units. Totals are grouped by the listing’s current category and unit and by movement type, including history from inactive listings. Unlike units are not added or converted. This is period movement, not a historical stock balance or inventory accuracy measure.</p>
+  ${!compact&&biActions()?'<div id="biMovementDetail" class="bi-sales-detail" tabindex="-1" aria-live="polite"></div>':""}</section>`;
 }
 function biReportHeader(r,f,stores){
  const categories=[...new Set(["Seeds","Fertilizers","Tools","Equipment",...(state.biCategories||[]),...biArray(r.inventory).map(x=>x.category),...(biMovementRows(r)||[]).map(x=>x.category),...(f.category?[f.category]:[])].filter(Boolean))].sort();
@@ -572,14 +673,14 @@ async function biScreen(){
  if(!current())return "";
  if(!biReportMatches(report,filters))throw Error("The report response does not match the requested filters. Refresh to try again.");
  if(!biReportCore(report,filters))throw Error("The report response contains invalid or unreconciled totals. Refresh to try again.");
- delete state.biSalesDetailRequest;state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
+ delete state.biSalesDetailRequest;delete state.biStatusDetailRequest;delete state.biMovementDetailRequest;state.report=report;state.filters=filters;state.biRequestedFilters=filters;state.biReportVersion=version;
  state.biScopedExportView={...identity,report,version,filters:{...filters}};
  return biReportView(report,filters,stores);
 }
 function biSwitchTab(val){
  if(!biReportReady())return false;
  if(biSections()!==val)state.biSectionVersion=(state.biSectionVersion||0)+1;
- delete state.biSalesDetailRequest;delete state.biStatusDetailRequest;
+ delete state.biSalesDetailRequest;delete state.biStatusDetailRequest;delete state.biMovementDetailRequest;
  state.biTab=val;
  const panel=document.querySelector("#biBreakdown");
  if(!panel)return false;
@@ -630,6 +731,7 @@ async function biExport(kind="sales"){
 }
 async function biAction(op,val,other){
  if(await biStatusDetailAction(op,val))return true;
+ if(await biMovementDetailAction(op,val))return true;
  if(!["bi-sales-detail","bi-sales-close","bi-open","bi-tab","bi-range","export","bi-movements-export","bi-orders-export","bi-procurement-export","bi-inventory-export"].includes(op))return false;
  if(!user||!["manager","admin"].includes(user.role))throw Error("Reports are unavailable for your role.");
  if(op==="bi-sales-detail"){await biSalesDetail(val);return true;}
