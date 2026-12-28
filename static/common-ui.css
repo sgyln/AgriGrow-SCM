@@ -172,3 +172,7 @@ button.text-button{background:none;border:0;color:var(--green);padding:6px 0;tex
 .farmer-shell .nav[data-act="nav:Notifications"]{position:relative}
 .farmer-shell .notice-nav-badge{position:absolute;top:0;right:0;min-width:16px;height:16px;border:1px solid #fff;font-size:9px;padding:0 3px}
 .farmer-bottom-nav .notice-nav-badge{top:2px;right:4px}
+
+.notice-pager{flex-wrap:wrap;margin-bottom:0;gap:10px}
+.notice-pager .actions{max-width:100%}
+@media(max-width:460px){.notice-pager .actions{width:100%}.notice-pager .actions button{flex:1 1 120px;white-space:normal}}

@@ -159,6 +159,42 @@ function noticeSummary(response,recipient){
     response.total<0||response.unread<0||response.unread>response.total)return null;
  return {total:response.total,unread:response.unread};
 }
+const noticePageSize=25;
+const noticeModes=["all","unread","read"];
+const noticeMatches=(row,mode)=>mode==="all"||(mode==="unread"?row.read===0:row.read===1);
+function noticePageResponse(response,recipient,mode,before){
+ const keys=["user_id","total","unread","count","mode","limit","before_id","items","next_before_id"];
+ if(!response||typeof response!=="object"||Array.isArray(response)||Object.keys(response).length!==keys.length||
+    !keys.every(k=>Object.hasOwn(response,k))||response.mode!==mode||response.limit!==noticePageSize||response.before_id!==before)return null;
+ const summary=noticeSummary({user_id:response.user_id,total:response.total,unread:response.unread},recipient);
+ if(!summary)return null;
+ const count=mode==="all"?summary.total:mode==="unread"?summary.unread:summary.total-summary.unread;
+ if(response.count!==count)return null;
+ const items=noticeSnapshot(response.items,recipient);
+ if(!items||items.length>noticePageSize||items.length>count||
+    (before===null&&items.length!==Math.min(count,noticePageSize))||
+    items.some((n,i)=>!noticeMatches(n,mode)||(before!==null&&n.id>=before)||(i>0&&n.id>=items[i-1].id)))return null;
+ const unread=items.filter(n=>n.read===0).length;
+ if(unread>summary.unread||items.length-unread>summary.total-summary.unread)return null;
+ const next=response.next_before_id;
+ if(next!==null&&(items.length!==noticePageSize||next!==items.at(-1).id||count<=items.length))return null;
+ if(before===null&&(count>items.length)!==(next!==null))return null;
+ return {...summary,count,mode,before,next,items};
+}
+function noticePagePath(mode,before){
+ return "/notifications/page?mode="+mode+"&limit="+noticePageSize+(before===null?"":"&before_id="+before);
+}
+function noticePageSelection(scope){
+ const pos=scope.noticePosition;
+ return pos&&noticeModes.includes(pos.mode)&&(pos.before===null||Number.isSafeInteger(pos.before)&&pos.before>0)?pos:{mode:"all",before:null};
+}
+// Position labels intentionally describe the current page, not a stale
+// offset. New notices and read-status changes can occur across requests.
+function noticePager(meta){
+ if(!meta)return "";
+ const label=meta.items.length?fmt(meta.items.length)+" shown · "+fmt(meta.count)+" matching":"No records on this page · "+fmt(meta.count)+" matching";
+ return `<div class="sectionhead notice-pager"><div><p class="muted" role="status">${label}</p><p class="muted">Live inbox; counts may change between pages.</p></div><div class="actions">${noticeDisabledButton("Newest notifications","notice-newest",meta.before===null||!!noticePending(state))}${noticeDisabledButton("Older notifications","notice-older",meta.next===null||!!noticePending(state))}</div></div>`;
+}
 function noticeBadgeMarkup(){
  return '<span class="notice-nav-badge" data-notice-badge data-state="loading" aria-hidden="true" hidden></span>';
 }
@@ -208,7 +244,8 @@ function noticeDisabledButton(label,action,disabled){
  return `<button type="button" class="secondary" data-act="${action}" ${disabled?"disabled":""}>${label}</button>`;
 }
 function noticeUnavailable(message,pending){
- return title("Notifications","Review updates from your workspace.",noticeDisabledButton("Retry inbox","notice-refresh",pending))+
+ const newest=!pending&&state.noticePageFailed&&noticePageSelection(state).before!==null?noticeDisabledButton("Newest notifications","notice-newest",false):"";
+ return title("Notifications","Review updates from your workspace.",'<div class="actions">'+noticeDisabledButton("Retry inbox","notice-refresh",pending)+newest+'</div>')+
  `<section class="card fields"><h2>Inbox unavailable</h2><p role="alert">${e(message)}</p><p class="muted" id="noticeStatus" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p></section>`;
 }
 function notificationRows(items,mode="all"){
@@ -220,8 +257,13 @@ function notificationRows(items,mode="all"){
 function filterNotifications(mode){
  const list=document.querySelector("#noticeList");if(!list)return;
  if(!noticeInboxCurrent()||!["all","unread","read"].includes(mode))return;
+ if(state.notificationView.paged){
+  if(noticePending(state)||state.noticePreflight||state.notificationView.page.mode===mode)return;
+  state.notificationMode=mode;state.noticePosition={mode,before:null};
+  return noticeRender({mode});
+ }
  state.notificationMode=mode;
- list.innerHTML=notificationRows(state.notifications.filter(n=>mode==="all"||(mode==="unread"?!n.read:!!n.read)),mode);
+ list.innerHTML=notificationRows(state.notifications.filter(n=>noticeMatches(n,mode)),mode);
  document.querySelectorAll("#notificationFilters [data-notice-mode]").forEach(b=>{b.setAttribute("aria-pressed",String(b.dataset.noticeMode===mode));b.classList.toggle("active",b.dataset.noticeMode===mode)});
 }
 async function commonScreen(){
@@ -233,16 +275,27 @@ async function commonScreen(){
   // before the write settled cannot provide its readback evidence.
   scope.notifications=null;scope.notificationVersion=null;scope.notificationView=null;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
   const unavailable=message=>{
+   if(!write)scope.noticePageFailed=true;
    if(!pendingAtStart&&!noticePending(scope)?.inFlight){
     noticeBadgeSet(null);noticeReviewNeeded(scope,write);
    }
    return noticeUnavailable(message,noticePending(scope)?.inFlight===true);
   };
-  let rows;
+  let rows,meta=null,paged=false;
+  scope.noticePreflight=null;scope.noticePageFailed=false;
   try{
-   const response=await api("/notifications");
-   if(!current())return "";
-   rows=noticeSnapshot(response,recipient);
+   if(write){
+    const response=await api("/notifications");
+    if(!current())return "";
+    rows=noticeSnapshot(response,recipient);
+   }else{
+    const pos=noticePageSelection(scope);
+    const response=await api(noticePagePath(pos.mode,pos.before));
+    if(!current())return "";
+    meta=noticePageResponse(response,recipient,pos.mode,pos.before);
+    rows=meta?.items??null;
+    paged=!!meta&&(meta.mode!=="all"||meta.before!==null||meta.next!==null);
+   }
    if(rows===null)return unavailable("The inbox response could not be verified. The notification list is hidden. Retry to check your inbox.");
   }catch(err){
    if(!current())return "";
@@ -260,13 +313,25 @@ async function commonScreen(){
     noticeComplete(scope,write,"Read status could not be confirmed. Refreshed current inbox; review unread notifications before trying again.");
    }else noticeReviewNeeded(scope,write);
   }
+  // A full legacy read is needed only for unresolved broad-write proof.
+  // If that exceptional read is large, display a bounded first page too.
+  if(!meta&&rows.length>noticePageSize){
+   const mode=noticeModes.includes(scope.notificationMode)?scope.notificationMode:"all";
+   const matching=rows.filter(n=>noticeMatches(n,mode)).sort((a,b)=>b.id-a.id),items=matching.slice(0,noticePageSize);
+   meta={total:rows.length,unread:rows.filter(n=>!n.read).length,count:matching.length,mode,before:null,next:matching.length>noticePageSize?items.at(-1).id:null,items};
+   rows=items;paged=true;
+  }
+  const unread=meta?.unread??rows.filter(x=>!x.read).length,total=meta?.total??rows.length;
+  if(paged){scope.notificationMode=meta.mode;scope.noticePosition={mode:meta.mode,before:meta.before};}
+  else scope.noticePosition=null;
   scope.notifications=rows;scope.notificationVersion=version;
-  scope.notificationView={...identity,version,rows,baseline:rows.map(row=>({...row}))};
-  const unread=rows.filter(x=>!x.read).length;
+  scope.notificationView={...identity,version,rows,baseline:rows.map(row=>({...row})),paged,page:meta};
   if(!pendingAtStart&&!noticePending(scope)?.inFlight)noticeBadgeSet(unread);
   const mode=state.notificationMode||"all",pending=noticePending(scope)?.inFlight===true,locked=!!noticePending(scope);
+  const visible=paged?rows:rows.filter(n=>noticeMatches(n,mode));
+  const list=paged&&!rows.length&&meta.before!==null?'<div class="empty"><h3>No notifications on this page</h3><p>Return to the newest notifications to check for changes.</p></div>':notificationRows(visible,mode);
   return title("Notifications","Review updates from your workspace.",'<div class="actions">'+noticeDisabledButton("Refresh inbox","notice-refresh",pending)+(unread&&(!locked||pending)?noticeDisabledButton("Mark all read","read",pending):"")+'</div>')+
-  `<section class="card fields"><div class="sectionhead"><div><h2>Inbox</h2><p id="noticeCount" role="status">${fmt(unread)} unread · ${fmt(rows.length)} total</p></div></div><p class="muted">Mark all read applies to every notification currently available in your inbox.</p><p id="noticeStatus" class="notice-status muted" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p><div id="notificationFilters" class="notice-filters" role="group" aria-label="Filter notifications">${[["all","All"],["unread","Unread"],["read","Read"]].map(([v,l])=>`<button type="button" class="secondary ${mode===v?"active":""}" data-notice-mode="${v}" aria-pressed="${mode===v}">${l}</button>`).join("")}</div><div id="noticeList">${notificationRows(rows.filter(n=>mode==="all"||(mode==="unread"?!n.read:!!n.read)),mode)}</div></section>`;
+  `<section class="card fields"><div class="sectionhead"><div><h2>Inbox</h2><p id="noticeCount" role="status">${fmt(unread)} unread · ${fmt(total)} total</p></div></div><p class="muted">Mark all read applies to every notification currently available in your inbox.</p><p id="noticeStatus" class="notice-status muted" role="status">${e(pending?"Updating read status…":state.noticeMessage||"")}</p><div id="notificationFilters" class="notice-filters" role="group" aria-label="Filter notifications">${[["all","All"],["unread","Unread"],["read","Read"]].map(([v,l])=>`<button type="button" class="secondary ${mode===v?"active":""}" data-notice-mode="${v}" aria-pressed="${mode===v}">${l}</button>`).join("")}</div><div id="noticeList">${list}</div>${paged?noticePager(meta):""}</section>`;
  }
  if(page==="Account"){
   return title("Account settings","Manage your profile and account access.")+
@@ -293,9 +358,34 @@ async function noticeRender(focus=noticeFocusKey()){
  (target||document.querySelector('[data-act="notice-refresh"]:not([disabled])')||main)?.focus?.();
 }
 async function markNotificationsRead(){
- if(!noticeInboxCurrent()||noticePending(state)||!state.notifications.some(n=>!n.read))return;
- const scope=state,identity=noticeScope();
- const write={...identity,inFlight:true,phase:"writing",acknowledged:false,baseline:state.notificationView.baseline.map(row=>({...row}))};
+ if(!noticeInboxCurrent()||noticePending(state)||state.noticePreflight)return;
+ const scope=state,identity=noticeScope(),view=scope.notificationView;
+ if(!(view.paged?view.page.unread:scope.notifications.some(n=>!n.read)))return;
+ let baseline=view.baseline.map(row=>({...row}));
+ if(view.paged){
+  // A bounded page cannot establish a complete earlier-inbox baseline.
+  // Read the existing full scoped snapshot only on explicit Mark all read.
+  const flight={};scope.noticePreflight=flight;
+  const current=()=>scope===state&&scope.noticePreflight===flight&&noticeScopeCurrent(identity)&&noticeInboxCurrent()&&scope.notificationView===view;
+  const status=document.querySelector("#noticeStatus");
+  if(status)status.textContent="Checking the complete inbox before updating read status…";
+  document.querySelectorAll('[data-act="read"], [data-act="notice-refresh"], [data-act="notice-older"], [data-act="notice-newest"]').forEach(b=>b.disabled=true);
+  let full=null;
+  try{const response=await api("/notifications");if(!current())return;full=noticeSnapshot(response,identity.recipient);}catch(err){if(!current())return;}
+  if(!current())return;
+  scope.noticePreflight=null;
+  if(!full||full.length<view.page.total||!noticeBaselineState(full,baseline).identity||!full.some(n=>!n.read)){
+   scope.noticeMessage="The complete inbox could not be verified for this update. No read update was sent. Refresh the inbox before trying again.";
+   scope.notificationView=null;noticeBadgeSet(null);
+   if(status)status.textContent=scope.noticeMessage;
+   document.querySelectorAll('[data-act="read"]').forEach(b=>{b.disabled=true;b.hidden=true;});
+   document.querySelectorAll('[data-act="notice-refresh"]').forEach(b=>b.disabled=false);
+   document.querySelector('[data-act="notice-refresh"]')?.focus?.();
+   return;
+  }
+  baseline=full.map(row=>({...row}));
+ }
+ const write={...identity,inFlight:true,phase:"writing",acknowledged:false,baseline};
  const same=()=>scope===state&&noticeScopeCurrent(write)&&scope.noticeWrite===write;
  scope.noticeWrite=write;scope.noticeBadgeFlight=null;noticeBadgeSet(undefined);
  scope.noticeMessage="";
@@ -385,7 +475,20 @@ async function commonAction(op){
   const p=document.querySelector('#loginform input[name="password"]'),b=document.querySelector('[data-act="toggle-login-password"]');if(p&&b){p.type=p.type==="password"?"text":"password";b.textContent=p.type==="password"?"Show":"Hide";b.setAttribute("aria-pressed",String(p.type==="text"))}return true
  }
  if(op==="read"){await markNotificationsRead();return true}
- if(op==="notice-refresh"){if(user&&page==="Notifications"&&!noticePending(state)?.inFlight){if(!noticePending(state))state.noticeMessage="";await noticeRender();}return true}
+ if(op==="notice-refresh"){if(user&&page==="Notifications"&&!noticePending(state)?.inFlight&&!state.noticePreflight){if(!noticePending(state))state.noticeMessage="";const pos=noticePageSelection(state);if(!state.noticePageFailed||noticePending(state))state.noticePosition={mode:pos.mode,before:null};await noticeRender();}return true}
+ if(op==="notice-older"||op==="notice-newest"){
+  const v=state.notificationView;
+  if(user&&page==="Notifications"&&op==="notice-newest"&&state.noticePageFailed&&!noticePending(state)&&!state.noticePreflight){
+   const pos=noticePageSelection(state);state.noticePosition={mode:pos.mode,before:null};await noticeRender({action:op});return true;
+  }
+  if(user&&noticeInboxCurrent()&&v?.paged&&!noticePending(state)&&!state.noticePreflight){
+   const before=op==="notice-older"?v.page.next:null;
+   if((op==="notice-older"&&before!==null)||(op==="notice-newest"&&v.page.before!==null)){
+    state.noticePosition={mode:v.page.mode,before};await noticeRender({action:op});
+   }
+  }
+  return true;
+ }
  return false;
 }
 function workspaceError(err){
