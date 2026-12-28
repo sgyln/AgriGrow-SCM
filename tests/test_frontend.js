@@ -306,20 +306,17 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    const id=Number(selectedOrderPath[1]);
    const rows=Object.hasOwn(fixture,"dashboardOrders")?fixture.dashboardOrders:[order,completed,...(fixture.checkoutCreated?[fixture.checkoutCreated]:[])];
    const selected=Array.isArray(rows)?rows.find(o=>o?.id===id):rows;
-   const payload=Object.hasOwn(fixture,"selectedOrder")?fixture.selectedOrder:fixture.modifySelectedOrder?fixture.modifySelectedOrder(selected,id):selected;
+   const checkoutRead=role==="farmer"&&fixture.checkoutCreated?.id===id;
+   const payload=Object.hasOwn(fixture,"selectedOrder")?fixture.selectedOrder:fixture.modifySelectedOrder?fixture.modifySelectedOrder(selected,id):
+    checkoutRead&&fixture.modifyCheckoutRead?fixture.modifyCheckoutRead(selected):selected;
    const result=fixture.selectedOrderFailure?response({detail:"Synthetic private upstream detail <unsafe>"},fixture.selectedOrderFailureStatus??503):
     payload===undefined?response({detail:"Record not found"},404):response(payload);
+   if(checkoutRead&&fixture.holdCheckoutRead){fixture.holdCheckoutRead=false;return await new Promise(resolve=>fixture.releaseCheckoutRead=()=>resolve(result));}
    if(fixture.holdSelectedOrder){fixture.holdSelectedOrder=false;return await new Promise(resolve=>fixture.releaseSelectedOrder=()=>resolve(result));}
    return result;
   }
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},fixture.orderQueueFailureStatus??503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
-  if(endpoint==="/orders"&&role==="farmer"&&fixture.checkoutCreated){
-   const rows=[order,completed,fixture.checkoutCreated];
-   const result=response(fixture.modifyCheckoutRead?fixture.modifyCheckoutRead(rows):rows);
-   if(fixture.holdCheckoutRead){fixture.holdCheckoutRead=false;return await new Promise(resolve=>fixture.releaseCheckoutRead=()=>resolve(result));}
-   return result;
-  }
   if(endpoint==="/admin/users"||endpoint==="/staff"){
    if(fixture.accountListFailure)return response({detail:"Accounts unavailable"},fixture.accountListFailureStatus??503);
    const key=endpoint==="/admin/users"?"adminAccounts":"staffAccounts";
@@ -4629,7 +4626,10 @@ test("farmer checkout retains the exact request and cart when a confirmation can
   o=>({...o,lines:o.lines.map(x=>({...x,sku:"NOT-SAME"}))}),
   o=>({...o,lines:o.lines.map(x=>({...x,unit:"different"}))}),
   o=>({...o,updated:"2025-12-17T01:00:00Z"}),
-  o=>({...o,lines:[]}),o=>({...o,id:0})
+  o=>({...o,lines:[]}),o=>({...o,id:0}),o=>({...o,id:2147483648,lines:o.lines.map(l=>({...l,order_id:2147483648}))}),
+  o=>({...o,unexpected:"Additional private value"}),
+  o=>({...o,lines:o.lines.map(l=>({...l,unexpected:"Private line value"}))}),
+  o=>Object.fromEntries(Object.entries(o).filter(([k])=>k!=="notes"))
  ];
  const h=await harness("farmer");
  await h.render("Browse");await h.action("add:101");await h.action("checkout");
@@ -4659,7 +4659,8 @@ test("farmer checkout retains the exact request and cart when a confirmation can
 // F04/F05: a success acknowledgement is necessary but not sufficient. Never
 // announce confirmation until a separately obtained role-scoped order proves it.
 const checkoutPosts=h=>h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="POST");
-const checkoutReads=h=>h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="GET");
+const checkoutReads=h=>h.requests.filter(r=>/^\/orders\/\d+$/.test(r.endpoint)&&r.method==="GET");
+const fullOrderReads=h=>h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="GET");
 const checkoutToast=h=>h.run('document.querySelector("#toast").textContent');
 const checkoutValues={fulfillment:"Delivery",payment_method:"Cash",contact:"Private fixture phone",address:"Private fixture address"};
 const checkoutSuccess=/submitted successfully|order submitted|acknowledged/i;
@@ -4692,7 +4693,7 @@ function assertCheckoutUnresolved(h){
 }
 test("checkout awaits independent read and suppresses duplicate submission before verified confirmation",async()=>{
  const h=await harness("farmer");await openCheckout(h);
- h.fixture.holdCheckoutRead=true;
+ h.fixture.holdCheckoutRead=true;h.fixture.orderQueueFailure=true;
  const ui=bindCheckout(h),sending=ui.send();await new Promise(setImmediate);
  assert.equal(checkoutPosts(h).length,1);
  assert.equal(checkoutReads(h).length,1);
@@ -4708,27 +4709,30 @@ test("checkout awaits independent read and suppresses duplicate submission befor
  assert.equal(h.run("page"),"Order confirmation");assert.equal(h.run("cart.length"),0);
  assert.ok(!checkoutPending(h));assert.equal(h.storage.has("agri_pending_checkout:2"),false);
  assert.match(h.context.lastMarkup,/ORD-0203/);assert.match(checkoutToast(h),checkoutSuccess);
- const io=h.requests.filter(r=>r.endpoint==="/orders");
- assert.deepEqual(io.map(r=>r.method),["POST","GET"]);
+ const io=h.requests.filter(r=>r.endpoint==="/orders"||r.endpoint.startsWith("/orders/"));
+ assert.deepEqual(io.map(r=>[r.method,r.endpoint]),[["POST","/orders"],["GET","/orders/203"]]);
  assert.equal(io[1].headers.Authorization,io[0].headers.Authorization);
+ assert.equal(fullOrderReads(h).length,0);
+ assert.deepEqual(io[1].query,{});
 });
 test("checkout retains original key, payload and cart for missing, malformed, foreign or inconsistent independent snapshots",async()=>{
  const h=await harness("farmer");await openCheckout(h);
- const changed=(rows,update)=>rows.map(row=>row.id===203?update(row):row);
  const invalid=[
-  rows=>rows.filter(row=>row.id!==203),
-  rows=>[...rows,rows.at(-1)],
-  rows=>[...rows,{...rows[0],id:999,farmer_id:999,lines:rows[0].lines.map(l=>({...l,id:999,order_id:999}))}],
-  rows=>({items:rows}),
-  rows=>changed(rows,o=>({...o,farmer_id:999})),
-  rows=>changed(rows,o=>({...o,store_id:999})),
-  rows=>changed(rows,o=>({...o,contact:"Different fixture contact"})),
-  rows=>changed(rows,o=>({...o,lines:o.lines.map(l=>({...l,id:999}))})),
-  rows=>changed(rows,o=>({...o,lines:o.lines.map(l=>({...l,name:"Changed snapshot product"}))})),
-  rows=>changed(rows,o=>({...o,total:o.total+1})),
-  rows=>changed(rows,o=>({...o,created:"2026-12-17T00:00:00Z"})),
-  rows=>changed(rows,o=>({...o,updated:"2026-12-17T00:00:00Z"})),
-  rows=>changed(rows,o=>({...o,lines:o.lines.map(l=>({...l,returned:1}))}))
+  ()=>undefined,()=>null,
+  o=>[o],o=>({items:[o]}),
+  o=>({...o,id:209,lines:o.lines.map(l=>({...l,order_id:209}))}),
+  o=>({...o,unexpected:"Extra private field"}),
+  o=>({...o,lines:o.lines.map(l=>({...l,unexpected:"Extra private line field"}))}),
+  o=>Object.fromEntries(Object.entries(o).filter(([k])=>k!=="notes")),
+  o=>({...o,farmer_id:999}),
+  o=>({...o,store_id:999}),
+  o=>({...o,contact:"Different fixture contact"}),
+  o=>({...o,lines:o.lines.map(l=>({...l,id:999}))}),
+  o=>({...o,lines:o.lines.map(l=>({...l,name:"Changed snapshot product"}))}),
+  o=>({...o,total:o.total+1}),
+  o=>({...o,created:"2026-12-17T00:00:00Z"}),
+  o=>({...o,updated:"2026-12-17T00:00:00Z"}),
+  o=>({...o,lines:o.lines.map(l=>({...l,returned:1}))})
  ];
  for(const modify of invalid){
   h.fixture.modifyCheckoutRead=modify;
@@ -4737,9 +4741,9 @@ test("checkout retains original key, payload and cart for missing, malformed, fo
  delete h.fixture.modifyCheckoutRead;
  // A failed GET, even one returning a definitive-looking 404, cannot prove
  // the earlier POST did not write. A rejection during replay cannot either.
- h.fixture.orderQueueFailure=true;h.fixture.orderQueueFailureStatus=404;
+ h.fixture.selectedOrderFailure=true;h.fixture.selectedOrderFailureStatus=404;
  await bindCheckout(h).send();assertCheckoutUnresolved(h);
- delete h.fixture.orderQueueFailure;
+ delete h.fixture.selectedOrderFailure;
  h.fixture.checkoutReject={status:409,detail:"Insufficient available stock"};
  await bindCheckout(h,{...checkoutValues,contact:"Changed form value"}).send();assertCheckoutUnresolved(h);
  delete h.fixture.checkoutReject;
@@ -4749,10 +4753,12 @@ test("checkout retains original key, payload and cart for missing, malformed, fo
  assert.equal(attempts.length,invalid.length+3);assert.equal(new Set(attempts.map(x=>x.body)).size,1);
  assert.equal(new Set(attempts.map(x=>x.headers["Idempotency-Key"])).size,1);
  assert.equal(checkoutReads(h).length,invalid.length+2);
+ assert.ok(checkoutReads(h).every(r=>r.endpoint==="/orders/203"&&Object.keys(r.query).length===0));
+ assert.equal(fullOrderReads(h).length,0);
 });
 test("a valid first acknowledgement pins order identity across rejected recovery reads and contradictory replay acknowledgements",async()=>{
  const h=await harness("farmer");await openCheckout(h);
- h.fixture.modifyCheckoutRead=rows=>rows.filter(row=>row.id!==203);
+ h.fixture.modifyCheckoutRead=()=>undefined;
  await bindCheckout(h).send();assertCheckoutUnresolved(h);
  assert.equal(checkoutReads(h).length,1);
  delete h.fixture.modifyCheckoutRead;
@@ -4797,7 +4803,7 @@ test("checkout accepts an independent snapshot with legitimate concurrent forwar
  for(const status of ["Confirmed","Ready","Completed","Cancelled"]){
   const h=await harness("farmer");await openCheckout(h);
   const later="2026-12-17T03:00:00Z";
-  h.fixture.modifyCheckoutRead=rows=>rows.map(o=>o.id!==203?o:{...o,status,updated:later,
+  h.fixture.modifyCheckoutRead=o=>({...o,status,updated:later,
    completed_at:status==="Completed"?later:null,payment_status:status==="Completed"?"Paid":"Unpaid"});
   await bindCheckout(h).send();
   assert.ok(!checkoutPending(h),status);assert.equal(h.run("cart.length"),0);
@@ -7012,7 +7018,7 @@ test("adjustment's fresh-read HTTP failures do not convert a successful but ambi
 });
 
 // F06/F07 and S17–S20: exercise actual orderBind handlers, using the API's
-// complete order response and a separately controlled read of scoped orders.
+// complete order response and a separately controlled read of the selected order.
 const orderPosts=h=>h.requests.filter(r=>r.method==="POST"&&/^\/orders\/\d+\//.test(r.endpoint));
 const orderPending=h=>JSON.parse(h.run("JSON.stringify(Object.values(orderUIState().pending))"));
 const orderAckToast=h=>h.run('document.querySelector("#toast").textContent');
@@ -7069,14 +7075,17 @@ const orderCases=[
 test("order operations confirm only a matching acknowledgement plus an independent fresh scoped snapshot",async()=>{
  for(const [role,before,op,values,payload,ack] of orderCases){
   const h=await harness(role);await loadOrderMutation(h,before,op);
-  completeAck(h,ack);
+  completeAck(h,ack);h.fixture.orderQueueFailure=true;
   const start=h.requests.length;await bindOrderOperation(h,values).send();
   const calls=h.requests.slice(start);
   assert.equal(calls[0].method,"POST",op);
   assert.equal(calls[0].endpoint,"/orders/"+before.id+"/"+op);
   assert.deepEqual(JSON.parse(calls[0].body),payload);
   assert.ok(calls[0].headers["Idempotency-Key"]);
-  assert.ok(calls.slice(1).some(r=>r.endpoint==="/orders"&&r.method==="GET"));
+  const reads=calls.filter(r=>r.method==="GET"&&r.endpoint.startsWith("/orders"));
+  assert.deepEqual(reads.map(r=>r.endpoint),["/orders/"+before.id,"/orders/"+before.id]);
+  assert.ok(reads.every(r=>r.headers.Authorization===calls[0].headers.Authorization&&Object.keys(r.query).length===0));
+  assert.equal(fullOrderReads(h).length,0);
   assert.equal(orderPending(h).length,0,op);
   assert.equal(h.run("page"),"Order detail");
   assert.match(orderAckToast(h),/acknowledged/i);
@@ -7088,6 +7097,10 @@ test("order acknowledgements cannot substitute another order, immutable fields, 
  const [,before,op,values]=orderCases[2],ack=orderCases[2][5];
  const cases=[
   [before,op,values,null],
+  [before,op,values,[ack]],
+  [before,op,values,{...ack,unexpected:"Additional private value"}],
+  [before,op,values,Object.fromEntries(Object.entries(ack).filter(([k])=>k!=="notes"))],
+  [before,op,values,changeOrder(ack,{}, {unexpected:"Additional private line field"})],
   [before,op,values,changeOrder(ack,{store_id:2})],
   [before,op,values,changeOrder(ack,{farmer_id:3})],
   [before,op,values,changeOrder(ack,{contact:"Other contact"})],
@@ -7112,7 +7125,11 @@ test("order acknowledgements cannot substitute another order, immutable fields, 
   const h=await harness("manager");await loadOrderMutation(h,baseline,operation);
   const correct=operation==="handover"?ack:orderCases.find(row=>row[2]===operation)[5];
   completeAck(h,invalid,correct);
-  await bindOrderOperation(h,fields).send();
+  const start=h.requests.length;await bindOrderOperation(h,fields).send();
+  // Invalid acknowledgements still refresh the selected view; they must
+  // not independently verify the mutation or read the complete queue.
+  const reads=h.requests.slice(start).filter(r=>r.method==="GET"&&r.endpoint.startsWith("/orders"));
+  assert.deepEqual(reads.map(r=>r.endpoint),["/orders/"+baseline.id]);
   assert.equal(orderPosts(h).length,1);
   assert.equal(orderPending(h).length,1,operation+": "+JSON.stringify(invalid).slice(0,160));
   assert.equal(orderPending(h)[0].inFlight,false);
@@ -7123,22 +7140,31 @@ test("order acknowledgements cannot substitute another order, immutable fields, 
 test("valid order POST still remains unconfirmed when the independent read contradicts it",async()=>{
  const handover=orderCases[2][5],confirmed=orderCases[0][5],paid=orderCases[3][5];
  for(const [before,op,values,ack,read] of [
-  [order,"handover",orderCases[2][3],handover,[]],
-  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{store_id:2})]],
-  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{notes:"Tampered handover"})]],
-  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{completed_at:orderFreshDate})]],
-  [order,"handover",orderCases[2][3],handover,[changeOrder(handover,{status:"Cancelled",completed_at:null})]],
-  [submittedOrder,"confirm",{},confirmed,[submittedOrder]],
-  [order,"payment",{},paid,[order]],
-  [returnedBefore,"return",returnValues,returnedAck,[changedOrder(returnedBefore,{}, {returned:2})]],
-  [returnedBefore,"return",returnValues,returnedAck,[changeOrder(returnedAck,{total:5*product.price},{qty:5})]],
-  [returnedBefore,"return",returnValues,returnedAck,null]
+  [order,"handover",orderCases[2][3],handover,undefined],
+  [order,"handover",orderCases[2][3],handover,null],
+  [order,"handover",orderCases[2][3],handover,[handover]],
+  [order,"handover",orderCases[2][3],handover,changeOrder(handover,{id:999},{order_id:999})],
+  [order,"handover",orderCases[2][3],handover,changeOrder(handover,{unexpected:"Extra private field"})],
+  [order,"handover",orderCases[2][3],handover,changeOrder(handover,{}, {unexpected:"Extra private line field"})],
+  [order,"handover",orderCases[2][3],handover,Object.fromEntries(Object.entries(handover).filter(([k])=>k!=="notes"))],
+  [order,"handover",orderCases[2][3],handover,changeOrder(handover,{store_id:2})],
+  [order,"handover",orderCases[2][3],handover,changeOrder(handover,{notes:"Tampered handover"})],
+  [order,"handover",orderCases[2][3],handover,changeOrder(handover,{completed_at:orderFreshDate})],
+  [order,"handover",orderCases[2][3],handover,changeOrder(handover,{status:"Cancelled",completed_at:null})],
+  [submittedOrder,"confirm",{},confirmed,submittedOrder],
+  [order,"payment",{},paid,order],
+  [returnedBefore,"return",returnValues,returnedAck,changedOrder(returnedBefore,{}, {returned:2})],
+  [returnedBefore,"return",returnValues,returnedAck,changeOrder(returnedAck,{total:5*product.price},{qty:5})]
  ]){
   const h=await harness("manager");await loadOrderMutation(h,before,op);
-  h.fixture.orderMutation=()=>{h.fixture.dashboardOrders=read;return ack;};
-  try{await bindOrderOperation(h,values).send();}catch(err){assert.match(err.message,/order|unavailable|snapshot/i);}
+  h.fixture.orderMutation=()=>{
+   h.fixture.dashboardOrders=[ack];h.fixture.modifySelectedOrder=()=>{delete h.fixture.modifySelectedOrder;return read;};return ack;
+  };
+  await bindOrderOperation(h,values).send();
+  assert.equal(fullOrderReads(h).length,0);
+  assert.match(h.context.lastMarkup,/Unconfirmed order request/);
   assert.equal(orderPosts(h).length,1);
-  assert.equal(orderPending(h).length,1,op+": "+JSON.stringify(read).slice(0,160));
+  assert.equal(orderPending(h).length,1,op+": "+String(JSON.stringify(read)).slice(0,160));
   assert.equal(orderPending(h)[0].inFlight,false);
   assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
  }
@@ -7222,17 +7248,18 @@ test("first definitive order rejection allows correction, but a failed fresh rea
  const invalid=bindOrderOperation(h,{reason:"QA original"});await invalid.send();
  assert.equal(orderPending(h).length,0);assert.equal(invalid.submit.disabled,false);
  const first=orderPosts(h)[0];delete h.fixture.orderMutationStatus;
- h.fixture.orderMutation=()=>{h.fixture.orderQueueFailure=true;h.fixture.orderQueueFailureStatus=404;return orderCases[4][5];};
+ h.fixture.orderMutation=()=>{h.fixture.selectedOrderFailure=true;h.fixture.selectedOrderFailureStatus=404;return orderCases[4][5];};
  try{await bindOrderOperation(h,{reason:"QA corrected"}).send();}catch(err){assert.match(err.message,/order|queue|unavailable/i);}
  assert.equal(orderPending(h).length,1);
  assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
  assert.notEqual(orderPosts(h)[1].headers["Idempotency-Key"],first.headers["Idempotency-Key"]);
- delete h.fixture.orderQueueFailure;
+ delete h.fixture.selectedOrderFailure;
  h.fixture.dashboardOrders=[orderCases[4][5]];await openMutation(h,order,"cancel");
  completeAck(h,orderCases[4][5]);await bindOrderOperation(h).send();
  assert.equal(orderPending(h).length,0);assert.match(orderAckToast(h),/acknowledged/i);
  assert.equal(orderPosts(h)[1].headers["Idempotency-Key"],orderPosts(h)[2].headers["Idempotency-Key"]);
  assert.equal(orderPosts(h)[1].body,orderPosts(h)[2].body);
+ assert.equal(fullOrderReads(h).length,0);
 });
 
 test("old-session order responses cannot populate current state or show a success acknowledgement",async()=>{
@@ -7244,6 +7271,34 @@ test("old-session order responses cannot populate current state or show a succes
  h.fixture.releaseOrder();await sending;
  assert.deepEqual(Object.keys(h.run("state")),[]);
  assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+});
+
+test("order actions await independent selected proof, reject duplicate submission and ignore proof after session replacement",async()=>{
+ for(const replaceSession of [false,true]){
+  const h=await harness("manager");await loadOrderMutation(h,submittedOrder,"confirm");
+  const ack=orderCases[0][5];
+  h.fixture.orderMutation=()=>{
+   h.fixture.dashboardOrders=[ack];h.fixture.holdSelectedOrder=true;h.fixture.orderQueueFailure=true;return ack;
+  };
+  const start=h.requests.length,ui=bindOrderOperation(h),sending=ui.send();await new Promise(setImmediate);
+  assert.equal(typeof h.fixture.releaseSelectedOrder,"function");
+  assert.equal(orderPosts(h).length,1);
+  assert.equal(orderPending(h)[0].inFlight,true);
+  assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+  assert.deepEqual(h.requests.slice(start).filter(r=>r.endpoint.startsWith("/orders")).map(r=>[r.method,r.endpoint]),
+   [["POST","/orders/201/confirm"],["GET","/orders/201"]]);
+  await ui.send();assert.equal(orderPosts(h).length,1);
+  if(replaceSession)h.run('user={...user,id:999};token="replacement-session";state={};++renderId;');
+  h.fixture.releaseSelectedOrder();await sending;
+  assert.equal(fullOrderReads(h).length,0);
+  if(replaceSession){
+   assert.deepEqual(Object.keys(h.run("state")),[]);
+   assert.doesNotMatch(orderAckToast(h),/acknowledged/i);
+  }else{
+   assert.equal(orderPending(h).length,0);
+   assert.match(orderAckToast(h),/acknowledged/i);
+  }
+ }
 });
 
 test("order action suppresses concurrent duplicate submits and leaves an unrelated selected order in place",async()=>{

@@ -859,6 +859,7 @@ class BrowserAcceptance(unittest.TestCase):
         contact = prefix + " private contact"
         address = prefix + " private address"
         attempts, acknowledgements, tampered_reads = [], [], []
+        proof_reads, all_order_reads = [], []
         fresh_after_replay = [False]
         with sqlite3.connect(self.fixture_db) as db:
             listing_id = db.execute(
@@ -905,21 +906,25 @@ class BrowserAcceptance(unittest.TestCase):
                     # was lost in transit. A new key would duplicate it.
                     route.fulfill(status=408, json={"detail": "Synthetic lost checkout acknowledgement"})
                 else:
-                    if attempt == 2:
-                        fresh_after_replay[0] = True
+                    fresh_after_replay[0] = True
                     route.fulfill(response=response)
             elif fresh_after_replay[0]:
                 fresh_after_replay[0] = False
                 self.assertEqual(request.method, "GET")
+                oid = acknowledgements[0]["id"]
+                self.assertEqual(urlsplit(request.url).path, f"/api/v1/orders/{oid}")
                 response = route.fetch()
                 self.assertEqual(response.status, 200)
-                rows = response.json()
-                oid = acknowledgements[0]["id"]
-                self.assertEqual(sum(row["id"] == oid for row in rows), 1)
-                tampered_reads.append(oid)
-                # A complete but non-matching read cannot corroborate the
-                # valid POST response, even though the true order exists.
-                route.fulfill(response=response, json=[row for row in rows if row["id"] != oid])
+                row = response.json()
+                self.assertEqual(row, acknowledgements[0])
+                proof_reads.append(oid)
+                if len(attempts) == 2:
+                    # A missing selected read cannot corroborate a valid POST
+                    # even though the actual scoped HTTP lookup succeeded.
+                    tampered_reads.append(oid)
+                    route.fulfill(status=404, json={"detail": "Record not found"})
+                else:
+                    route.fulfill(response=response)
             else:
                 route.continue_()
 
@@ -962,7 +967,14 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(current["items"][0]["qty"], 2)
             assert_one_reservation()
 
-        pattern = "**/api/v1/orders"
+        # Catch both legacy list requests and the selected read for each
+        # acknowledged attempt; no list fallback is permitted on proof failure.
+        pattern = re.compile(r"/api/v1/orders(?:/[0-9]+)?$")
+        def track_order_read(request):
+            url = urlsplit(request.url)
+            if request.method == "GET" and url.path.startswith("/api/v1/orders"):
+                all_order_reads.append((url.path, url.query))
+        page.on("request", track_order_read)
         page.route(pattern, orders)
         try:
             self.go(page, "Browse", 390)
@@ -998,10 +1010,12 @@ class BrowserAcceptance(unittest.TestCase):
             self.expect(page.get_by_label("Contact details")).to_have_value(contact)
             self.expect(page.get_by_label("Delivery address")).to_have_value(address)
 
-            # Second attempt is acknowledged, but the fresh read omits it.
+            # Second attempt is acknowledged, but its selected read returns 404.
             page.get_by_role("button", name="Retry order submission", exact=True).click()
             assert_pending(2)
             self.assertEqual(tampered_reads, [acknowledgements[0]["id"]])
+            proof_path = f"/api/v1/orders/{acknowledgements[0]['id']}"
+            self.assertEqual(all_order_reads, [(proof_path, "")])
             self.assertEqual(metadata(), saved)
             self.assertEqual(attempts[1], attempts[0])
             # Even a normally definitive price rejection cannot release an
@@ -1029,6 +1043,8 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertTrue(all(attempt == attempts[0] for attempt in attempts))
             self.assertEqual(len(acknowledgements), 3)
             self.assertTrue(all(ack == acknowledgements[0] for ack in acknowledgements))
+            self.assertEqual(proof_reads, [acknowledgements[0]["id"]] * 2)
+            self.assertEqual(all_order_reads, [(proof_path, "")] * 2)
             self.assertIsNone(page.evaluate("(key) => sessionStorage.getItem(key)", storage_key))
             assert_one_reservation()
             page.get_by_role("button", name="View order", exact=True).click()
@@ -1037,6 +1053,7 @@ class BrowserAcceptance(unittest.TestCase):
             self.expect(page.get_by_role("heading", name="Your cart is empty", exact=True)).to_be_visible()
         finally:
             page.unroute(pattern, orders)
+            page.remove_listener("request", track_order_read)
 
     def test_farmer_catalog_cart_conflict_focus_and_snapshot_recovery(self):
         # Read-only journey using isolated rows in the disposable local DB; no
@@ -2656,10 +2673,16 @@ class BrowserAcceptance(unittest.TestCase):
             return sorted((row["kind"], row["delta"]) for row in source)
 
         def exercise(page, operation, button, heading, fields, expected_payload, alter_ack, alter_fresh):
-            attempts, values, tampered = [], [], []
-            tamper_next = [False]
-            post_pattern = f"**/api/v1/orders/{order_id}/{operation}"
-            get_pattern = "**/api/v1/orders"
+            attempts, values, tampered, proof_reads, order_reads = [], [], [], [], []
+            verify_next = [False]
+            selected_path = f"/api/v1/orders/{order_id}"
+            post_pattern = f"**{selected_path}/{operation}"
+            get_pattern = "**" + selected_path
+
+            def track_read(request):
+                url = urlsplit(request.url)
+                if request.method == "GET" and url.path.startswith("/api/v1/orders"):
+                    order_reads.append((url.path, url.query))
 
             def post(route):
                 request = route.request
@@ -2676,25 +2699,31 @@ class BrowserAcceptance(unittest.TestCase):
                 if attempt == 1:
                     route.fulfill(response=response, json=alter_ack(actual))
                 else:
-                    if attempt == 2:
-                        tamper_next[0] = True
+                    verify_next[0] = True
                     route.fulfill(response=response)
 
-            def orders(route):
-                if not tamper_next[0]:
+            def selected_order(route):
+                # Preflight and detail refresh use this same endpoint. Only
+                # the first GET immediately after a valid POST is readback.
+                if not verify_next[0]:
                     route.continue_()
                     return
-                tamper_next[0] = False
+                verify_next[0] = False
                 self.assertEqual(route.request.method, "GET")
                 response = route.fetch()
                 self.assertEqual(response.status, 200)
-                rows = response.json()
-                self.assertEqual(sum(x["id"] == order_id for x in rows), 1)
-                tampered.append(True)
-                route.fulfill(response=response, json=[alter_fresh(x) if x["id"] == order_id else x for x in rows])
+                row = response.json()
+                self.assertEqual(row, values[-1])
+                proof_reads.append(len(attempts))
+                if len(attempts) == 2:
+                    tampered.append(True)
+                    route.fulfill(response=response, json=alter_fresh(row))
+                else:
+                    route.fulfill(response=response)
 
+            page.on("request", track_read)
             page.route(post_pattern, post)
-            page.route(get_pattern, orders)
+            page.route(get_pattern, selected_order)
             try:
                 submit(page, button, heading, fields)
                 for attempt in (1, 2, 3):
@@ -2714,13 +2743,18 @@ class BrowserAcceptance(unittest.TestCase):
                 self.assertEqual(len(attempts), 4)
                 self.assertEqual(len(values), 3)
                 self.assertEqual(tampered, [True])
+                self.assertEqual(proof_reads, [2, 4])
+                # Four preflights, four detail refreshes and two fresh
+                # proofs; nothing may request the legacy full order list.
+                self.assertEqual(order_reads, [(selected_path, "")] * 10)
                 self.assertTrue(attempts[0][0])
                 self.assertEqual(json.loads(attempts[0][1]), expected_payload)
                 self.assertTrue(all(attempt == attempts[0] for attempt in attempts))
                 self.assertTrue(all(value == values[0] for value in values))
             finally:
                 page.unroute(post_pattern, post)
-                page.unroute(get_pattern, orders)
+                page.unroute(get_pattern, selected_order)
+                page.remove_listener("request", track_read)
 
         notes = prefix + " handed over"
         exercise(staff, "handover", "Complete handover", "Complete handover", {"notes": notes},
