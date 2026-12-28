@@ -1616,6 +1616,58 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(app.rows(db,"SELECT id,user_id,read,stock_store_id FROM notifications ORDER BY id"),
                                      [{**n,"read":1} if n in eligible else n for n in baseline])
 
+                # Farmer history reads only the caller's orders, using the
+                # existing restricted role and actual PostgreSQL PHT dates.
+                history_path="/api/v1/orders/history"
+                self.assertEqual(client.get(history_path).status_code,401)
+                for h in (manager_headers,mh2,sh,ah):
+                    self.assertEqual(client.get(history_path,headers=h).status_code,403)
+                self.assertEqual(client.get(history_path,headers=fh).status_code,401)
+                history_uid=client.get("/api/v1/me",headers=farmer_headers).json()["id"]
+                history_status=("Submitted","Confirmed","Ready","Completed","Cancelled")
+                with transaction(app.DB,True) as db:
+                    foreign_uid=app.insert_id(db,"INSERT INTO users(name,email,hash,role) VALUES(?,?,?,'farmer')",
+                        ("CI foreign history","ci-foreign-history@test.invalid","invalid fixture hash"))
+                    foreign_store=report_stores[1]
+                    listing_foreign=db.execute("SELECT id FROM listings WHERE store_id=? ORDER BY id LIMIT 1",
+                                                (foreign_store,)).fetchone()["id"]
+                    for i in range(45):
+                        sid,lid=(store,listing) if i%2 else (foreign_store,listing_foreign)
+                        status=history_status[i%len(history_status)]
+                        created="2026-11-26T23:59:59+08:00" if i%2 else "2026-11-26T16:00:00+00:00"
+                        oid=app.insert_id(db,"""INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,
+                            payment_status,contact,address,total,created,updated,completed_at,notes)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (sid,history_uid if i<43 else foreign_uid,status,"Pickup","Cash","Unpaid","Private CI history","",
+                             123,created,created,created if status=="Completed" else None,"CI isolated history fixture"))
+                        db.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price) VALUES(?,?,?,?,?,1,123)",
+                            (oid,lid,"CI history %_!","HISTORY-"+str(i),"bag"))
+                legacy=client.get("/api/v1/orders",headers=farmer_headers).json()
+                self.assertIsInstance(legacy,list)
+                counts={s:sum(o["status"]==s for o in legacy) for s in history_status}
+                counts["All"]=len(legacy)
+                default={"status":"All","search":"","start":"","end":"","fulfillment":"","payment":""}
+                def history_get(**params):
+                    response=client.get(history_path,params=params,headers=farmer_headers)
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertEqual(response.headers.get("cache-control"),"no-store")
+                    return response.json()
+                for number in range(1,(len(legacy)+9)//10+1):
+                    self.assertEqual(history_get(page=number),{"farmer_id":history_uid,"total":len(legacy),"counts":counts,
+                        "count":len(legacy),"page":number,"page_size":10,"filters":default,"items":legacy[(number-1)*10:number*10]})
+                for day,created in (("2026-11-26","2026-11-26T23:59:59+08:00"),("2026-11-27","2026-11-26T16:00:00+00:00")):
+                    filters={**default,"search":"CI history %_!","start":day,"end":day,"status":"Ready","fulfillment":"Pickup","payment":"Unpaid"}
+                    expected=[o for o in legacy if o["notes"]=="CI isolated history fixture" and o["created"]==created and o["status"]=="Ready"]
+                    self.assertEqual(history_get(**filters),{"farmer_id":history_uid,"total":len(legacy),"counts":counts,
+                        "count":len(expected),"page":1,"page_size":10,"filters":filters,"items":expected[:10]})
+                self.assertEqual(history_get(search="HISTORY-44")["count"],0)
+                self.assertEqual(history_get(search="Private CI history")["count"],0)
+                self.assertEqual(history_get(page=9007199254740991)["page"],max(1,(len(legacy)+9)//10))
+                for q in ("?page=0","?status=Ready&status=All","?farmer_id=1","?store_id=1","?search=%00",
+                          "?start=2026-11-27&end=2026-11-26"):
+                    self.assertEqual(client.get(history_path+q,headers=farmer_headers).status_code,422)
+                self.assertEqual(client.get("/api/v1/orders",headers=farmer_headers).json(),legacy)
+
 
 
 if __name__=="__main__": unittest.main()

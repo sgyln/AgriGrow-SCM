@@ -564,6 +564,8 @@ class BrowserAcceptance(unittest.TestCase):
             for index in range(14):
                 store_id, listing_id = (1, 1) if index % 2 == 0 else (2, 7)
                 status = statuses[index]
+                fulfillment = "Delivery" if index % 3 == 1 else "Pickup"
+                payment_status = "Paid" if index % 2 else "Unpaid"
                 stamp = ("2026-12-19T16:00:00+00:00" if index % 2 == 0
                          else "2026-12-19T15:59:59+00:00")
                 oid = db.execute(
@@ -571,7 +573,8 @@ class BrowserAcceptance(unittest.TestCase):
                     "payment_status,contact,address,total,created,updated,completed_at,notes) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (store_id, user["id"] if index < 13 else foreign_user,
-                     status, "Pickup", "Cash", "Unpaid", "Synthetic test contact", "",
+                     status, fulfillment, "Cash", payment_status, "Synthetic test contact",
+                     "Synthetic delivery address" if fulfillment == "Delivery" else "",
                      20002, stamp, stamp, stamp if status == "Completed" else None, ""),
                 ).lastrowid
                 ids.append(oid)
@@ -595,10 +598,18 @@ class BrowserAcceptance(unittest.TestCase):
         actual = response.json()
         self.assertTrue(all(row["farmer_id"] == user["id"] for row in actual))
         self.assertNotIn(ids[-1], [row["id"] for row in actual])
-        writes = []
-        page.on("request", lambda req: writes.append(req.url)
-                if req.method in ("POST", "PATCH", "DELETE") and
-                "/api/v1/orders" in req.url else None)
+        writes, reads = [], []
+        history_path, legacy_path = "/api/v1/orders/history", "/api/v1/orders"
+
+        def track(req):
+            path = urlsplit(req.url).path
+            if path.startswith(legacy_path):
+                if req.method == "GET":
+                    reads.append((path, parse_qs(urlsplit(req.url).query)))
+                elif req.method in ("POST", "PATCH", "DELETE"):
+                    writes.append(req.url)
+
+        page.on("request", track)
         self.go(page, "Orders", 390)
         self.ready(page, "Order history")
         shortcuts = page.locator(".ou-history-counts")
@@ -612,14 +623,25 @@ class BrowserAcceptance(unittest.TestCase):
         count = page.locator("#ou-results-count")
         self.expect(rows).to_have_count(10)
         self.expect(count).to_contain_text("Showing 1–10 of 13 matching orders")
+
+        def visible_ids():
+            return rows.locator('button[data-act^="order:"]').evaluate_all(
+                "(buttons) => buttons.map(button => Number(button.dataset.act.split(':')[1]))")
+
+        self.assertEqual(visible_ids(), list(reversed(ids[:13]))[:10])
         self.expect(page.get_by_role("button", name=f"View ORD-{ids[-1]:04d}", exact=True)).to_have_count(0)
         pager = page.get_by_role("navigation", name="Order history pages")
         self.expect(pager.get_by_role("button", name="Previous")).to_be_disabled()
         pager.get_by_role("button", name="Next").press("Enter")
         self.expect(rows).to_have_count(3)
         self.expect(count).to_contain_text("Showing 11–13 of 13 matching orders")
+        self.assertEqual(visible_ids(), list(reversed(ids[:13]))[10:])
         self.expect(count).to_be_focused()
         self.expect(pager.get_by_role("button", name="Next")).to_be_disabled()
+        self.assertTrue(reads)
+        self.assertTrue(all(path == history_path for path, _ in reads), reads)
+        self.assertTrue(any(query.get("search") == [prefix] and query.get("page") == ["2"]
+                            for _, query in reads), reads)
         oid = ids[0]
         ref = f"ORD-{oid:04d}"
         page.get_by_role("button", name=f"View {ref}", exact=True).click()
@@ -641,11 +663,16 @@ class BrowserAcceptance(unittest.TestCase):
         page.get_by_role("button", name="Back to orders", exact=True).click()
         self.ready(page, "Order history")
         self.expect(count).to_contain_text("Showing 11–13 of 13 matching orders")
+        # Detail and action paths still use the complete snapshot; ordinary
+        # history since returning to the queue must not use it.
+        self.assertTrue(any(path == legacy_path for path, _ in reads), reads)
+        reads.clear()
         page.set_viewport_size({"width": 390, "height": 900})
         shortcuts.locator('[data-ou-status="Confirmed"]').click()
         self.expect(filters.locator('[name="status"]')).to_have_value("Confirmed")
         self.expect(shortcuts.locator('[data-ou-status="Confirmed"]')).to_have_attribute("aria-pressed", "true")
         self.expect(rows).to_have_count(3)
+        self.expect(count).to_contain_text("3 matching orders")
         self.expect(pager).to_have_count(0)
         shortcuts.locator('[data-ou-status=""]').click()
         self.expect(filters.locator('[name="status"]')).to_have_value("")
@@ -658,25 +685,76 @@ class BrowserAcceptance(unittest.TestCase):
         self.expect(rows).to_have_count(0)
         self.expect(pager).to_have_count(0)
         filters.get_by_role("button", name="Clear filters").click()
+        filters.locator('[name="q"]').fill(prefix.lower())
+        self.expect(count).to_contain_text("Showing 1–10 of 13 matching orders")
+        filters.locator('[name="fulfillment"]').select_option("Delivery")
+        self.expect(count).to_contain_text("Showing 1–4 of 4 matching orders")
+        filters.locator('[name="payment"]').select_option("Paid")
+        self.expect(count).to_contain_text("Showing 1–2 of 2 matching orders")
+        self.assertEqual(visible_ids(), [ids[7], ids[1]])
+        self.expect(shortcuts.locator('[data-ou-status=""]').locator("strong")).to_have_text(f"{len(actual):,}")
+        filters.get_by_role("button", name="Clear filters").click()
         filters.locator('[name="q"]').fill(prefix)
 
-        # A bad scoped response cannot leave previous orders or pagination
-        # actionable. Recovery retrieves genuine API data, retaining search.
-        pattern = "**/api/v1/orders"
-        def bad_orders(route):
-            route.fulfill(status=200, json=[{**actual[0], "farmer_id": foreign_user}])
-        page.route(pattern, bad_orders)
+        # Confirm genuine filters before inducing a failure on page 2. A
+        # malformed scoped page cannot leave previous orders actionable; exact
+        # page Retry must preserve the failed request instead of jumping to page 1.
+        self.expect(count).to_contain_text("Showing 1–10 of 13 matching orders")
+        pattern = re.compile(r"/api/v1/orders/history(?:\?.*)?$")
+        failed_queries = []
+
+        def bad_page(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            if query.get("page") != ["2"]:
+                route.continue_()
+                return
+            failed_queries.append(query)
+            response = route.fetch()
+            real = response.json()
+            self.assertEqual(real["page"], 2)
+            self.assertEqual(real["count"], 13)
+            real["items"][0]["farmer_id"] = foreign_user
+            route.fulfill(response=response, json=real)
+
+        page.route(pattern, bad_page)
+        try:
+            pager.get_by_role("button", name="Next").click()
+            retry = page.locator("#ou-results [data-ou-history-retry]")
+            self.expect(retry).to_be_visible()
+            self.expect(rows).to_have_count(0)
+            self.expect(pager).to_have_count(0)
+            self.assertEqual(len(failed_queries), 1)
+        finally:
+            page.unroute(pattern, bad_page)
+        with page.expect_response(lambda response: urlsplit(response.url).path == history_path) as pending:
+            retry.click()
+        self.assertEqual(parse_qs(urlsplit(pending.value.url).query), failed_queries[0])
+        self.assertEqual(pending.value.status, 200)
+        self.expect(count).to_contain_text("Showing 11–13 of 13 matching orders")
+        self.expect(rows).to_have_count(3)
+
+        # A corrupt aggregate on full refresh must fail closed as well. A
+        # global Retry follows the selected filters and retained history page.
+        def bad_totals(route):
+            response = route.fetch()
+            real = response.json()
+            real["counts"]["All"] += 1
+            route.fulfill(response=response, json=real)
+
+        page.route(pattern, bad_totals)
         try:
             page.get_by_role("button", name="Refresh", exact=True).click()
             self.expect(page.locator(".workspace-error")).to_contain_text("Order data unavailable")
             self.expect(rows).to_have_count(0)
             self.expect(pager).to_have_count(0)
         finally:
-            page.unroute(pattern, bad_orders)
+            page.unroute(pattern, bad_totals)
         page.get_by_role("button", name="Retry", exact=True).click()
         self.ready(page, "Order history")
-        self.expect(count).to_contain_text("Showing 1–10 of 13 matching orders")
+        self.expect(count).to_contain_text("Showing 11–13 of 13 matching orders")
         self.expect(filters.locator('[name="q"]')).to_have_value(prefix)
+        self.assertTrue(reads)
+        self.assertTrue(all(path == history_path for path, _ in reads), reads)
         self.assertEqual(writes, [])
         self.no_page_overflow(page)
 
@@ -3109,7 +3187,12 @@ class BrowserAcceptance(unittest.TestCase):
         self.ready(farmer, "Order history")
         self.expect(farmer.locator('[data-ou-delivery]')).to_have_count(0)
         self.expect(farmer.locator("#ou-delivery-summary")).to_have_count(0)
-        farmer.locator("#ou-filters").locator('[name="fulfillment"]').select_option("Delivery")
+        with farmer.expect_response(
+            lambda response: urlsplit(response.url).path == "/api/v1/orders/history" and
+            parse_qs(urlsplit(response.url).query).get("fulfillment") == ["Delivery"]
+        ) as filtered:
+            farmer.locator("#ou-filters").locator('[name="fulfillment"]').select_option("Delivery")
+        self.assertEqual(filtered.value.status, 200)
         self.expect(farmer.locator("#ou-delivery-summary")).to_have_count(0)
         farmer.get_by_role("button", name="View " + ref("Ready"), exact=True).click()
         self.ready(farmer, ref("Ready"))

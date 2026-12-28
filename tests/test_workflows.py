@@ -37,6 +37,80 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.get("/admin/users","manager").status_code,403)
         self.assertTrue(all(x["store_id"]==2 for x in self.get("/inventory","manager2").json()))
         self.assertTrue(all("cost" not in x for x in self.get("/purchase-orders","staff").json()))
+    def test_farmer_order_history_bounded_and_filtered(self):
+        path="/api/v1/orders/history"
+        statuses=("Submitted","Confirmed","Ready","Completed","Cancelled")
+        self.assertEqual(self.client.get(path).status_code,401)
+        for role in ("manager","manager2","staff","admin"):
+            self.assertEqual(self.client.get(path,headers=self.auth[role]).status_code,403)
+        headers=self.auth["farmer"]
+        uid=self.client.get("/api/v1/me",headers=headers).json()["id"]
+        fixture="History pagination QA"
+        added=[]
+        with app.db(True) as c:
+            foreign=app.insert_id(c,"INSERT INTO users(name,email,hash,role) VALUES(?,?,?,'farmer')",
+                                  ("Synthetic","history-foreign@test.invalid","invalid"))
+            for i in range(125):
+                owner=uid if i<123 else foreign
+                sid=1 if i%2 else 2
+                status=statuses[i%5]
+                created="2026-12-26T15:59:59+00:00" if i%2 else "2026-12-26T16:00:00+00:00"
+                fulfillment="Delivery" if i%2 else "Pickup"
+                pay="Paid" if i%3 else "Unpaid"
+                oid=app.insert_id(c,"""INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,
+                    payment_status,contact,address,total,created,updated,completed_at,notes)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",(sid,owner,status,fulfillment,"Cash",pay,"Private history contact",
+                    "Synthetic delivery" if fulfillment=="Delivery" else "",123,created,created,
+                    created if status=="Completed" else None,fixture))
+                added.append(oid)
+                c.execute("""INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price)
+                    VALUES(?,?,?,?,?,1,123)""",(oid,1 if sid==1 else 7,"History garden %_!","HIST-"+str(i),"bag"))
+        try:
+            legacy=self.get("/orders","farmer").json()
+            counts={s:sum(o["status"]==s for o in legacy) for s in statuses}
+            counts["All"]=len(legacy)
+            defaults={"status":"All","search":"","start":"","end":"","fulfillment":"","payment":""}
+            def page(params=None):
+                r=self.client.get(path,headers=headers,params=params or {})
+                self.assertEqual(r.status_code,200,r.text)
+                self.assertEqual(r.headers.get("cache-control"),"no-store")
+                return r.json()
+            for number in range(1,(len(legacy)+9)//10+1):
+                self.assertEqual(page({"page":number}),{"farmer_id":uid,"total":len(legacy),"counts":counts,
+                    "count":len(legacy),"page":number,"page_size":10,"filters":defaults,
+                    "items":legacy[(number-1)*10:number*10]})
+            last=max(1,(len(legacy)+9)//10)
+            self.assertEqual(page({"page":9007199254740991})["page"],last)
+            for filters,expected in (
+                ({"search":"  HiSTory Garden %_!  "},[o for o in legacy if o["id"] in added]),
+                ({"search":"HIST-123"},[]),
+                ({"search":"Private history contact"},[]),
+                ({"search":"ORD-"+str(added[41]).zfill(4)},[o for o in legacy if o["id"]==added[41]]),
+                ({"search":"%_"},[o for o in legacy if o["id"] in added]),
+                ({"search":"History garden %_!","start":"2026-12-27","end":"2026-12-27","fulfillment":"Pickup",
+                  "payment":"Unpaid","status":"Ready"},[o for o in legacy if o["id"] in added and
+                    o["created"]=="2026-12-26T16:00:00+00:00" and o["fulfillment"]=="Pickup"
+                    and o["payment_status"]=="Unpaid" and o["status"]=="Ready"]),
+                ({"search":"History garden","start":"2026-12-26","end":"2026-12-26"},[o for o in legacy if o["id"] in added and
+                    o["created"]=="2026-12-26T15:59:59+00:00"]),
+            ):
+                actual=page(filters)
+                echo={**defaults,**filters};echo["search"]=echo["search"].strip()
+                self.assertEqual(actual,{"farmer_id":uid,"total":len(legacy),"counts":counts,
+                    "count":len(expected),"page":1,"page_size":10,"filters":echo,"items":expected[:10]})
+            for q in ("?farmer_id=1","?store_id=1","?page=0","?page=01","?page=9007199254740992",
+                      "?page=1&page=2","?status=all","?status=Ready&status=All","?search=%00",
+                      "?start=2026-02-30","?start=2026-12-27&end=2026-12-26","?fulfillment=Dispatch",
+                      "?payment=Refunded","?page_size=100"):
+                self.assertEqual(self.client.get(path+q,headers=headers).status_code,422,q)
+            self.assertEqual(self.client.get(path,headers=headers,params={"search":"x"*201}).status_code,422)
+            # The list projection never mutates any existing order or line.
+            self.assertEqual(self.get("/orders","farmer").json(),legacy)
+        finally:
+            with app.db(True) as c:
+                c.execute("DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE notes=?)",(fixture,))
+                c.execute("DELETE FROM orders WHERE notes=?",(fixture,))
+                c.execute("DELETE FROM users WHERE id=?",(foreign,))
     def test_notification_page_bounded_scope_and_filters(self):
         path="/notifications/page"
         self.assertEqual(self.client.get("/api/v1"+path).status_code,401)

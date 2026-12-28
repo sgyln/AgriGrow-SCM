@@ -278,6 +278,29 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdPoDetail){fixture.holdPoDetail=false;return await new Promise(resolve=>fixture.releasePoDetail=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/orders/history"&&method==="GET"){
+   if(role!=="farmer")return response({detail:"Access denied"},403);
+   const statuses=["All","Submitted","Confirmed","Ready","Completed","Cancelled"];
+   const filters={status:query.status||"All",search:(query.search||"").trim(),start:query.start||"",end:query.end||"",fulfillment:query.fulfillment||"",payment:query.payment||""};
+   const source=Object.hasOwn(fixture,"dashboardOrders")?fixture.dashboardOrders:[order,completed,...(fixture.checkoutCreated?[fixture.checkoutCreated]:[])];
+   const requested=Number(query.page||1),size=10;
+   const counts=Object.fromEntries(statuses.map(status=>[status,Array.isArray(source)?source.filter(o=>status==="All"||o?.status===status).length:0]));
+   const day=o=>{const t=new Date(o?.created).getTime();return Number.isFinite(t)?new Date(t+8*3600000).toISOString().slice(0,10):"";};
+   const filtered=Array.isArray(source)?source.filter(o=>{
+    if(!o)return true; // Malformed fixture is intentionally passed to client validation.
+    const fields=[String(o.id),String(o.store_id),"ORD-"+String(o.id).padStart(4,"0"),...(o.lines||[]).flatMap(l=>[l?.name,l?.sku])];
+    return (filters.status==="All"||o.status===filters.status)&&
+      (!filters.search||fields.some(v=>String(v??"").toLowerCase().includes(filters.search.toLowerCase())))&&
+      (!filters.fulfillment||o.fulfillment===filters.fulfillment)&&(!filters.payment||o.payment_status===filters.payment)&&
+      (!filters.start||day(o)>=filters.start)&&(!filters.end||day(o)<=filters.end);
+   }).sort((a,b)=>(b?.id||0)-(a?.id||0)):[];
+   const count=filtered.length,page=Math.max(1,Math.min(requested,Math.ceil(count/size))),items=filtered.slice((page-1)*size,page*size);
+   const payload=Array.isArray(source)?{farmer_id:who.id,total:source.length,counts,count,page,page_size:size,filters,items}:source;
+   const projected=Object.hasOwn(fixture,"historyPage")?fixture.historyPage:fixture.modifyHistoryPage?fixture.modifyHistoryPage(payload):payload;
+   const result=fixture.historyFailure||fixture.orderQueueFailure?response({detail:"History unavailable"},fixture.historyFailureStatus??fixture.orderQueueFailureStatus??503):response(projected);
+   if(fixture.holdHistoryPage){fixture.holdHistoryPage=false;return await new Promise(resolve=>fixture.releaseHistoryPage=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/orders"&&fixture.orderQueueFailure)return response({detail:"Queue unavailable"},fixture.orderQueueFailureStatus??503);
   if(endpoint==="/orders"&&Object.hasOwn(fixture,"dashboardOrders"))return response(fixture.dashboardOrders);
   if(endpoint==="/orders"&&role==="farmer"&&fixture.checkoutCreated){
@@ -3470,7 +3493,7 @@ test("order read validates manager and staff store scope and farmers' own orders
  assert.ok(admin.requests.every(r=>r.endpoint!=="/orders"));
 });
 
-test("farmer history pages its own verified snapshot, clamps refresh and intersects every status filter",async()=>{
+test("farmer history requests bounded verified pages, clamps refresh and intersects server filters",async()=>{
  const h=await harness("farmer");
  const records=Array.from({length:13},(_,i)=>orderFixture(900+i,{
   status:i===0?"Completed":i===1?"Cancelled":i===2?"Confirmed":"Ready",
@@ -3482,6 +3505,8 @@ test("farmer history pages its own verified snapshot, clamps refresh and interse
  assert.deepEqual(queueActionIds(html),Array.from({length:10},(_,i)=>903+i));
  assert.match(html,/Showing 1–10 of 13 matching orders · 13 total/);
  assert.match(html,/Page 1 of 2/);
+ assert.equal(Number(h.requests.filter(r=>r.endpoint==="/orders/history").at(-1).query.page||1),1);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/orders"&&r.method==="GET").length,0);
  for(const [status,label,count] of [["","All orders",13],["Confirmed","Confirmed",1],["Ready","Ready for handover",10],["Cancelled","Cancelled",1]])queueCard(html,status,label,count);
  h.run("orderUIState().historyPage=2");
  html=await h.render("Orders");
@@ -3496,6 +3521,8 @@ test("farmer history pages its own verified snapshot, clamps refresh and interse
  assert.deepEqual(queueActionIds(await h.action("orderqueue")),[900,901,902]);
  queueFilters(h,{status:"Confirmed",q:"HIST-2"});
  html=await h.render("Orders");assert.deepEqual(queueActionIds(html),[902]);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/orders/history").at(-1).query.status,"Confirmed");
+ assert.equal(h.requests.filter(r=>r.endpoint==="/orders/history").at(-1).query.search,"HIST-2");
  assert.doesNotMatch(html,/data-ou-page=/);assert.equal(h.run("orderUIState().historyPage"),1);
  queueFilters(h,{status:"Cancelled",q:"not found"});
  assert.match(await h.render("Orders"),/No orders match your filters/);
@@ -3503,6 +3530,112 @@ test("farmer history pages its own verified snapshot, clamps refresh and interse
  assert.match(await h.render("Orders"),/Invalid date range/);
  h.fixture.dashboardOrders=[];queueFilters(h,{});
  assert.match(await h.render("Orders"),/No orders yet/);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("farmer history traverses a large bounded own-order result and applies literal filters with Philippine dates",async()=>{
+ const h=await harness("farmer");
+ const records=Array.from({length:123},(_,i)=>orderFixture(1200+i,{
+  status:i%3===0?"Confirmed":"Ready",store_id:i%2+1,
+  fulfillment:i%2?"Delivery":"Pickup",address:i%2?"Synthetic address":"",
+  payment_status:i%4===1?"Paid":"Unpaid",created:i%2?"2026-12-19T16:00:00Z":"2026-12-19T15:59:59Z",
+  updated:i%2?"2026-12-19T16:00:00Z":"2026-12-19T15:59:59Z",
+  line:{sku:"LITERAL%_SKU-"+i,name:"Synthetic product "+i}
+ }));
+ h.fixture.dashboardOrders=records;
+ const expected=[...records].sort((a,b)=>b.id-a.id),seen=[];
+ for(let offset=0;offset<expected.length;offset+=10){
+  h.run("orderUIState().historyPage="+(offset/10+1));
+  const markup=await h.render("Orders");
+  const ids=[...markup.matchAll(/data-act="order:(\d+)"/g)].map(m=>Number(m[1]));
+  assert.deepEqual(ids,expected.slice(offset,offset+10).map(o=>o.id));seen.push(...ids);
+ }
+ assert.equal(new Set(seen).size,123);
+ queueFilters(h,{status:"Confirmed",q:"literal%_sku",fulfillment:"Delivery",payment:"Paid",from:"2026-12-20",to:"2026-12-20"});
+ const matching=records.filter(o=>o.status==="Confirmed"&&o.fulfillment==="Delivery"&&o.payment_status==="Paid");
+ h.run("orderUIState().historyPage=1");
+ const scoped=await h.render("Orders");
+ assert.deepEqual(queueActionIds(scoped),matching.map(o=>o.id));
+ const request=h.requests.filter(r=>r.endpoint==="/orders/history").at(-1);
+ assert.equal(request.query.status,"Confirmed");assert.equal(request.query.search,"literal%_sku");
+ assert.equal(request.query.start,"2026-12-20");assert.equal(request.query.end,"2026-12-20");
+ assert.equal(request.query.fulfillment,"Delivery");assert.equal(request.query.payment,"Paid");
+ assert.equal(h.requests.filter(r=>r.endpoint==="/orders").length,0,"Ordinary list navigation must not fall back to complete history");
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+test("farmer history rejects inconsistent metadata, scope, order and filter echoes without an unbounded fallback",async()=>{
+ const h=await harness("farmer");
+ h.fixture.dashboardOrders=Array.from({length:13},(_,i)=>orderFixture(950+i,{status:"Ready"}));
+ const malformed=[
+  x=>({...x,farmer_id:999}),x=>({...x,total:-1}),x=>({...x,total:14}),
+  x=>({...x,counts:{...x.counts,Ready:12}}),x=>({...x,counts:{...x.counts,Unknown:0}}),
+  x=>({...x,count:x.total+1}),x=>({...x,count:9}),x=>({...x,page:2}),
+  x=>({...x,page_size:11}),x=>({...x,filters:{...x.filters,status:"Completed"}}),
+  x=>({...x,items:x.items.slice(1)}),x=>({...x,items:[...x.items].reverse()}),
+  x=>({...x,items:[x.items[0],...x.items.slice(0,-1)]}),
+  x=>({...x,items:[{...x.items[0],farmer_id:999},...x.items.slice(1)]}),
+  x=>({...x,items:[{...x.items[0],total:x.items[0].total+1},...x.items.slice(1)]}),
+  x=>({...x,private_debug:"Synthetic debug"})
+ ];
+ for(const transform of malformed){
+  delete h.fixture.modifyHistoryPage;
+  assert.match(await h.render("Orders"),/Showing 1–10 of 13 matching orders/);
+  h.fixture.modifyHistoryPage=transform;
+  await assert.rejects(h.render("Orders"),/Order data unavailable/i);
+ }
+ delete h.fixture.modifyHistoryPage;
+ queueFilters(h,{status:"Ready"});
+ h.fixture.modifyHistoryPage=x=>({...x,items:[{...x.items[0],status:"Confirmed"},...x.items.slice(1)]});
+ await assert.rejects(h.render("Orders"),/Order data unavailable/i);
+ delete h.fixture.modifyHistoryPage;
+ h.fixture.historyFailure=true;
+ await assert.rejects(h.render("Orders"),/unavailable/i);
+ delete h.fixture.historyFailure;
+ assert.match(await h.render("Orders"),/Showing 1–10 of 13 matching orders/);
+ assert.equal(h.requests.filter(r=>r.endpoint==="/orders").length,0);
+ assert.ok(h.requests.every(r=>r.method==="GET"));
+});
+
+test("farmer history filter races and failed page retries retain current scope and suppress stale results",async()=>{
+ const h=await harness("farmer"),records=Array.from({length:26},(_,i)=>orderFixture(2000+i,{
+  status:i%2?"Ready":"Confirmed",line:{sku:i%2?"READY-SKU":"CONFIRMED-SKU"}
+ }));
+ h.fixture.dashboardOrders=records;await h.render("Orders");
+ const values={q:"",status:"",fulfillment:"",payment:"",from:"",to:""};
+ const controls=Object.keys(values).map(name=>({name,get value(){return values[name]},set value(v){values[name]=v}}));
+ for(const c of controls)controls[c.name]=c;
+ const events={},resultEvents={},filters=node(),results=node(),count=node(),error=node();
+ filters.elements=controls;Object.defineProperty(filters,"_values",{get:()=>values});
+ filters.addEventListener=(type,fn)=>{events[type]=fn};filters.querySelector=()=>error;
+ results.addEventListener=(type,fn)=>{resultEvents[type]=fn};
+ count.focus=()=>{count.focused=true};
+ const shortcuts=["","Submitted","Confirmed","Ready","Completed","Cancelled"].map(status=>{
+  const n=node();n.dataset.ouStatus=status;n.strong=node();n.querySelector=()=>n.strong;
+  n.setAttribute=(_name,value)=>{n.pressed=value};n.addEventListener=(type,fn)=>{n[type]=fn};return n;
+ });
+ const fallback=h.context.document.querySelector,all=h.context.document.querySelectorAll;
+ h.context.document.querySelector=s=>s==="#ou-operation-form"?null:({"#ou-filters":filters,"#ou-results":results,"#ou-results-count":count}[s]||fallback(s));
+ h.context.document.querySelectorAll=s=>s==="[data-ou-status]"?shortcuts:all(s);
+ h.run("orderBind()");
+ const clickPage=which=>resultEvents.click({target:{closest:s=>s==="[data-ou-page]"?{dataset:{ouPage:which},disabled:false}:null}});
+ h.fixture.holdHistoryPage=true;values.q="CONFIRMED-SKU";
+ const older=events.input();await new Promise(setImmediate);
+ const release=h.fixture.releaseHistoryPage;assert.equal(typeof release,"function");
+ values.q="READY-SKU";await events.input();
+ assert.match(count.textContent,/Showing 1–10 of 13 matching orders/);
+ const ready=[...records].filter(o=>o.status==="Ready").sort((a,b)=>b.id-a.id);
+ assert.deepEqual(queueActionIds(results.innerHTML),ready.slice(0,10).map(o=>o.id).sort((a,b)=>a-b));
+ release();await older;
+ assert.deepEqual(queueActionIds(results.innerHTML),ready.slice(0,10).map(o=>o.id).sort((a,b)=>a-b),"Obsolete filter response cannot replace current result");
+ h.fixture.historyFailure=true;await clickPage("next");
+ assert.match(results.innerHTML,/data-ou-history-retry/);assert.deepEqual(queueActionIds(results.innerHTML),[]);
+ const failed={...h.requests.filter(r=>r.endpoint==="/orders/history").at(-1).query};assert.equal(failed.page,"2");
+ delete h.fixture.historyFailure;await resultEvents.click({target:{closest:s=>s==="[data-ou-history-retry]"?{}:null}});
+ assert.deepEqual(h.requests.filter(r=>r.endpoint==="/orders/history").at(-1).query,failed);
+ assert.deepEqual(queueActionIds(results.innerHTML),ready.slice(10).map(o=>o.id).sort((a,b)=>a-b));
+ assert.match(count.textContent,/Showing 11–13 of 13 matching orders/);assert.equal(count.focused,true);
+ const before=h.requests.length;values.from="2026-12-20";values.to="2026-12-19";await events.input();
+ assert.equal(h.requests.length,before);assert.equal(count.textContent,"Invalid date range");assert.deepEqual(queueActionIds(results.innerHTML),[]);
  assert.ok(h.requests.every(r=>r.method==="GET"));
 });
 
