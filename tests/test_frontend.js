@@ -67,6 +67,19 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdNoticeSummary){fixture.holdNoticeSummary=false;return await new Promise(resolve=>fixture.releaseNoticeSummary=()=>resolve(result));}
    return result;
   }
+  if(endpoint==="/notifications/page"&&method==="GET"){
+   const mode=query.mode||"all",limit=Number(query.limit||25),before=query.before_id?Number(query.before_id):null;
+   const all=Array.isArray(fixture.notifications)?[...fixture.notifications].sort((a,b)=>(b?.id??0)-(a?.id??0)):null;
+   const unread=all?.filter(n=>n?.read===0).length;
+   const filtered=all?.filter(n=>mode==="all"||(mode==="unread"?n?.read===0:n?.read===1));
+   const scoped=filtered?.filter(n=>before===null||n?.id<before);
+   const items=scoped?.slice(0,limit);
+   const payload=all===null?fixture.notifications:{user_id:who.id,total:all.length,unread,count:filtered.length,mode,limit,before_id:before,items,next_before_id:scoped.length>limit?items.at(-1)?.id:null};
+   const projected=Object.hasOwn(fixture,"noticePage")?fixture.noticePage:fixture.modifyNoticePage?fixture.modifyNoticePage(payload):payload;
+   const result=fixture.noticeFailure||fixture.noticePageFailure?response({detail:"Unavailable"},fixture.noticePageFailureStatus??fixture.noticeFailureStatus??503):response(projected);
+   if(fixture.holdNoticePage||fixture.holdNotice){fixture.holdNoticePage=false;fixture.holdNotice=false;return await new Promise(resolve=>fixture.releaseNoticePage=fixture.releaseNotice=()=>resolve(result));}
+   return result;
+  }
   if(endpoint==="/notifications"&&method==="GET"){
    const result=fixture.noticeFailure?response({detail:"Unavailable"},fixture.noticeFailureStatus??503):response(fixture.notifications);
    if(fixture.holdNotice){fixture.holdNotice=false;return await new Promise(resolve=>fixture.releaseNotice=()=>resolve(result));}
@@ -1198,6 +1211,7 @@ function assertNoticeBadges(nodes,count){
  }
 }
 const noticeGetCount=h=>h.requests.filter(r=>r.method==="GET"&&r.endpoint==="/notifications").length;
+const noticePageReads=h=>h.requests.filter(r=>r.method==="GET"&&r.endpoint==="/notifications/page");
 const noticeSummaryGetCount=h=>h.requests.filter(r=>r.method==="GET"&&r.endpoint==="/notifications/summary").length;
 const noticePostCount=h=>h.requests.filter(r=>r.method==="POST"&&r.endpoint==="/notifications/read").length;
 function assertNoticeUncertain(h){
@@ -1318,9 +1332,11 @@ test("notification badge reuses the actual inbox snapshot and only reconciles ma
  const valid={id:1,user_id:2,message:"Own notification",created:date,read:0};
  h.fixture.notifications=[valid,{...valid,id:2}];
  let gets=noticeGetCount(h);
- const summaries=noticeSummaryGetCount(h);
+ const summaries=noticeSummaryGetCount(h),pages=noticePageReads(h).length;
  await h.run("page='Notifications';render()");
- assert.equal(noticeGetCount(h),gets+1,"Inbox must not issue a second GET just for the badge");
+ assert.equal(noticeGetCount(h),gets,"Ordinary inbox must not download full history");
+ assert.equal(noticePageReads(h).length,pages+1,"Inbox must not issue a second GET just for the badge");
+ assert.deepEqual(noticePageReads(h).at(-1).query,{mode:"all",limit:"25"});
  assert.equal(noticeSummaryGetCount(h),summaries,"Inbox itself supplies the count");
  assertNoticeBadges(nodes,2);
  h.fixture.failRead=true;
@@ -1707,6 +1723,180 @@ test("mark-all-read never uses a stale render or another recipient's inbox basel
   const posts=noticePostCount(h);
   await h.run("markNotificationsRead()");
   assert.equal(noticePostCount(h),posts,invalidate);
+ }
+});
+function largeNoticeFixture(h,size=121){
+ const recipient=h.run("user.id");
+ return Array.from({length:size},(_,i)=>({id:(i+1)*2,user_id:recipient,message:"Synthetic notice "+(i+1),created:date,read:i%3===0?1:0}));
+}
+function shownNoticeIds(h){return JSON.parse(h.run("JSON.stringify(state.notifications.map(n=>n.id))"));}
+test("large notification inbox uses bounded server pages and filtered cursors without downloading history",async()=>{
+ const h=await harness("farmer"),nodes=fixtureNoticeBadges(h),notices=largeNoticeFixture(h);
+ h.fixture.notifications=notices;
+ const full=noticeGetCount(h),summary=noticeSummaryGetCount(h);
+ let markup=await h.render("Notifications");
+ assert.match(markup,/80 unread · 121 total/);
+ assertNoticeBadges(nodes,80);
+ const expected=[...notices].sort((a,b)=>b.id-a.id).map(n=>n.id);
+ h.fixture.noticePageFailure=true;
+ assert.match(await h.action("notice-older"),/Inbox unavailable/);
+ const failedQuery={...noticePageReads(h).at(-1).query};
+ assert.equal(failedQuery.before_id,String(expected[24]));
+ assert.match(h.context.lastMarkup,/data-act="notice-newest"/);
+ delete h.fixture.noticePageFailure;
+ await h.action("notice-refresh");
+ assert.deepEqual(noticePageReads(h).at(-1).query,failedQuery,"Retry repeats the exact failed cursor and mode");
+ assert.deepEqual(shownNoticeIds(h),expected.slice(25,50));
+ markup=await h.action("notice-newest");
+ const got=[];
+ for(let offset=0;offset<expected.length;offset+=25){
+  const ids=shownNoticeIds(h);
+  assert.deepEqual(ids,expected.slice(offset,offset+25));
+  got.push(...ids);
+  const q=noticePageReads(h).at(-1).query;
+  assert.equal(q.mode,"all");assert.equal(q.limit,"25");
+  if(offset===0)assert.equal(q.before_id,undefined);else assert.equal(q.before_id,String(expected[offset-1]));
+  if(offset+25<expected.length){
+   assert.match(markup,/data-act="notice-older"/);
+   markup=await h.action("notice-older");
+  }
+ }
+ assert.deepEqual(got,expected);
+ assert.equal(new Set(got).size,expected.length);
+ const calls=noticePageReads(h).length;
+ await h.action("notice-newest");
+ assert.equal(noticePageReads(h).length,calls+1);
+ assert.equal(noticePageReads(h).at(-1).query.before_id,undefined);
+ assert.deepEqual(shownNoticeIds(h),expected.slice(0,25));
+ await h.run('filterNotifications("unread")');
+ assert.equal(noticePageReads(h).at(-1).query.mode,"unread");
+ assert.equal(noticePageReads(h).at(-1).query.before_id,undefined);
+ const unread=notices.filter(n=>!n.read).map(n=>n.id).reverse();
+ assert.deepEqual(shownNoticeIds(h),unread.slice(0,25));
+ await h.action("notice-older");
+ assert.deepEqual(shownNoticeIds(h),unread.slice(25,50));
+ await h.run('filterNotifications("read")');
+ assert.equal(noticePageReads(h).at(-1).query.mode,"read");
+ assert.equal(noticePageReads(h).at(-1).query.before_id,undefined);
+ const read=notices.filter(n=>n.read===1).map(n=>n.id).reverse();
+ assert.deepEqual(shownNoticeIds(h),read.slice(0,25));
+ await h.action("notice-older");
+ assert.deepEqual(shownNoticeIds(h),read.slice(25,50));
+ await h.action("notice-refresh");
+ assert.equal(noticePageReads(h).at(-1).query.before_id,undefined);
+ assert.equal(noticeGetCount(h),full,"No full history during ordinary paging and filtering");
+ assert.equal(noticeSummaryGetCount(h),summary,"Page includes authoritative global counts");
+ assert.equal(noticePostCount(h),0);
+});
+test("large inbox rejects inconsistent page metadata, row scope and cursors without fallback or writes",async()=>{
+ const h=await harness("manager"),nodes=fixtureNoticeBadges(h);
+ h.fixture.notifications=largeNoticeFixture(h);
+ const full=noticeGetCount(h),posts=noticePostCount(h);
+ const badPages=[
+  x=>({...x,user_id:999}),x=>({...x,total:-1}),x=>({...x,unread:x.total+1}),
+  x=>({...x,unread:"80"}),x=>({...x,count:x.total-1}),x=>({...x,mode:"read"}),
+  x=>({...x,limit:50}),x=>({...x,before_id:1}),x=>({...x,next_before_id:1}),
+  x=>({...x,next_before_id:null}),x=>({...x,items:x.items.slice(1)}),
+  x=>({...x,items:[...x.items].reverse()}),x=>({...x,items:[x.items[0],...x.items.slice(0,-1)]}),
+  x=>({...x,items:[{...x.items[0],user_id:999},...x.items.slice(1)]}),
+  x=>({...x,items:[{...x.items[0],kind:"stock_alert",store_id:2},...x.items.slice(1)]}),
+  x=>({...x,private_debug:"Private page metadata"})
+ ];
+ for(const transform of badPages){
+  delete h.fixture.modifyNoticePage;
+  assert.match(await h.render("Notifications"),/80 unread · 121 total/);
+  h.fixture.modifyNoticePage=transform;
+  const markup=await h.render("Notifications");
+  assert.match(markup,/Inbox unavailable|could not be verified/);
+  assert.doesNotMatch(markup,/Synthetic notice|data-act="read"/);
+  assertNoticeBadges(nodes,null);
+  await h.run("markNotificationsRead()");
+  assert.equal(noticePostCount(h),posts);
+ }
+ delete h.fixture.modifyNoticePage;
+ h.fixture.noticePageFailure=true;
+ assert.match(await h.render("Notifications"),/Inbox unavailable/);
+ assertNoticeBadges(nodes,null);
+ assert.equal(noticeGetCount(h),full,"Malformed/failed pages never fall back to full history");
+});
+test("obsolete large page replies cannot replace a newer page or session",async()=>{
+ const h=await harness("farmer"),nodes=fixtureNoticeBadges(h);
+ h.fixture.notifications=largeNoticeFixture(h);
+ await h.render("Notifications");
+ h.fixture.holdNoticePage=true;
+ const old=h.run("commonAction('notice-older')");
+ await new Promise(setImmediate);
+ const release=h.fixture.releaseNoticePage;
+ assert.equal(typeof release,"function");
+ h.fixture.notifications=largeNoticeFixture(h,150);
+ await h.render("Notifications");
+ const verified=shownNoticeIds(h);
+ release();await old;
+ assert.deepEqual(shownNoticeIds(h),verified);
+ assertNoticeBadges(nodes,100);
+ h.fixture.holdNoticePage=true;
+ const previous=h.run("render()");
+ await new Promise(setImmediate);
+ const releasePrevious=h.fixture.releaseNoticePage;
+ h.run("globalThis.previousIdentity=user;clearSession();user=previousIdentity;token='replacement-session';page='Notifications';state={}");
+ h.fixture.notifications=[{...largeNoticeFixture(h,1)[0],id:777,message:"Replacement notice"}];
+ await h.run("render()");
+ releasePrevious();await previous;
+ assert.deepEqual(shownNoticeIds(h),[777]);
+ assertNoticeBadges(nodes,0);
+});
+test("large inbox verifies the full read baseline once before mark-all and rejects truncated or changed preflight",async()=>{
+ for(const defect of ["none","truncated","changed","failed","obsolete"]){
+  const h=await harness("farmer"),nodes=fixtureNoticeBadges(h),notices=largeNoticeFixture(h);
+  h.fixture.notifications=notices;
+  await h.render("Notifications");
+  // Mark-all applies to the whole inbox even if the visible Read filter
+  // contains no unread rows; the authoritative global count enables it.
+  if(defect==="none"){
+   await h.run('filterNotifications("read")');
+   assert.ok(h.run("state.notifications.every(n=>n.read===1)"));
+   assert.match(h.context.lastMarkup,/data-act="read"/);
+  }
+  const visible=shownNoticeIds(h);
+  assert.equal(visible.length,25);
+  const gets=noticeGetCount(h),posts=noticePostCount(h);
+  if(defect==="truncated")h.fixture.notifications=notices.slice(-25);
+  if(defect==="changed")h.fixture.notifications=notices.map(n=>n.id===visible[0]?{...n,message:"Changed visible identity"}:n);
+  if(defect==="failed")h.fixture.noticeFailure=true;
+  if(defect==="obsolete")h.fixture.holdNotice=true;
+  const pending=h.run("markNotificationsRead()");
+  if(defect==="obsolete"){
+   await new Promise(setImmediate);
+   const release=h.fixture.releaseNotice;
+   assert.equal(typeof release,"function");
+   await h.render("Account");
+   release();
+  }
+  await pending;
+  if(defect==="none"){
+   assert.equal(noticeGetCount(h),gets+2,"One independent full preflight and one post-write reconciliation");
+   assert.equal(noticePostCount(h),posts+1);
+   assertNoticeBadges(nodes,0);
+   assert.match(h.run("state.noticeMessage"),/Read status updated/);
+   assert.ok(h.fixture.notifications.every(n=>n.read===1));
+  }else{
+   assert.equal(noticeGetCount(h),gets+1);
+   assert.equal(noticePostCount(h),posts,defect+" must fail before broad write");
+   if(defect!=="obsolete"){
+    assert.match(h.run("state.noticeMessage"),/No read update was sent/);
+    assert.equal(h.run("state.notificationView"),null);
+    assertNoticeBadges(nodes,null);
+    await h.run("markNotificationsRead()");
+    assert.equal(noticeGetCount(h),gets+1,"A failed preflight requires explicit refresh, not direct retries");
+    assert.equal(noticePostCount(h),posts);
+    h.fixture.notifications=notices;h.fixture.noticeFailure=false;
+    await h.run('commonAction("notice-refresh")');
+    assertNoticeBadges(nodes,80);
+    await h.run("markNotificationsRead()");
+    assert.equal(noticePostCount(h),posts+1,"Refreshed complete scope permits a deliberate new mark-all attempt");
+    assertNoticeBadges(nodes,0);
+   }
+  }
  }
 });
 test("explicit sign-out clears local session even when server confirmation is lost",async()=>{

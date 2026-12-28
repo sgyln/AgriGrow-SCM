@@ -1554,6 +1554,57 @@ class PostgresIntegration(unittest.TestCase):
                         self.assertGreater(response.json()["total"],1000)
                     for query in ("?user_id=1","?store_id=2","?limit=1","?user_id=1&user_id=2"):
                         self.assertEqual(client.get(summary_path+query,headers=headers).status_code,422)
+                # Page counts and row ranges share the same authorized
+                # read-only transaction. Exercise actual restricted-role
+                # PostgreSQL over a large fixture, all scopes and modes.
+                page_path="/api/v1/notifications/page"
+                self.assertEqual(client.get(page_path).status_code,401)
+                self.assertEqual(client.get(page_path,headers=fh).status_code,401)
+                with transaction(app.DB) as db:
+                    notice_rows=app.rows(db,"SELECT id,user_id,message,created,read,stock_store_id FROM notifications ORDER BY id DESC")
+                def notice_project(n):
+                    result=dict(n)
+                    sid=result.pop("stock_store_id")
+                    if sid is not None: result.update(kind="stock_alert",store_id=sid)
+                    return result
+                for headers,sid,uid in identified:
+                    visible=[notice_project(n) for n in notice_rows if n["user_id"]==uid and
+                             (n["stock_store_id"] is None or n["stock_store_id"]==sid)]
+                    unread=sum(n["read"]==0 for n in visible)
+                    for mode in ("all","unread","read"):
+                        expected=[n for n in visible if mode=="all" or n["read"]==(0 if mode=="unread" else 1)]
+                        before=None
+                        actual=[]
+                        while True:
+                            params={"mode":mode,"limit":"50"}
+                            if before is not None: params["before_id"]=str(before)
+                            response=client.get(page_path,params=params,headers=headers)
+                            self.assertEqual(response.status_code,200,response.text)
+                            self.assertEqual(response.headers.get("cache-control"),"no-store")
+                            page=response.json()
+                            remaining=[n for n in expected if before is None or n["id"]<before]
+                            next_id=remaining[49]["id"] if len(remaining)>50 else None
+                            self.assertEqual(page,{"user_id":uid,"total":len(visible),"unread":unread,
+                                "count":len(expected),"mode":mode,"limit":50,"before_id":before,
+                                "items":remaining[:50],"next_before_id":next_id})
+                            actual+=page["items"]
+                            if next_id is None: break
+                            before=next_id
+                        self.assertEqual(actual,expected)
+                        self.assertEqual(len({n["id"] for n in actual}),len(actual))
+                    empty=client.get(page_path,headers=headers,params={"before_id":"1"})
+                    self.assertEqual(empty.status_code,200,empty.text)
+                    self.assertEqual((empty.json()["items"],empty.json()["next_before_id"]),([],None))
+                    foreign_id=next(n["id"] for n in notice_rows if n["user_id"]!=uid)
+                    foreign=client.get(page_path,headers=headers,params={"before_id":str(foreign_id)})
+                    self.assertEqual(foreign.status_code,200,foreign.text)
+                    self.assertEqual(foreign.json()["items"],[n for n in visible if n["id"]<foreign_id][:25])
+                    for query in ("?mode=all&mode=read","?mode=","?mode=bad","?limit=51","?limit=0",
+                                  "?limit=2&limit=3","?before_id=0","?before_id=9007199254740992",
+                                  "?before_id=1&before_id=2","?user_id=1","?store_id=2"):
+                        self.assertEqual(client.get(page_path+query,headers=headers).status_code,422)
+                with transaction(app.DB) as db:
+                    self.assertEqual(app.rows(db,"SELECT id,user_id,message,created,read,stock_store_id FROM notifications ORDER BY id DESC"),notice_rows)
                 with transaction(app.DB) as db:
                     self.assertEqual(app.rows(db,"SELECT id,user_id,read,stock_store_id FROM notifications ORDER BY id"),baseline)
                 # Existing mark-all updates only the same authorized scope.

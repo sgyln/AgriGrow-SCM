@@ -6870,6 +6870,145 @@ class BrowserAcceptance(unittest.TestCase):
             farmer.unroute(inbox_pattern, monitor_legacy)
         self.no_page_overflow(farmer)
 
+        # The same >100-row recipient now browses the real bounded API at
+        # mobile and desktop widths. Check every page against a separately
+        # queried disposable database, not against a mock page fixture.
+        page_pattern = "**/api/v1/notifications/page**"
+        fetched_pages, legacy_gets = [], []
+
+        def expected_page(mode, before=None):
+            with sqlite3.connect(self.fixture_db) as db:
+                rows = list(db.execute("SELECT id,message,read FROM notifications WHERE user_id=? ORDER BY id DESC", (own_id,)))
+            filtered = [r for r in rows if mode == "all" or r[2] == (0 if mode == "unread" else 1)]
+            matching = [r for r in filtered if before is None or r[0] < before]
+            return len(rows), sum(r[2] == 0 for r in rows), len(filtered), matching[:25], (
+                matching[24][0] if len(matching) > 25 else None)
+
+        def monitor_page(route):
+            response = route.fetch()
+            self.assertEqual(route.request.method, "GET")
+            self.assertEqual(response.status, 200)
+            query = parse_qs(urlsplit(route.request.url).query)
+            actual = response.json()
+            fetched_pages.append((query, actual))
+            route.fulfill(response=response)
+
+        def verify_page(mode, before=None):
+            self.ready(farmer, "Notifications")
+            query, actual = fetched_pages[-1]
+            exp_total, exp_unread, exp_count, expected, exp_cursor = expected_page(mode, before)
+            expected_query = {"mode": [mode], "limit": ["25"]}
+            if before is not None:
+                expected_query["before_id"] = [str(before)]
+            self.assertEqual(query, expected_query)
+            self.assertEqual(set(actual), {"user_id", "total", "unread", "count", "mode", "limit", "before_id", "items", "next_before_id"})
+            self.assertEqual((actual["user_id"], actual["total"], actual["unread"], actual["count"], actual["mode"],
+                              actual["limit"], actual["before_id"], actual["next_before_id"]),
+                             (own_id, exp_total, exp_unread, exp_count, mode, 25, before, exp_cursor))
+            self.assertEqual([(n["id"], n["message"], n["read"]) for n in actual["items"]], expected)
+            self.assertTrue(all(n["user_id"] == own_id for n in actual["items"]))
+            self.expect(farmer.locator("#noticeList .notification-item")).to_have_count(len(expected))
+            self.expect(farmer.locator("#noticeList .notice-main strong")).to_have_text([r[1] for r in expected])
+            self.expect(farmer.locator("#noticeCount")).to_have_text(f"{exp_unread} unread · {exp_total} total")
+            self.expect(farmer.locator("#main").get_by_text(f"{len(expected)} shown · {exp_count} matching", exact=True)).to_be_visible()
+            self.expect(farmer.locator("#noticeList")).not_to_contain_text("other recipient unread")
+            badge(exp_unread)
+            return [r[0] for r in expected], exp_cursor
+
+        farmer.route(page_pattern, monitor_page)
+        farmer.route(inbox_pattern, monitor_legacy)
+        try:
+            self.go(farmer, "Notifications", 390)
+            first_page, cursor = verify_page("all")
+            observed = first_page[:]
+            # Follow every exclusive descending ID cursor; all stored
+            # recipient rows are observed once without an unbounded GET.
+            while cursor is not None:
+                requests_before = len(fetched_pages)
+                farmer.locator('[data-act="notice-older"]').click()
+                batch, next_cursor = verify_page("all", cursor)
+                self.assertEqual(len(fetched_pages), requests_before+1)
+                self.assertFalse(set(observed) & set(batch))
+                self.assertTrue(all(uid < cursor for uid in batch))
+                observed.extend(batch)
+                cursor = next_cursor
+            with sqlite3.connect(self.fixture_db) as db:
+                expected_ids = [r[0] for r in db.execute("SELECT id FROM notifications WHERE user_id=? ORDER BY id DESC", (own_id,))]
+            self.assertEqual(observed, expected_ids)
+            self.assertGreater(len(observed), 100)
+            older = farmer.locator('[data-act="notice-older"]')
+            self.assertTrue(older.count() == 0 or not older.is_visible() or older.is_disabled())
+            farmer.locator('[data-act="notice-newest"]').click()
+            self.assertEqual(verify_page("all")[0], first_page)
+            farmer.set_viewport_size({"width": 1024, "height": 900})
+            filters = farmer.get_by_role("group", name="Filter notifications")
+            filters.get_by_role("button", name="Read", exact=True).click()
+            read_ids, read_cursor = verify_page("read")
+            self.assertEqual(len(read_ids), total-unread)
+            self.assertIsNone(read_cursor)
+            self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(0)
+            filters.get_by_role("button", name="Unread", exact=True).click()
+            _, unread_cursor = verify_page("unread")
+            self.assertIsNotNone(unread_cursor)
+            farmer.locator('[data-act="notice-older"]').click()
+            verify_page("unread", unread_cursor)
+            farmer.locator('[data-act="notice-refresh"]').click()
+            verify_page("unread")
+            self.assertEqual(legacy_gets, [], "Paging and filtering never require the full private inbox")
+            # A partial/filtered view is insufficient to authorize a broad
+            # write. Reject a preflight missing a visible identity; after
+            # a deliberate verified refresh the real write must operate on
+            # the complete authenticated inbox, never on just these 25 rows.
+            mark_calls, rejected_preflight = [], []
+            visible = fetched_pages[-1][1]["items"][0]["id"]
+
+            def missing_visible_row(route):
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                rejected_preflight.append(route.request.method)
+                route.fulfill(response=response, json=[n for n in response.json() if n["id"] != visible])
+
+            def monitor_mark(route):
+                mark_calls.append(route.request.method)
+                route.continue_()
+
+            farmer.route(read_pattern, monitor_mark)
+            farmer.route(inbox_pattern, missing_visible_row)
+            try:
+                farmer.get_by_role("button", name="Mark all read", exact=True).click()
+                self.expect(farmer.locator("#noticeStatus")).to_contain_text("No read update was sent")
+                badge(None)
+                self.expect(farmer.locator('[data-act="notice-refresh"]')).to_be_enabled()
+                self.expect(farmer.locator('[data-act="notice-refresh"]')).to_be_focused()
+                self.assertEqual(rejected_preflight, ["GET"])
+                self.assertEqual(mark_calls, [], "A missing visible identity blocks the broad write")
+                self.assertEqual(sum(n["read"] == 0 for n in actual_rows(own_headers)), unread)
+            finally:
+                farmer.unroute(inbox_pattern, missing_visible_row)
+            try:
+                explicit_refresh()
+                verify_page("unread")
+                # Even on a read-only filtered display, unread notices on
+                # other pages count toward the explicit all-inbox action.
+                filters.get_by_role("button", name="Read", exact=True).click()
+                verify_page("read")
+                self.expect(farmer.locator("#noticeList .notification-unread")).to_have_count(0)
+                farmer.get_by_role("button", name="Mark all read", exact=True).click()
+                badge(0)
+                self.expect(farmer.locator("#noticeStatus")).to_contain_text("Read status updated")
+                self.assertEqual(mark_calls, ["POST"])
+                self.assertEqual(legacy_gets, ["GET", "GET"], "Complete preflight and independent write readback are required")
+                after = actual_rows(own_headers)
+                self.assertEqual(len(after), total)
+                self.assertTrue(all(n["read"] == 1 for n in after))
+                self.assertEqual([(n["id"], n["read"]) for n in actual_rows(other_headers)], [(foreign, 0)])
+            finally:
+                farmer.unroute(read_pattern, monitor_mark)
+        finally:
+            farmer.unroute(page_pattern, monitor_page)
+            farmer.unroute(inbox_pattern, monitor_legacy)
+        self.no_page_overflow(farmer)
+
     def test_shared_account_recovery_and_private_notifications(self):
         admin = self.start_role("admin", 390)
         manager = self.start_role("manager", 1024)
@@ -7077,17 +7216,26 @@ class BrowserAcceptance(unittest.TestCase):
             farmer.unroute(summary_pattern, intercept_badge_get)
             farmer.unroute(pattern, monitor_legacy_badge)
 
-        # The inbox must use the same verified snapshot as its badge, with
-        # exactly one request and no duplicate request when filtering rows.
-        inbox_gets = []
+        # The small inbox uses one complete bounded page and shares the
+        # aggregate with its navigation badge. Local filters need no extra
+        # request; the legacy full-list endpoint is reserved for recovery.
+        page_pattern = "**/api/v1/notifications/page**"
+        inbox_gets, legacy_gets = [], []
         def monitor_inbox(route):
-            inbox_gets.append(route.request.method)
+            inbox_gets.append((route.request.method, parse_qs(urlsplit(route.request.url).query)))
             route.continue_()
-        farmer.route(pattern, monitor_inbox)
-        self.addCleanup(lambda: farmer.unroute(pattern, monitor_inbox))
+        def monitor_inbox_legacy(route):
+            legacy_gets.append(route.request.method)
+            route.continue_()
+        farmer.route(page_pattern, monitor_inbox)
+        farmer.route(pattern, monitor_inbox_legacy)
+        self.addCleanup(lambda: farmer.unroute(page_pattern, monitor_inbox))
+        self.addCleanup(lambda: farmer.unroute(pattern, monitor_inbox_legacy))
         self.go(farmer, "Notifications", 360)
         notice_badges(farmer, 3)
-        self.assertEqual(inbox_gets, ["GET"])
+        initial_page_request = [("GET", {"mode": ["all"], "limit": ["25"]})]
+        self.assertEqual(inbox_gets, initial_page_request)
+        self.assertEqual(legacy_gets, [])
         for button in farmer.locator('button[data-act="nav:Notifications"]').all():
             self.expect(button).not_to_contain_text(own_ref)
             self.expect(button).not_to_contain_text(other_ref)
@@ -7103,8 +7251,10 @@ class BrowserAcceptance(unittest.TestCase):
         filters.get_by_role("button", name="Unread", exact=True).click()
         self.expect(notices).to_have_count(3)
         notice_badges(farmer, 3)
-        self.assertEqual(inbox_gets, ["GET"])
-        farmer.unroute(pattern, monitor_inbox)
+        self.assertEqual(inbox_gets, initial_page_request)
+        self.assertEqual(legacy_gets, [])
+        farmer.unroute(page_pattern, monitor_inbox)
+        farmer.unroute(pattern, monitor_inbox_legacy)
         notices.first.get_by_role("button", name="View "+own_ref, exact=True).click()
         self.ready(farmer, own_ref)
         self.expect(farmer.locator(".ou-detail-top .pill")).to_have_text("Cancelled")
@@ -7123,7 +7273,6 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertTrue(all(row["user_id"] == own_rows[0]["user_id"] for row in own_rows))
         self.assertNotEqual(own_rows[0]["user_id"], other_rows[0]["user_id"])
         self.expect(farmer.locator("#noticeList time").first).to_contain_text("PHT")
-        pattern = "**/api/v1/notifications"
         bad_responses = [
             (360, own_rows + [other_rows[0]]),
             (390, own_rows + [own_rows[0]]),
@@ -7134,9 +7283,15 @@ class BrowserAcceptance(unittest.TestCase):
             farmer.set_viewport_size({"width": width, "height": 900})
 
             def bad_inbox(route):
-                route.fulfill(status=200, json=invalid)
+                response = route.fetch()
+                self.assertEqual(response.status, 200)
+                actual = response.json()
+                # Retain the real aggregate/cursor envelope but corrupt its
+                # rows. The entire response must be rejected, not partially
+                # displayed or downgraded to a legacy full-list request.
+                route.fulfill(response=response, json={**actual, "items": invalid})
 
-            farmer.route(pattern, bad_inbox)
+            farmer.route(page_pattern, bad_inbox)
             try:
                 farmer.get_by_role("button", name="Refresh inbox", exact=True).focus()
                 farmer.keyboard.press("Enter")
@@ -7150,7 +7305,7 @@ class BrowserAcceptance(unittest.TestCase):
                 self.expect(farmer.get_by_role("button", name="Mark all read", exact=True)).to_have_count(0)
                 self.expect(farmer.locator("#main")).not_to_contain_text(other_ref)
             finally:
-                farmer.unroute(pattern, bad_inbox)
+                farmer.unroute(page_pattern, bad_inbox)
             farmer.keyboard.press("Enter")
             self.ready(farmer, "Notifications")
             self.expect(notices).to_have_count(3)

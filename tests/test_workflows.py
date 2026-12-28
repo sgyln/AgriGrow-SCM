@@ -37,6 +37,97 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.get("/admin/users","manager").status_code,403)
         self.assertTrue(all(x["store_id"]==2 for x in self.get("/inventory","manager2").json()))
         self.assertTrue(all("cost" not in x for x in self.get("/purchase-orders","staff").json()))
+    def test_notification_page_bounded_scope_and_filters(self):
+        path="/notifications/page"
+        self.assertEqual(self.client.get("/api/v1"+path).status_code,401)
+        self.assertEqual(self.client.get("/api/v1"+path,headers={"Authorization":"Bearer unknown"}).status_code,401)
+        with app.db() as c:
+            users={r["email"].split("@")[0]:dict(r) for r in
+                   c.execute("SELECT id,email,role,store_id FROM users")}
+        fixture="Notification page QA"
+        with app.db(True) as c:
+            for role in self.auth:
+                uid=users[role]["id"]
+                c.executemany("INSERT INTO notifications(user_id,message,created,read,stock_store_id) VALUES(?,?,?,?,?)",
+                    [(uid,fixture,app.now(),read,sid)
+                     for read,sid in ((0,None),(1,None),(0,1),(1,1),(0,2),(1,2))])
+            c.executemany("INSERT INTO notifications(user_id,message,created,read) VALUES(?,?,?,?)",
+                [(users["manager"]["id"],fixture,app.now(),i%2) for i in range(617)])
+        try:
+            with app.db() as c:
+                baseline=app.rows(c,"SELECT id,user_id,message,created,read,stock_store_id FROM notifications ORDER BY id DESC")
+            def projection(row):
+                n=dict(row)
+                scope=n.pop("stock_store_id")
+                if scope is not None: n.update(kind="stock_alert",store_id=scope)
+                return n
+            for role in self.auth:
+                actor=users[role]
+                scope=actor["store_id"] if actor["role"] in ("manager","staff") else None
+                visible=[projection(n) for n in baseline if n["user_id"]==actor["id"] and
+                         (n["stock_store_id"] is None or n["stock_store_id"]==scope)]
+                unread=sum(n["read"]==0 for n in visible)
+                default=self.get(path,role)
+                self.assertEqual(default.status_code,200,default.text)
+                self.assertEqual(default.json(),{"user_id":actor["id"],"total":len(visible),"unread":unread,
+                    "count":len(visible),"mode":"all","limit":25,"before_id":None,
+                    "items":visible[:25],"next_before_id":visible[24]["id"] if len(visible)>25 else None})
+                self.assertEqual(default.headers.get("cache-control"),"no-store")
+                for mode in ("all","unread","read"):
+                    expected=[n for n in visible if mode=="all" or n["read"]==(0 if mode=="unread" else 1)]
+                    items=[]
+                    before=None
+                    while True:
+                        params=f"?mode={mode}&limit=50"+(f"&before_id={before}" if before is not None else "")
+                        resp=self.get(path+params,role)
+                        self.assertEqual(resp.status_code,200,resp.text)
+                        page=resp.json()
+                        self.assertEqual(set(page),{"user_id","total","unread","count","mode","limit","before_id","items","next_before_id"})
+                        self.assertEqual((page["user_id"],page["total"],page["unread"],page["count"],page["mode"],page["limit"],page["before_id"]),
+                            (actor["id"],len(visible),unread,len(expected),mode,50,before))
+                        remaining=[n for n in expected if before is None or n["id"]<before]
+                        self.assertEqual(page["items"],remaining[:50])
+                        items+=page["items"]
+                        next_id=remaining[49]["id"] if len(remaining)>50 else None
+                        self.assertEqual(page["next_before_id"],next_id)
+                        if next_id is None: break
+                        before=next_id
+                    self.assertEqual(items,expected)
+                    self.assertEqual(len({n["id"] for n in items}),len(items))
+                exhausted=self.get(path+"?before_id=1",role).json()
+                self.assertEqual((exhausted["items"],exhausted["next_before_id"],exhausted["total"]),
+                    ([],None,len(visible)))
+                # Cursor is only a range restriction even if the supplied ID
+                # belongs to another recipient or store.
+                foreign_id=next(n["id"] for n in baseline if n["user_id"]!=actor["id"])
+                foreign=self.get(path+f"?before_id={foreign_id}",role)
+                self.assertEqual(foreign.status_code,200,foreign.text)
+                self.assertEqual(foreign.json()["items"],[n for n in visible if n["id"]<foreign_id][:25])
+                for query in ("?mode=other","?mode=","?mode=read&mode=all","?limit=0","?limit=51",
+                              "?limit=01","?limit=1.5","?limit=1&limit=2","?before_id=0","?before_id=-1",
+                              "?before_id=9007199254740992","?before_id=1e3","?before_id=1&before_id=2",
+                              "?user_id=2","?store_id=2","?read=1"):
+                    self.assertEqual(self.get(path+query,role).status_code,422,query)
+            with app.db() as c:
+                self.assertEqual(app.rows(c,"SELECT id,user_id,message,created,read,stock_store_id FROM notifications ORDER BY id DESC"),baseline)
+            # An invalid scoped read flag must not yield misleading partial
+            # counts even when it would be excluded from the selected page.
+            with app.db(True) as c:
+                malformed=app.insert_id(c,"INSERT INTO notifications(user_id,message,created,read,stock_store_id) VALUES(?,?,?,2,?)",
+                    (users["manager"]["id"],fixture,app.now(),1))
+            try:
+                self.assertEqual(self.get(path+"?mode=read&before_id=1","manager").status_code,503)
+                self.assertEqual(self.get(path,"manager2").status_code,200)
+                with app.db(True) as c:
+                    c.execute("UPDATE notifications SET stock_store_id=2 WHERE id=?",(malformed,))
+                self.assertEqual(self.get(path,"manager").status_code,200)
+            finally:
+                with app.db(True) as c:
+                    c.execute("DELETE FROM notifications WHERE id=?",(malformed,))
+        finally:
+            with app.db(True) as c:
+                c.execute("DELETE FROM notifications WHERE message=?",(fixture,))
+
     def test_notification_summary_counts_and_scope(self):
         path="/notifications/summary"
         self.assertEqual(self.client.get("/api/v1"+path).status_code,401)
