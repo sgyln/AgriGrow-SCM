@@ -148,8 +148,17 @@ function noticeReviewNeeded(scope,write){
 function noticeComplete(scope,write,message){
  write.phase="done";write.baseline=null;scope.noticeMessage=message;
 }
-// The same authenticated, recipient-validated inbox powers navigation counts.
- // Render-scoped snapshots are not cached across sessions or persisted locally.
+// Ordinary navigation uses a recipient-scoped count projection. The full
+// inbox remains independently validated for mark-all-read recovery only.
+// Render-scoped responses are not cached across sessions or persisted locally.
+function noticeSummary(response,recipient){
+ if(!response||typeof response!=="object"||Array.isArray(response)||
+    Object.keys(response).length!==3||!["user_id","total","unread"].every(k=>Object.hasOwn(response,k))||
+    !Number.isSafeInteger(recipient)||recipient<=0||response.user_id!==recipient||
+    !Number.isSafeInteger(response.total)||!Number.isSafeInteger(response.unread)||
+    response.total<0||response.unread<0||response.unread>response.total)return null;
+ return {total:response.total,unread:response.unread};
+}
 function noticeBadgeMarkup(){
  return '<span class="notice-nav-badge" data-notice-badge data-state="loading" aria-hidden="true" hidden></span>';
 }
@@ -176,12 +185,19 @@ async function noticeBadgeRefresh(version=renderId){
  if(noticePending(scope)?.inFlight)return;
  const current=()=>scope===state&&noticeScopeCurrent(identity)&&version===renderId&&page!=="Notifications"&&scope.noticeBadgeFlight===request&&!noticePending(scope)?.inFlight;
  try{
-  const response=await api("/notifications");
-  if(!current())return;
-  const rows=noticeSnapshot(response,identity.recipient),write=noticePending(scope);
-  // A badge read does not settle a write or release its explicit inbox
-  // review. Don't present a truncated/contradictory snapshot as a count.
-  const valid=rows!==null&&(!write||noticeBaselineState(rows,write.baseline).identity);
+  const write=noticePending(scope);
+  const response=await api(write?"/notifications":"/notifications/summary");
+  if(!current()||noticePending(scope)!==write)return;
+  if(!write){
+   const summary=noticeSummary(response,identity.recipient);
+   noticeBadgeSet(summary===null?null:summary.unread);
+   return;
+  }
+  // A count cannot verify earlier identities after an uncertain broad write.
+  // Continue using the full scoped read here without settling the write or
+  // releasing its explicit inbox review.
+  const rows=noticeSnapshot(response,identity.recipient);
+  const valid=rows!==null&&noticeBaselineState(rows,write.baseline).identity;
   noticeBadgeSet(valid?rows.filter(row=>!row.read).length:null);
  }catch(err){
   if(current())noticeBadgeSet(null);
