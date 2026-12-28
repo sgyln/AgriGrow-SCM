@@ -6271,8 +6271,27 @@ class BrowserAcceptance(unittest.TestCase):
         expected_issue = [(listing, movement) for listing, movement in first_ledger
                           if listing["category"] == group[0] and listing["unit"] == group[1]
                           and movement["kind"] == group[2] and start <= movement["created"][:10] <= end]
-        self.assertEqual(len(expected_issue), 1)
-        issue_listing, issue = expected_issue[0]
+        # The shared browser fixture may contain earlier ledger entries in
+        # the same group and day. Reconcile the whole group, not just this
+        # test's own issue; separately prove our scenario's issue is present.
+        expected_issue.sort(key=lambda pair: pair[1]["id"], reverse=True)
+        own_issue = [(listing, movement) for listing, movement in expected_issue
+                     if movement["source"] == f"ORD-{one['id']}"]
+        self.assertEqual(len(own_issue), 1)
+        self.assertEqual(own_issue[0][1]["delta"], -2)
+        movement_count = len(expected_issue)
+        inbound = sum(max(0, movement["delta"]) for _, movement in expected_issue)
+        outbound = sum(max(0, -movement["delta"]) for _, movement in expected_issue)
+        movement_page = expected_issue[:25]
+        self.assertIn(own_issue[0], movement_page)
+        expected_items = [{"id":movement["id"],"store_id":1,
+                           "listing_id":listing["id"],"sku":listing["sku"],
+                           "date":movement["created"][:10],"category":group[0],
+                           "unit":group[1],"kind":group[2],"delta":movement["delta"]}
+                          for listing, movement in movement_page]
+        expected_cells = [[f"MOV-{movement['id']:04d}",movement["created"][:10],listing["sku"],
+                           group[2],group[1],("+" if movement["delta"]>0 else "")+f"{movement['delta']:,}"]
+                          for listing, movement in movement_page]
         for width in (390, 1024):
             manager.set_viewport_size({"width": width, "height": 900})
             with manager.expect_response(lambda r: "/api/v1/reports/movement-detail?" in r.url) as received:
@@ -6284,21 +6303,22 @@ class BrowserAcceptance(unittest.TestCase):
                               "group_category":[group[0]],"unit":[group[1]],"kind":[group[2]],"limit":["25"]})
             payload = response.json()
             self.assertEqual(payload["store_id"], 1)
-            self.assertEqual([payload[k] for k in ("count", "inbound", "outbound", "net")], [1, 0, 2, -2])
-            self.assertEqual(payload["items"], [{"id":issue["id"],"store_id":1,
-                             "listing_id":issue_listing["id"],"sku":issue_listing["sku"],
-                             "date":issue["created"][:10],"category":group[0],
-                             "unit":group[1],"kind":group[2],"delta":-2}])
+            self.assertEqual([payload[k] for k in ("count", "inbound", "outbound", "net")],
+                             [movement_count, inbound, outbound, inbound-outbound])
+            self.assertEqual(payload["items"], expected_items)
+            self.assertIsNone(payload["before_id"])
+            self.assertEqual(payload["next_before_id"], expected_items[-1]["id"] if movement_count > 25 else None)
             detail = manager.locator("#biMovementDetail")
-            self.expect(detail).to_contain_text("1 references on this page · 1 current matching movements")
-            self.expect(detail).to_contain_text(re.compile(r"0 inbound · 2 outbound · [-−]2 net"))
-            self.expect(detail.locator("tbody tr")).to_have_count(1)
-            detail_row = detail.locator("tbody tr")
-            self.assertEqual([cell.replace("−", "-") for cell in detail_row.locator("td").all_inner_texts()],
-                             [f"MOV-{issue['id']:04d}",issue["created"][:10],issue_listing["sku"],
-                              group[2],group[1],"-2"])
+            self.expect(detail).to_contain_text(f"{len(movement_page):,} references on this page · {movement_count:,} current matching movements")
+            net_label = f"{inbound-outbound:,}".replace("-", "[-−]")
+            self.expect(detail).to_contain_text(re.compile(f"{inbound:,} inbound · {outbound:,} outbound · {net_label} net"))
+            self.expect(detail.locator("tbody tr")).to_have_count(len(movement_page))
+            detail_rows = detail.locator("tbody tr").all()
+            self.assertEqual([[cell.replace("−", "-") for cell in row.locator("td").all_inner_texts()]
+                              for row in detail_rows], expected_cells)
             self.expect(detail).not_to_contain_text("Synthetic BI scenario")
-            self.expect(detail).not_to_contain_text(issue["source"])
+            for _, movement in movement_page:
+                self.expect(detail).not_to_contain_text(movement["source"])
             self.expect(detail).not_to_contain_text(vegetable["sku"])
             self.no_page_overflow(manager)
             detail.get_by_role("button",name="Close detail",exact=True).click()
@@ -6430,6 +6450,87 @@ class BrowserAcceptance(unittest.TestCase):
         set_filters(manager, 1024, start, end, "Tools")
         assert_movements(manager, movement_rows(first_ledger, category="Tools"))
         self.no_page_overflow(manager)
+
+        # A separate, synthetic day exercises actual server-side keyset
+        # paging on the disposable database. Create historical rows only, not
+        # operational orders or stock movements; remove even after failure.
+        paging_day = "2083-07-14"
+        stamp = paging_day + "T12:00:00+00:00"
+        prefix = "QA-SALES-PAGE-" + secrets.token_hex(4)
+        inserted_orders, expected_lines = [], []
+
+        def clean_paging():
+            with sqlite3.connect(self.fixture_db) as db:
+                for oid in inserted_orders:
+                    db.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+                    db.execute("DELETE FROM orders WHERE id=?", (oid,))
+        self.addCleanup(clean_paging)
+        with sqlite3.connect(self.fixture_db) as db:
+            farmer_id = db.execute("SELECT id FROM users WHERE role='farmer' ORDER BY id LIMIT 1").fetchone()[0]
+            for index in range(33):
+                sid, listing = (2, vegetable) if index == 31 else (1, corn)
+                if index == 32:
+                    lid, name, sku, unit = db.execute("SELECT id,name,sku,unit FROM listings WHERE store_id=1 AND category='Tools' ORDER BY id LIMIT 1").fetchone()
+                    listing = {"id":lid,"name":name,"sku":sku,"unit":unit}
+                qty, returned, price = 1+index%4, index%2, 10000+17*index
+                oid = db.execute(
+                    "INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,payment_status,contact,address,total,created,updated,completed_at,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, farmer_id, "Completed", "Pickup", "Cash", "Unpaid", prefix+" contact", "",
+                     qty*price, stamp, stamp, stamp, "")).lastrowid
+                inserted_orders.append(oid)
+                line_id = db.execute(
+                    "INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price,returned) VALUES(?,?,?,?,?,?,?,?)",
+                    (oid, listing["id"], listing["name"], listing["sku"], listing["unit"], qty, price, returned)).lastrowid
+                if index < 31:
+                    expected_lines.append({"order_id":oid,"store_id":1,"date":paging_day,"line_id":line_id,
+                                           "listing_id":corn["id"],"name":corn["name"],"sku":corn["sku"],"unit":corn["unit"],
+                                           "category":"Seeds","qty":qty,"returned":returned,"price":price})
+        expected_lines.reverse()
+        expected_units = sum(row["qty"]-row["returned"] for row in expected_lines)
+        expected_sales = sum((row["qty"]-row["returned"])*row["price"] for row in expected_lines)
+        set_filters(manager, 1024, paging_day, paging_day)
+        tab(manager, "Sales")
+        sales_total(manager, expected_sales)
+        # Unapplied draft still cannot alter the selected report or pages.
+        manager.locator('#biReportFilters select[name="category"]').select_option(value="Tools")
+        detail = manager.locator("#biSalesDetail")
+        def verify_sales_page(action, rows, before, next_before):
+            with manager.expect_response(lambda r: "/api/v1/reports/sales-detail-page?" in r.url) as received:
+                action.click()
+            response = received.value
+            expected_query = {"date":[paging_day],"category":["Seeds"],"limit":["25"]}
+            if before is not None:
+                expected_query["before_id"] = [str(before)]
+            self.assertEqual(parse_qs(urlsplit(response.url).query), expected_query)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.json(), {"date":paging_day,"category":"Seeds","store_id":1,"count":31,
+                                               "sales":expected_sales,"units":expected_units,"limit":25,
+                                               "before_id":before,"items":rows,"next_before_id":next_before})
+            self.expect(detail).to_contain_text(f"{len(rows)} lines on this page · 31 current matching lines")
+            label = "Current matching daily total" if next_before is not None else "Visited pages reconcile to selected daily total"
+            self.expect(detail).to_contain_text(label)
+            self.expect(detail).to_contain_text(f"₱{expected_sales/100:,.2f} · {expected_units:,} net listing units")
+            page_cents = sum((row["qty"]-row["returned"])*row["price"] for row in rows)
+            page_units = sum(row["qty"]-row["returned"] for row in rows)
+            self.expect(detail).to_contain_text(f"This page: ₱{page_cents/100:,.2f} · {page_units:,} net listing units")
+            self.expect(detail.locator("tbody tr")).to_have_count(len(rows))
+            cells = [[f"ORD-{row['order_id']:04d}",str(row["line_id"]),row["name"]+" · "+row["sku"],
+                      row["category"],row["unit"],str(row["qty"]),str(row["returned"]),
+                      str(row["qty"]-row["returned"]),f"₱{row['price']/100:,.2f}",
+                      f"₱{(row['qty']-row['returned'])*row['price']/100:,.2f}"] for row in rows]
+            self.assertEqual([row.locator("td").all_inner_texts() for row in detail.locator("tbody tr").all()],cells)
+            self.expect(detail).not_to_contain_text(prefix+" contact")
+            self.expect(detail).not_to_contain_text(vegetable["sku"])
+            self.no_page_overflow(manager)
+        cursor = expected_lines[24]["line_id"]
+        verify_sales_page(manager.get_by_role("button",name="View sales lines for "+paging_day,exact=True), expected_lines[:25],None,cursor)
+        manager.set_viewport_size({"width":390,"height":900})
+        verify_sales_page(detail.get_by_role("button",name="Older sales lines",exact=True), expected_lines[25:],cursor,None)
+        self.expect(detail.get_by_role("button",name="Older sales lines",exact=True)).to_have_count(0)
+        verify_sales_page(detail.get_by_role("button",name="Newest sales lines",exact=True), expected_lines[:25],None,cursor)
+        self.expect(manager.locator('#biReportFilters select[name="category"]')).to_have_value("Tools")
+        detail.get_by_role("button",name="Close detail",exact=True).click()
+        self.expect(detail.locator("table")).to_have_count(0)
 
     def test_bi_invalid_core_report_fails_closed_and_movement_failure_is_independent(self):
         manager = self.start_role("manager", 1024)

@@ -846,6 +846,77 @@ class PostgresIntegration(unittest.TestCase):
                     self.assertEqual(client.get(sales_path,headers=headers,params=sales_params).status_code,403)
                 self.assertEqual(client.get(sales_path,params=sales_params).status_code,401)
 
+                sales_pages="/api/v1/reports/sales-detail-page"
+                for headers,sid,lid in ((active_mh,store,second),(mh2,report_stores[1],foreign)):
+                    legacy=client.get(sales_path,headers=headers,params=sales_params).json()
+                    page=client.get(sales_pages,headers=headers,params=sales_params)
+                    self.assertEqual(page.status_code,200,page.text)
+                    self.assertEqual(page.json(),{"date":sales_day,"category":order_category,"store_id":sid,"count":1,
+                                                  "sales":100,"units":1,"limit":25,"before_id":None,
+                                                  "items":legacy["items"],"next_before_id":None})
+                    self.assertEqual(set(page.json()["items"][0]),{"order_id","store_id","date","line_id","listing_id",
+                                                                  "name","sku","unit","category","qty","returned","price"})
+                    self.assertEqual(client.get(sales_pages,headers=headers,params={**sales_params,"store_id":sid}).status_code,422)
+                # The second store has two completed lines spanning categories.
+                # Descending keyset pages must preserve whole-day totals.
+                all_sales={"date":sales_day,"category":"","limit":1}
+                legacy_all=client.get(sales_path,headers=mh2,params={"date":sales_day}).json()["items"]
+                expected_lines=sorted(legacy_all,key=lambda line:line["line_id"],reverse=True)
+                self.assertEqual(len(expected_lines),2)
+                first_page=client.get(sales_pages,headers=mh2,params=all_sales)
+                self.assertEqual(first_page.status_code,200,first_page.text)
+                first_page=first_page.json()
+                cursor=expected_lines[0]["line_id"]
+                expected_header={"date":sales_day,"category":"","store_id":report_stores[1],"count":2,"sales":200,
+                                 "units":2,"limit":1}
+                self.assertEqual(first_page,{**expected_header,"before_id":None,"items":expected_lines[:1],"next_before_id":cursor})
+                second_page=client.get(sales_pages,headers=mh2,params={**all_sales,"before_id":cursor})
+                self.assertEqual(second_page.status_code,200,second_page.text)
+                self.assertEqual(second_page.json(),{**expected_header,"before_id":cursor,"items":expected_lines[1:],"next_before_id":None})
+                empty=client.get(sales_pages,headers=mh2,params={**all_sales,"category":"No such category"}).json()
+                self.assertEqual(empty,{**expected_header,"category":"No such category","count":0,"sales":0,"units":0,
+                                         "before_id":None,"items":[],"next_before_id":None})
+                for headers in (ah,fh,sh):
+                    self.assertEqual(client.get(sales_pages,headers=headers,params=sales_params).status_code,403)
+                self.assertEqual(client.get(sales_pages,params=sales_params).status_code,401)
+                for invalid in ({"limit":51},{"limit":"01"},{"before_id":"0"},{"date":"2043-02-30"}):
+                    self.assertEqual(client.get(sales_pages,headers=mh2,params={**sales_params,**invalid}).status_code,422)
+                self.assertEqual(client.get(sales_pages,headers=mh2,params=[*sales_params.items(),("category",order_category)]).status_code,422)
+
+                # Real restricted-role PostgreSQL large-day paging, isolated
+                # by date and category from the preceding report fixtures.
+                large_day,large_category="2047-09-02","CI high volume sales"
+                large_time=large_day+"T10:00:00+00:00"
+                with transaction(app.DB,True) as db:
+                    large_listing=order_listing(store,"CI-SALES-LARGE",large_category,active=0)
+                    for _ in range(501):
+                        report_order(store,"Completed",large_time,[large_listing],large_time)
+                large_query={"date":large_day,"category":large_category,"limit":50}
+                self.assertEqual(client.get(sales_path,headers=active_mh,params={"date":large_day,"category":large_category}).status_code,422)
+                large_totals=client.get("/api/v1/reports",headers=active_mh,params={"start":large_day,"end":large_day,"category":large_category})
+                self.assertEqual(large_totals.status_code,200,large_totals.text)
+                self.assertEqual(large_totals.json()["trend"],[{"date":large_day,"sales":50100,"units":501}])
+                seen=set()
+                cursor=None
+                for page_index in range(11):
+                    query=large_query if cursor is None else {**large_query,"before_id":cursor}
+                    page=client.get(sales_pages,headers=active_mh,params=query)
+                    self.assertEqual(page.status_code,200,page.text)
+                    page=page.json()
+                    self.assertEqual((page["store_id"],page["count"],page["sales"],page["units"],page["before_id"]),
+                                     (store,501,50100,501,cursor))
+                    self.assertEqual(len(page["items"]),50 if page_index<10 else 1)
+                    ids=[x["line_id"] for x in page["items"]]
+                    self.assertEqual(ids,sorted(ids,reverse=True))
+                    self.assertTrue(cursor is None or max(ids)<cursor)
+                    self.assertTrue(seen.isdisjoint(ids))
+                    self.assertTrue(all((x["store_id"],x["listing_id"],x["date"],x["qty"],x["returned"],x["price"])
+                                        ==(store,large_listing,large_day,1,0,100) for x in page["items"]))
+                    seen.update(ids)
+                    cursor=page["next_before_id"]
+                    self.assertEqual(cursor,ids[-1] if page_index<10 else None)
+                self.assertEqual(len(seen),501)
+
                 order_filters={"start":order_day,"end":order_day,"category":order_category}
                 order_csv="/api/v1/reports/export/orders"
                 def assert_order_export(headers,query,expected):

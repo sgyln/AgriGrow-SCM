@@ -172,8 +172,11 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdMovementDetail){fixture.holdMovementDetail=false;return await new Promise(resolve=>fixture.releaseMovementDetail=()=>resolve(result));}
    return result;
   }
-  if(endpoint==="/reports/sales-detail"){
-   const result=response(fixture.salesDetail,fixture.salesDetailStatus??200);
+  if(endpoint==="/reports/sales-detail-page"){
+   const rows=(fixture.salesDetailRows||[]).filter(x=>x.store_id===who.store_id&&x.date===query.date&&(!query.category||x.category===query.category)).sort((a,b)=>b.line_id-a.line_id);
+   const before=query.before_id?Number(query.before_id):null,limit=Number(query.limit),matching=rows.filter(x=>before===null||x.line_id<before),items=matching.slice(0,limit);
+   const payload={date:query.date,category:query.category,store_id:who.store_id,count:rows.length,sales:rows.reduce((n,x)=>n+(x.qty-x.returned)*x.price,0),units:rows.reduce((n,x)=>n+x.qty-x.returned,0),limit,before_id:before,items,next_before_id:matching.length>limit?items.at(-1).line_id:null};
+   const result=response(fixture.salesDetail??(fixture.modifySalesDetail?fixture.modifySalesDetail(payload):payload),fixture.salesDetailStatus??200);
    if(fixture.holdSalesDetail){fixture.holdSalesDetail=false;return await new Promise(resolve=>fixture.releaseSalesDetail=()=>resolve(result));}
    return result;
   }
@@ -8343,8 +8346,8 @@ test("supplier storage failure retains only in-memory recovery and edits never p
 });
 
 const salesDetailLine={order_id:201,store_id:1,date:"2026-12-17",line_id:501,listing_id:101,name:"Rice <unsafe>",sku:"RICE-1",unit:"bag",category:"Seeds",qty:3,returned:1,price:12500};
-const salesDetailFixture={date:"2026-12-17",category:"Seeds",store_id:1,items:[salesDetailLine]};
-const salesDetailReads=h=>h.requests.filter(r=>r.endpoint==="/reports/sales-detail");
+const salesDetailFixture={date:"2026-12-17",category:"Seeds",store_id:1,count:1,sales:25000,units:2,limit:25,before_id:null,items:[salesDetailLine],next_before_id:null};
+const salesDetailReads=h=>h.requests.filter(r=>r.endpoint==="/reports/sales-detail-page");
 const salesDetailMarkup=h=>h.run('document.querySelector("#biSalesDetail").innerHTML');
 async function openSalesDetail(h){
  h.run('state.biRequestedFilters={start:"2026-12-01",end:"2026-12-31",category:"Seeds"}');
@@ -8357,7 +8360,7 @@ test("manager sales detail uses applied filters, reconciles exact net line total
  h.fixture.salesDetail=salesDetailFixture;
  h.run('document.querySelector("#biReportFilters [name=category]").value="Tools"');
  await h.action("bi-sales-detail:2026-12-17");
- assert.deepEqual(salesDetailReads(h)[0].query,{date:"2026-12-17",category:"Seeds"});
+ assert.deepEqual(salesDetailReads(h)[0].query,{date:"2026-12-17",category:"Seeds",limit:"25"});
  assert.equal(salesDetailReads(h)[0].method,"GET");
  const markup=salesDetailMarkup(h);
  assert.match(markup,/ORD-0201/);assert.match(markup,/Rice &lt;unsafe&gt;/);assert.match(markup,/₱125\.00/);assert.match(markup,/₱250\.00/);
@@ -8380,6 +8383,13 @@ test("sales detail rejects wrong scope, duplicate, stale totals, unsafe shape an
   ["scope",{...salesDetailFixture,store_id:2}],
   ["category",{...salesDetailFixture,category:"Tools"}],
   ["date",{...salesDetailFixture,date:"2026-12-18"}],
+  ["wrong filter scope",{...salesDetailFixture,limit:50}],
+  ["wrong initial cursor",{...salesDetailFixture,before_id:501}],
+  ["invalid next cursor",{...salesDetailFixture,next_before_id:501}],
+  ["zero count",{...salesDetailFixture,count:0}],
+  ["changed daily sales",{...salesDetailFixture,sales:25001}],
+  ["changed daily units",{...salesDetailFixture,units:3}],
+  ["private envelope field",{...salesDetailFixture,contact:"private contact"}],
   ["wrong line store",{...salesDetailFixture,items:[{...salesDetailLine,store_id:2}]}],
   ["wrong line day",{...salesDetailFixture,items:[{...salesDetailLine,date:"2026-12-18"}]}],
   ["wrong line category",{...salesDetailFixture,items:[{...salesDetailLine,category:"Tools"}]}],
@@ -8394,10 +8404,10 @@ test("sales detail rejects wrong scope, duplicate, stale totals, unsafe shape an
   assert.match(salesDetailMarkup(h),/Sales detail unavailable/,label);
   assert.doesNotMatch(salesDetailMarkup(h),/ORD-0201|Reconciled to selected daily total|private contact/,label);
  }
- h.fixture.salesDetailStatus=422;h.fixture.salesDetail={detail:"Completion date exceeds the supported 500-line detail limit"};await h.action("bi-sales-detail:2026-12-17");
- assert.match(salesDetailMarkup(h),/500 lines/);
+ h.fixture.salesDetailStatus=503;h.fixture.salesDetail={detail:"Unavailable"};await h.action("bi-sales-detail:2026-12-17");
+ assert.match(salesDetailMarkup(h),/Retry sales detail/);
  h.fixture.salesDetailStatus=200;h.fixture.salesDetail=salesDetailFixture;
- await h.action("bi-sales-detail:2026-12-17");assert.match(salesDetailMarkup(h),/Reconciled/);
+ await h.action("bi-sales-retry");assert.match(salesDetailMarkup(h),/Reconciled/);
 });
 
 test("sales detail ignores duplicate clicks and obsoleted responses across close, tabs, refresh and session change",async()=>{
@@ -8412,6 +8422,73 @@ test("sales detail ignores duplicate clicks and obsoleted responses across close
   await change();const markup=salesDetailMarkup(h);
   h.fixture.releaseSalesDetail();await flight;
   assert.equal(salesDetailMarkup(h),markup);assert.doesNotMatch(markup,/Reconciled/);
+ }
+});
+
+// More than the legacy 500-line cap, including fully returned test rows;
+// verify exact descending cursors and row/page/cumulative sums.
+const highVolumeSalesLines=Array.from({length:526},(_,i)=>({...salesDetailLine,order_id:1001+i,line_id:2001+i,listing_id:3001+i,
+ name:"Sales item "+i+(i===525?" <unsafe>":""),sku:"SALE-"+String(i).padStart(3,"0"),qty:3,returned:i%4,price:1200+i}));
+async function openHighVolumeSales(h,rows=highVolumeSalesLines){
+ h.fixture.salesDetail=null;h.fixture.salesDetailRows=rows;
+ const sales=rows.reduce((n,x)=>n+(x.qty-x.returned)*x.price,0),units=rows.reduce((n,x)=>n+x.qty-x.returned,0);
+ h.fixture.dashboardReport={sales,trend:[{date:"2026-12-17",sales,units}]};
+ h.run('state.biTab="sales"');
+ return openSalesDetail(h);
+}
+test("sales detail supports over 500 lines with exact applied filters and bounded descending pages",async()=>{
+ const h=await harness("manager");await openHighVolumeSales(h);
+ h.run('document.querySelector("#biReportFilters [name=category]").value="Tools"');
+ await h.action("bi-sales-detail:2026-12-17");
+ const q={date:"2026-12-17",category:"Seeds",limit:"25"};
+ assert.deepEqual(salesDetailReads(h).at(-1).query,q);
+ assert.match(salesDetailMarkup(h),/25 lines on this page · 526 current matching lines/);
+ assert.match(salesDetailMarkup(h),/SALE-525/);assert.match(salesDetailMarkup(h),/Sales item 525 &lt;unsafe&gt;/);
+ assert.doesNotMatch(salesDetailMarkup(h),/SALE-500|<unsafe>|Reconciled to selected daily total/);
+ assert.match(salesDetailMarkup(h),/Current matching daily total/);
+ for(let page=1;page<=21;page++){
+  if(page===21){
+   h.fixture.modifySalesDetail=p=>({...p,items:[{...p.items[0],price:p.items[0].price-1}]});
+   await h.action("bi-sales-older");assert.match(salesDetailMarkup(h),/Sales detail unavailable/);assert.doesNotMatch(salesDetailMarkup(h),/SALE-000/);
+   h.fixture.modifySalesDetail=null;await h.action("bi-sales-retry");
+  }else await h.action("bi-sales-older");
+  assert.deepEqual(salesDetailReads(h).at(-1).query,{...q,before_id:String(2527-page*25)});
+  assert.match(salesDetailMarkup(h),new RegExp(page===21?"1 lines? on this page · 526 current matching lines":"25 lines on this page · 526 current matching lines"));
+  if(page<21){assert.match(salesDetailMarkup(h),/Current matching daily total/);assert.doesNotMatch(salesDetailMarkup(h),/Visited pages reconcile/);}
+ }
+ assert.match(salesDetailMarkup(h),/Visited pages reconcile to selected daily total/);
+ assert.match(salesDetailMarkup(h),/SALE-000/);
+ assert.doesNotMatch(salesDetailMarkup(h),/SALE-525|data-act="bi-sales-older"/);
+ await h.action("bi-sales-newest");assert.deepEqual(salesDetailReads(h).at(-1).query,q);assert.match(salesDetailMarkup(h),/SALE-525/);
+ await h.action("bi-sales-close");assert.equal(salesDetailMarkup(h),"");
+ assert.ok(salesDetailReads(h).every(r=>r.method==="GET"));
+});
+test("paged sales detail rejects malformed partial pages and preserves exact retry cursor and prior scope",async()=>{
+ const h=await harness("manager");await openHighVolumeSales(h);
+ for(const modify of [p=>({...p,next_before_id:999}),p=>({...p,next_before_id:null}),p=>({...p,count:2}),
+  p=>({...p,items:p.items.slice(1)}),p=>({...p,items:[p.items[0],...p.items.slice(0,24)]}),
+  p=>({...p,items:[{...p.items[0],qty:100000},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],price:1000000000},...p.items.slice(1)]}),
+  p=>({...p,items:[{...p.items[0],order_id:p.items[1].order_id,listing_id:p.items[1].listing_id},...p.items.slice(1)]}),
+  p=>({...p,items:[...p.items].reverse()})]){
+  h.fixture.modifySalesDetail=modify;await h.action("bi-sales-detail:2026-12-17");
+  assert.match(salesDetailMarkup(h),/Sales detail unavailable/);assert.doesNotMatch(salesDetailMarkup(h),/SALE-525|Current matching daily total/);
+ }
+ h.fixture.modifySalesDetail=null;await h.action("bi-sales-retry");assert.match(salesDetailMarkup(h),/SALE-525/);
+ h.fixture.salesDetailStatus=503;await h.action("bi-sales-older");assert.match(salesDetailMarkup(h),/Retry sales detail/);
+ h.fixture.salesDetailStatus=200;await h.action("bi-sales-retry");assert.equal(salesDetailReads(h).at(-1).query.before_id,"2502");assert.match(salesDetailMarkup(h),/SALE-500/);
+ h.fixture.modifySalesDetail=p=>({...p,count:p.count+1});
+ await h.action("bi-sales-older");assert.match(salesDetailMarkup(h),/Sales detail unavailable/);assert.doesNotMatch(salesDetailMarkup(h),/SALE-475/);
+ h.fixture.modifySalesDetail=null;await h.action("bi-sales-retry");assert.equal(salesDetailReads(h).at(-1).query.before_id,"2477");assert.match(salesDetailMarkup(h),/SALE-475/);
+});
+test("pending older sales pages cannot load into closed, rerendered, replaced-session or switched section detail",async()=>{
+ const h=await harness("manager");
+ for(const change of [()=>h.action("bi-sales-close"),()=>h.action("bi-tab:orders"),()=>h.render("Reports"),()=>h.run('token="new-session"')]){
+  h.run('token="test-only"');await openHighVolumeSales(h);await h.action("bi-sales-detail:2026-12-17");
+  const n=salesDetailReads(h).length;h.fixture.holdSalesDetail=true;const flight=h.action("bi-sales-older");
+  await new Promise(setImmediate);await h.action("bi-sales-older");assert.equal(salesDetailReads(h).length,n+1);
+  await change();const html=salesDetailMarkup(h);h.fixture.releaseSalesDetail();await flight;
+  assert.equal(salesDetailMarkup(h),html);assert.doesNotMatch(html,/SALE-500/);
  }
 });
 

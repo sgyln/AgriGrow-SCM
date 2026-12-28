@@ -765,6 +765,102 @@ class SecurityRegressions(unittest.TestCase):
                     self.assertEqual(self.get(path, "admin", params={"store_id": invalid}).status_code, 422)
             self.assertEqual(self.get(path, "admin", params=[("store_id", stores[0]), ("store_id", stores[1])]).status_code, 422)
 
+    def test_sales_detail_page_scope_reconciliation_and_large_day(self):
+        # Synthetic completed lines in the isolated SQLite database, including
+        # a >500-line day, returns, inactive listings and cross-store/date rows.
+        path, legacy = "/reports/sales-detail-page", "/reports/sales-detail"
+        day, category = "2047-09-02", "QA high volume sales"
+        early, late = day+"T00:00:00+00:00", day+"T23:59:59.999999+00:00"
+        private = "QA sales private customer"
+        order_ids, listing_ids, expected = [], [], []
+        def cleanup():
+            with app.db(True) as c:
+                for oid in order_ids:
+                    c.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+                    c.execute("DELETE FROM orders WHERE id=?", (oid,))
+                for lid in listing_ids:
+                    c.execute("DELETE FROM listings WHERE id=?", (lid,))
+        self.addCleanup(cleanup)
+        with app.db(True) as c:
+            farmer = app.one(c, "SELECT id FROM users WHERE email=?", ("farmer@demo.test",))["id"]
+            def listing(sid,sku,group=category,active=1):
+                lid=app.insert_id(c,"INSERT INTO listings(store_id,sku,name,category,unit,price,active) VALUES(?,?,?,?,?,?,?)",
+                                  (sid,sku,"QA sales current listing",group,"bag",999,active))
+                listing_ids.append(lid)
+                return lid
+            def line(sid,lid,sku,group,qty,returned,price,completed,status="Completed"):
+                oid=app.insert_id(c,"INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,address,total,created,updated,completed_at,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (sid,farmer,status,"Pickup","Cash",private,private,qty*price,early,early,completed,private))
+                order_ids.append(oid)
+                lid_line=app.insert_id(c,"INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,returned,price) VALUES(?,?,?,?,?,?,?,?)",
+                                       (oid,lid,"QA snapshot",sku,"bag",qty,returned,price))
+                return dict(order_id=oid,store_id=sid,date=completed[:10],line_id=lid_line,listing_id=lid,name="QA snapshot",sku=sku,unit="bag",category=group,qty=qty,returned=returned,price=price)
+            own=listing(1,"QA-SALES-A")
+            inactive=listing(1,"QA-SALES-HIST",active=0)
+            foreign=listing(2,"QA-SALES-FOREIGN")
+            mixed=listing(1,"QA-SALES-MIX","QA other sales")
+            for i in range(503):
+                hist=i%2==0
+                expected.append(line(1,inactive if hist else own,"HIST-SNAPSHOT" if hist else "OWN-SNAPSHOT",category,4,i%5,0 if i==0 else 101+i%3,early if hist else late))
+            foreign_line=line(2,foreign,"FOREIGN-SNAPSHOT",category,7,2,170,late)
+            mixed_line=line(1,mixed,"MIXED-SNAPSHOT","QA other sales",2,1,130,late)
+            line(1,own,"OUTSIDE-BEFORE",category,4,0,100,"2047-09-01T23:59:59+00:00")
+            line(1,own,"OUTSIDE-AFTER",category,4,0,100,"2047-09-03T00:00:00+00:00")
+            line(1,own,"NOT-COMPLETED",category,4,0,100,late,status="Ready")
+        expected.sort(key=lambda row:row["line_id"],reverse=True)
+        params={"date":day,"category":category}
+        total_sales=sum((x["qty"]-x["returned"])*x["price"] for x in expected)
+        total_units=sum(x["qty"]-x["returned"] for x in expected)
+        self.assertEqual(self.get("/reports","manager",params={"start":day,"end":day,"category":category}).json()["trend"],
+                         [{"date":day,"sales":total_sales,"units":total_units}])
+        self.assertEqual(self.get(legacy,"manager",params=params).status_code,422)
+        header=dict(date=day,category=category,store_id=1,count=len(expected),sales=total_sales,units=total_units)
+        default=self.get(path,"manager",params=params)
+        self.assertEqual(default.status_code,200,default.text)
+        self.assertEqual(default.json(),{**header,"limit":25,"before_id":None,"items":expected[:25],"next_before_id":expected[24]["line_id"]})
+        collected=[]
+        cursor=None
+        while True:
+            query={**params,"limit":50}
+            if cursor is not None: query["before_id"]=cursor
+            response=self.get(path,"manager",params=query)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertNotIn(private,response.text)
+            page=response.json()
+            want=expected[len(collected):len(collected)+50]
+            next_cursor=want[-1]["line_id"] if len(collected)+len(want)<len(expected) else None
+            self.assertEqual(page,{**header,"limit":50,"before_id":cursor,"items":want,"next_before_id":next_cursor})
+            collected.extend(page["items"])
+            if next_cursor is None: break
+            self.assertTrue(cursor is None or next_cursor<cursor)
+            cursor=next_cursor
+        self.assertEqual(collected,expected)
+        self.assertEqual(self.get(path,"manager",params={**params,"before_id":expected[-1]["line_id"]}).json(),
+                         {**header,"limit":25,"before_id":expected[-1]["line_id"],"items":[],"next_before_id":None})
+        other=self.get(path,"manager2",params=params).json()
+        self.assertEqual(other,{"date":day,"category":category,"store_id":2,"count":1,"sales":850,"units":5,
+                                "limit":25,"before_id":None,"items":[foreign_line],"next_before_id":None})
+        all_categories=self.get(path,"manager",params={"date":day}).json()
+        self.assertEqual((all_categories["category"],all_categories["count"],all_categories["sales"],all_categories["units"]),
+                         ("",len(expected)+1,total_sales+130,total_units+1))
+        self.assertEqual(all_categories["items"][0],mixed_line)
+        empty=self.get(path,"manager",params={**params,"category":"missing category"}).json()
+        self.assertEqual(empty,{"date":day,"category":"missing category","store_id":1,"count":0,"sales":0,"units":0,
+                                "limit":25,"before_id":None,"items":[],"next_before_id":None})
+        for role in ("admin","staff","farmer","farmer2"):
+            self.assertEqual(self.get(path,role,params=params).status_code,403)
+        self.assertEqual(self.get(path,params=params).status_code,401)
+        for extra in ({"store_id":2},{"q":"secret"},{"date":"2047-02-30"},{"date":"2047-W01-1"},
+                      {"category":"a"*501},{"category":"a\x00b"},
+                      *({"limit":v} for v in ("","0","-1","+1","01","1.5","51")),
+                      *({"before_id":v} for v in ("","0","-1","+1","01","1.5",str(2**53)))):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.get(path,"manager",params={**params,**extra}).status_code,422)
+        for key,val in (("date",day),("category",category),("limit","25"),("before_id","1")):
+            with self.subTest(key=key):
+                query=[(k,v) for k,v in params.items() if k!=key]+[(key,val),(key,val)]
+                self.assertEqual(self.get(path,"manager",params=query).status_code,422)
+
     def test_movement_bi_is_scoped_grouped_and_csv_safe(self):
         # Dedicated synthetic date/category; never mix quantities of unlike
         # recorded units or expose private ledger source/actor/reason fields.
