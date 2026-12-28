@@ -885,22 +885,52 @@ def report_window(u,start,end,store_id):
     except ValueError: fail(422,"Invalid report date")
     return u["store_id"] if u["role"]=="manager" else store_id
 
+# Shared ledger population for aggregate, CSV and manager-only references.
+MOVEMENT_REPORT_JOIN="movements m JOIN listings l ON l.id=m.listing_id"
+MOVEMENT_REPORT_SCOPE="""(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
+        AND substr(m.created,1,10)>=? AND substr(m.created,1,10)<=?"""
+MOVEMENT_REPORT_KINDS=("Opening","Adjustment","Receipt","Issue","Return")
+MOVEMENT_REPORT_TOTALS="""COUNT(*) AS count,
+        COALESCE(SUM(CASE WHEN m.delta>0 THEN m.delta ELSE 0 END),0) AS inbound,
+        COALESCE(SUM(CASE WHEN m.delta<0 THEN -CAST(m.delta AS NUMERIC) ELSE 0 END),0) AS outbound,
+        COALESCE(SUM(m.delta),0) AS net"""
 def movement_report(c,sid,start,end,category):
     # Historical ledger entries remain reportable even when their listing is
-    # inactive. Group by recorded unit and category so unlike units never form
-    # a single quantity; return only aggregate values, not actor or source data.
-    result=rows(c,"""SELECT l.category,l.unit,m.kind,COUNT(*) AS count,
-        SUM(CASE WHEN m.delta>0 THEN m.delta ELSE 0 END) AS inbound,
-        SUM(CASE WHEN m.delta<0 THEN -CAST(m.delta AS NUMERIC) ELSE 0 END) AS outbound,
-        SUM(m.delta) AS net
-        FROM movements m JOIN listings l ON l.id=m.listing_id
-        WHERE (CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
-        AND substr(m.created,1,10)>=? AND substr(m.created,1,10)<=?
+    # inactive. Group by current recorded unit/category; do not convert units.
+    result=rows(c,f"""SELECT l.category,l.unit,m.kind,{MOVEMENT_REPORT_TOTALS}
+        FROM {MOVEMENT_REPORT_JOIN} WHERE {MOVEMENT_REPORT_SCOPE}
         GROUP BY l.category,l.unit,m.kind ORDER BY l.category,l.unit,m.kind""",
         (sid,sid,category,category,start,end))
     for row in result:
         for key in ("count","inbound","outbound","net"): row[key]=int(row[key])
     return result
+
+@app.get("/api/v1/reports/movement-detail")
+def movement_report_detail(request:Request,start:str,end:str,group_category:str,unit:str,kind:str,category:str="",u=Depends(auth)):
+    require(u,"manager")
+    params=request.query_params
+    if any(k not in ("start","end","category","group_category","unit","kind","limit","before_id") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid movement detail filters")
+    if (kind not in MOVEMENT_REPORT_KINDS or not group_category.strip() or not unit.strip()
+        or any(len(v)>500 or "\x00" in v for v in (category,group_category,unit))
+        or category and category!=group_category):
+        fail(422,"Invalid movement group")
+    limit=audit_positive(params.get("limit","25"),"page size",50)
+    before=audit_positive(params["before_id"],"cursor") if "before_id" in params else None
+    with authorized_db(u) as c:
+        sid=report_window(u,start,end,None)
+        args=(sid,sid,category,category,start,end,group_category,unit,kind)
+        where=MOVEMENT_REPORT_SCOPE+" AND l.category=? AND l.unit=? AND m.kind=?"
+        totals=one(c,f"SELECT {MOVEMENT_REPORT_TOTALS} FROM {MOVEMENT_REPORT_JOIN} WHERE {where}",args)
+        if before is not None:
+            where+=" AND m.id<?"; args+=(before,)
+        matches=rows(c,f"""SELECT m.id,l.store_id,l.id AS listing_id,l.sku,l.category,l.unit,
+            m.kind,substr(m.created,1,10) AS date,m.delta FROM {MOVEMENT_REPORT_JOIN}
+            WHERE {where} ORDER BY m.id DESC LIMIT ?""",args+(limit+1,))
+        page=matches[:limit]
+        return {"start":start,"end":end,"category":category,"group_category":group_category,"unit":unit,
+                "kind":kind,"store_id":sid,**{k:int(totals[k]) for k in ("count","inbound","outbound","net")},
+                "limit":limit,"before_id":before,"items":page,"next_before_id":page[-1]["id"] if len(matches)>limit else None}
 
 # Shared population for aggregate, CSV and manager-only transaction references.
 # Count orders, not matching lines; historical inactive listings still match.
