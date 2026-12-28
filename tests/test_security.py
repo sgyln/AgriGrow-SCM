@@ -626,6 +626,31 @@ class SecurityRegressions(unittest.TestCase):
         self.assertTrue(final["history_reconciled"])
         self.assertEqual(len(final["receipt_history"]),2)
         self.assertEqual(self.stock()["on_hand"],before+5)
+        # Listing-level history is a read-only, minimum-field register.
+        lots = "/inventory/1/receipt-lots"
+        second_id = second.json()["receipt_id"]
+        for role,status in ((None,401),("farmer",403),("admin",403),("manager2",404)):
+            self.assertEqual(self.get(lots,role).status_code,status)
+        for query in ("limit=0","limit=51","limit=01","before_id=0","before_id=9007199254740992",
+                      "expiry_through=2027-02-30","expiry_through=","limit=1&limit=2","store_id=2"):
+            self.assertEqual(self.get(lots+"?"+query,"staff").status_code,422,query)
+        first_page=self.get(lots+"?limit=1","staff").json()
+        self.assertEqual(first_page,self.get(lots+"?limit=1","manager").json())
+        self.assertEqual(first_page["next_before_id"],second_id)
+        self.assertEqual(first_page["items"][0]["id"],second_id)
+        self.assertEqual(first_page["items"][0]["expiry"],"")
+        second_page=self.get(lots+f"?limit=1&before_id={second_id}","staff").json()
+        self.assertEqual(second_page["items"][0]["id"],ref)
+        record=second_page["items"][0]
+        self.assertEqual(set(record),{"id","po_id","store_id","listing_id","accepted","rejected","lot","expiry","created"})
+        self.assertEqual((record["po_id"],record["store_id"],record["listing_id"],record["accepted"],record["rejected"],record["lot"],record["expiry"]),
+                         (created.json()["id"],1,1,2,1,"Test lot","2027-02-01"))
+        filtered=self.get(lots+"?limit=1&expiry_through=2027-02-01","staff").json()
+        self.assertEqual(filtered["items"][0],record)
+        earlier=self.get(lots+"?expiry_through=2027-01-31","staff").json()
+        self.assertNotIn(ref,[x["id"] for x in earlier["items"]])
+        self.assertEqual(self.stock()["on_hand"],before+5)
+        self.assertEqual(self.get(path,"manager").json(),final)
 
     def test_malformed_order_inputs_leave_reservations_unchanged(self):
         before = self.stock()

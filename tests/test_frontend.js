@@ -191,6 +191,15 @@ async function harness(role,{hash="#/sign-in",bootstrapOnly=false,session=null,d
    if(fixture.holdInventory){fixture.holdInventory=false;return await new Promise(resolve=>fixture.releaseInventory=()=>resolve(result));}
    return result;
   }
+  const lotPath=endpoint.match(/^\/inventory\/(\d+)\/receipt-lots$/);
+  if(lotPath){
+   const id=Number(lotPath[1]),expiry=query.expiry_through||"",before=query.before_id?Number(query.before_id):null;
+   const items=(fixture.lotRows||[]).filter(x=>x.listing_id===id&&(!expiry||x.expiry&&x.expiry<=expiry)&&(before===null||x.id<before)).sort((a,b)=>b.id-a.id);
+   const limit=Number(query.limit||25),selected=items.slice(0,limit);
+   const payload={store_id:who.store_id,listing_id:id,expiry_through:expiry,before_id:before,limit,items:selected,next_before_id:items.length>limit?selected.at(-1).id:null};
+   const result=fixture.lotFailure?response({detail:"Sensitive synthetic error"},503):response(fixture.modifyLotResponse?fixture.modifyLotResponse(payload):payload);
+   if(fixture.holdLot){fixture.holdLot=false;return await new Promise(resolve=>fixture.releaseLot=()=>resolve(result));}return result;
+  }
   const ledgerPath=endpoint.match(/^\/inventory\/(\d+)\/movements$/);
   if(ledgerPath){
    const listingId=Number(ledgerPath[1]),data=fixture.ledgerByListing&&Object.hasOwn(fixture.ledgerByListing,listingId)?
@@ -4956,8 +4965,8 @@ function assertVerifiedStock(markup,counts=[5,2,3,4]){
  assert.match(markup,/Rice &lt;unsafe&gt;/);
  assert.match(markup,/bag/);
  assert.match(markup,/Refresh inventory/);
- assert.match(markup,/Batch and lot inventory/);
- assert.match(markup,/Not available yet/);
+ assert.match(markup,/Receipt lot and expiry history/);
+ assert.match(markup,/Lot balances, remaining expired stock, allocation and expiry enforcement are not available/);
 }
 function assertUnavailableLedger(markup){
  assertVerifiedStock(markup);
@@ -8545,4 +8554,53 @@ test("receipt posting check is duplicate-safe and obsolete PO, close and session
  await m.action("po-receipt-evidence:602");
  const latest=receiptEvidencePanel(m);assert.match(latest,/REC-602/);assert.match(latest,/#89/);
  m.fixture.releaseLedger();await old;assert.equal(receiptEvidencePanel(m),latest);
+});
+
+const receiptLotRows=Array.from({length:26},(_,i)=>({id:800+i,po_id:401,store_id:1,listing_id:101,
+ accepted:i===25?0:2,rejected:i===25?1:0,lot:i===0?"Old lot":i===24?"Lot <unsafe>":"",expiry:i===25?"":i===24?"2027-02-01":"2027-03-01",created:date}));
+const lotReads=h=>h.requests.filter(x=>x.endpoint==="/inventory/101/receipt-lots");
+const lotPanel=h=>h.run('document.querySelector("#mg-lot-history").innerHTML');
+const lotDate=(h,v)=>h.run('document.querySelector("#mg-lot-expiry").value='+JSON.stringify(v));
+test("receipt lot history is explicit, scoped, paged, filtered and escaped for manager and staff",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);h.fixture.lotRows=receiptLotRows;
+  await stockLedgerDirect(h);assert.equal(lotReads(h).length,0);lotDate(h,"");
+  await h.action("mg-lot-apply");
+  assert.deepEqual(lotReads(h).at(-1).query,{limit:"25"});
+  assert.match(lotPanel(h),/REC-825/);assert.match(lotPanel(h),/Lot &lt;unsafe&gt;/);assert.match(lotPanel(h),/Not recorded/);
+  assert.doesNotMatch(lotPanel(h),/REC-800|Unit cost|<unsafe>/);
+  lotDate(h,"2027-02-01");await h.action("mg-lot-older");
+  assert.deepEqual(lotReads(h).at(-1).query,{limit:"25",before_id:"801"});
+  assert.match(lotPanel(h),/REC-800/);assert.doesNotMatch(lotPanel(h),/REC-825/);
+  await h.action("mg-lot-apply");assert.deepEqual(lotReads(h).at(-1).query,{limit:"25",expiry_through:"2027-02-01"});
+  assert.match(lotPanel(h),/REC-824/);assert.doesNotMatch(lotPanel(h),/REC-825|REC-800/);
+  assert.match(lotPanel(h),/data-act="po:401"/);
+  lotDate(h,"2027-01-01");await h.action("mg-lot-apply");assert.match(lotPanel(h),/No matching recorded receipts/);
+  await h.action("mg-lot-reset");assert.match(lotPanel(h),/REC-825/);
+  assert.ok(h.requests.every(r=>r.method==="GET"));
+ }
+});
+test("receipt lot history fails closed on invalid rows and envelopes and retries the exact page",async()=>{
+ const h=await harness("staff");h.fixture.lotRows=receiptLotRows;await stockLedgerDirect(h);lotDate(h,"");
+ for(const mutate of [p=>({...p,store_id:2}),p=>({...p,items:[{...p.items[0],listing_id:999}]}),
+  p=>({...p,items:[{...p.items[0],cost:12345}]}),p=>({...p,items:[{...p.items[0],expiry:"2027-02-30"}]}),
+  p=>({...p,items:[p.items[0],p.items[0]]}),p=>({...p,next_before_id:999})]){
+  h.fixture.modifyLotResponse=mutate;await h.action("mg-lot-apply");assert.match(lotPanel(h),/Receipt lot history unavailable/);
+  assert.doesNotMatch(lotPanel(h),/REC-825|12345/);
+ }
+ h.fixture.modifyLotResponse=null;h.fixture.lotFailure=true;lotDate(h,"2027-02-01");
+ await h.action("mg-lot-apply");assert.match(lotPanel(h),/Retry receipt history/);
+ assert.doesNotMatch(lotPanel(h),/Sensitive synthetic error/);
+ h.fixture.lotFailure=false;lotDate(h,"");await h.action("mg-lot-retry");
+ assert.deepEqual(lotReads(h).at(-1).query,{limit:"25",expiry_through:"2027-02-01"});
+ assert.match(lotPanel(h),/REC-824/);
+});
+test("superseded receipt history results cannot overwrite the active filter",async()=>{
+ const h=await harness("manager");h.fixture.lotRows=receiptLotRows;await stockLedgerDirect(h);lotDate(h,"");
+ h.fixture.holdLot=true;const pending=h.action("mg-lot-apply");await new Promise(setImmediate);
+ assert.equal(typeof h.fixture.releaseLot,"function");
+ await h.action("mg-lot-apply");assert.equal(lotReads(h).length,1);
+ lotDate(h,"2027-02-01");await h.action("mg-lot-apply");assert.match(lotPanel(h),/REC-824/);
+ h.fixture.releaseLot();await pending;assert.doesNotMatch(lotPanel(h),/REC-825/);
+ assert.match(lotPanel(h),/Recorded expiry on or before 2027-02-01/);
 });

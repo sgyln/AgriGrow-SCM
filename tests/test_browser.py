@@ -1846,8 +1846,8 @@ class BrowserAcceptance(unittest.TestCase):
                 self.expect(stat.locator("strong")).to_have_text(f"{value:,}")
                 self.expect(stat).to_contain_text(listing["unit"])
             self.expect(main(p).locator(".mg-details")).to_contain_text(listing["sku"])
-            self.expect(main(p)).to_contain_text("Batch and lot inventory")
-            self.expect(main(p)).to_contain_text("Not available yet")
+            self.expect(main(p)).to_contain_text("Receipt lot and expiry history")
+            self.expect(main(p)).to_contain_text("Lot balances, remaining expired stock, allocation and expiry enforcement are not available")
 
         def check_rows(p, records):
             self.expect(rows(p)).to_have_count(len(records))
@@ -4805,6 +4805,26 @@ class BrowserAcceptance(unittest.TestCase):
                              (12, 0))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM movements WHERE listing_id=? AND source=?",
                                         (listing_id, f"REC-{rejected_id}")).fetchone()[0], 0)
+
+        # Staff mobile route: the register uses actual posted receipts and never
+        # turns historical accepted quantities into remaining lot balances.
+        staff.goto(self.url + f"/#/inventory-detail/{listing_id}")
+        self.ready(staff, prefix + " product")
+        history=staff.locator("#mg-lot-history")
+        staff.get_by_role("button",name="Load receipt history",exact=True).click()
+        for receipt_id in (first_id,final_id,rejected_id):
+            self.expect(history).to_contain_text(f"REC-{receipt_id}")
+        self.expect(history).to_contain_text("Not recorded")
+        self.expect(history).not_to_contain_text("Unit cost")
+        staff.locator("#mg-lot-expiry").fill("2027-06-30")
+        staff.get_by_role("button",name="Load receipt history",exact=True).click()
+        self.expect(history).to_contain_text("Recorded expiry on or before 2027-06-30")
+        self.expect(history).to_contain_text("QA-LOT-ONE")
+        self.expect(history).not_to_contain_text(f"REC-{final_id}")
+        self.expect(history).not_to_contain_text(f"REC-{rejected_id}")
+        self.no_page_overflow(staff)
+        staff.get_by_role("button",name=f"View purchase order PO-{po_id:04d} for REC-{first_id}",exact=True).click()
+        self.ready(staff, f"PO-{po_id:04d}")
 
     def test_manager_supplier_maintenance_and_existing_purchase_order(self):
         manager = self.start_role("manager", 1024)
