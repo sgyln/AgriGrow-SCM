@@ -345,8 +345,86 @@ function mgLedgerCurrent(){
 function mgMovementControls(f){
  return mgFilterBox("movements",mgSearch("Search source, actor or reason","q",f.q)+select("Movement type","kind",[["","All movements"],...mgMovementKinds],f.kind)+field("From (PHT)","start","date",f.start)+field("Through (PHT)","end","date",f.end));
 }
+// Receipt lot/date metadata is history, not a statement of the lot's
+// current available or expired quantity. Keep each page bound to the verified
+// selected listing, current role/session, and exact applied search/cursor.
+const mgLotPageSize=25;
+function mgLotViewCurrent(v){
+ const m=managementState();
+ return !!v&&mgStockDetailCurrent()&&v===m.lotHistoryView&&v.state===state&&v.actor===user&&v.actorId===user?.id&&v.role===user.role&&
+  v.storeId===user.store_id&&v.session===token&&v.version===renderId&&v.id===m.selected&&state.inventory===v.rows&&
+  mgInventoryValid(v.rows)&&mgId(v.rows,v.id)?.unit===v.unit;
+}
+function mgLotPageValid(p,v,q){
+ const id=x=>Number.isSafeInteger(x)&&x>0,qty=x=>Number.isSafeInteger(x)&&x>=0&&x<=2147483647;
+ const exact=(x,fields)=>!!x&&typeof x==="object"&&!Array.isArray(x)&&Object.keys(x).length===fields.length&&fields.every(k=>Object.hasOwn(x,k));
+ if(!exact(p,["store_id","listing_id","expiry_through","before_id","limit","items","next_before_id"])||
+  p.store_id!==v.storeId||p.listing_id!==v.id||p.expiry_through!==q.expiry||p.before_id!==q.before||p.limit!==mgLotPageSize||
+  !Array.isArray(p.items)||p.items.length>mgLotPageSize)return false;
+ let last=q.before===null?Infinity:q.before;
+ for(const x of p.items){
+  if(!exact(x,["id","po_id","store_id","listing_id","accepted","rejected","lot","expiry","created"])||!id(x.id)||x.id>=last||!id(x.po_id)||
+   x.store_id!==v.storeId||x.listing_id!==v.id||!qty(x.accepted)||!qty(x.rejected)||x.accepted+x.rejected<1||x.accepted+x.rejected>2147483647||
+   typeof x.lot!=="string"||x.lot.length>500||typeof x.expiry!=="string"||!mgAdjustmentDateOK(x.expiry)||
+   q.expiry&&(!x.expiry||x.expiry>q.expiry)||!mgAdjustmentTimestampOK(x.created))return false;
+  last=x.id;
+ }
+ return p.next_before_id===null||p.items.length===mgLotPageSize&&id(p.next_before_id)&&p.next_before_id===last;
+}
+function mgLotSection(){
+ return '<section class="card mg-page mg-audit" aria-labelledby="mg-lot-title"><div class="sectionhead"><h2 id="mg-lot-title">Receipt lot and expiry history</h2><span class="pill">Read-only</span></div>'+
+ mgNotice("Recorded receipt metadata only. Unsupplied dates are not known. Lot balances, remaining expired stock, allocation and expiry enforcement are not available.")+
+ '<div class="tools"><label class="field">Recorded expiry through (optional)<input id="mg-lot-expiry" type="date"></label>'+
+ btn("Load receipt history","mg-lot-apply","secondary")+btn("Show all receipt dates","mg-lot-reset","secondary")+'</div>'+
+ '<div id="mg-lot-history" class="fields" aria-live="polite"><p class="muted">Load posted receipt history for this listing; select an expiry date to see records with a supplied date on or before it.</p></div></section>';
+}
+async function mgLotRead(v,q){
+ const panel=document.querySelector("#mg-lot-history");
+ if(!mgLotViewCurrent(v)||!panel)throw Error("Open a verified inventory listing first.");
+ if(v.request?.inFlight&&v.request.expiry===q.expiry&&v.request.before===q.before)return;
+ const r={...q,inFlight:true};v.request=r;v.next=null;
+ const current=()=>mgLotViewCurrent(v)&&v.request===r&&document.querySelector("#mg-lot-history")===panel;
+ panel.innerHTML='<p role="status">Loading receipt history…</p>';
+ const query=new URLSearchParams({limit:String(mgLotPageSize)});
+ if(q.expiry)query.set("expiry_through",q.expiry);
+ if(q.before!==null)query.set("before_id",String(q.before));
+ let result;
+ try{result=await api("/inventory/"+v.id+"/receipt-lots?"+query.toString());}catch{/* no upstream or private error details */}
+ if(!current())return;
+ r.inFlight=false;
+ if(!mgLotPageValid(result,v,q)){
+  panel.innerHTML='<p role="alert">Receipt lot history unavailable. The selected listing and ledger remain separate; retry this page.</p>'+btn("Retry receipt history","mg-lot-retry","secondary");return;
+ }
+ v.next=result.next_before_id;
+ const scope=q.expiry?"Recorded expiry on or before "+q.expiry:"All recorded receipt dates";
+ const rows=result.items;
+ panel.innerHTML='<p role="status">'+e(scope)+' · '+fmt(rows.length)+' receipt records on this page</p>'+
+ (rows.length?table(["Receipt","Purchase order","Posted (PHT)","Lot","Recorded expiry","Accepted","Rejected","Action"],rows.map(x=>[
+  e("REC-"+x.id),e(poRef(x.po_id)),e(mgTime(x.created)),e(x.lot||"Not recorded"),e(x.expiry||"Not recorded"),fmt(x.accepted)+" "+e(v.unit),fmt(x.rejected)+" "+e(v.unit),
+  btn("View purchase order","po:"+x.po_id,"secondary","View purchase order "+poRef(x.po_id)+" for REC-"+x.id)])):'<p class="muted">No matching recorded receipts on this page.</p>')+
+ '<div class="actions">'+(q.before!==null?btn("Newest matching records","mg-lot-newest","secondary"):"")+
+ (v.next!==null?btn("Older matching records","mg-lot-older","secondary"):"")+'</div>';
+}
+async function mgLotAction(op){
+ if(!["mg-lot-apply","mg-lot-reset","mg-lot-older","mg-lot-newest","mg-lot-retry"].includes(op))return false;
+ const v=managementState().lotHistoryView,input=document.querySelector("#mg-lot-expiry");
+ if(!mgLotViewCurrent(v)||!input)throw Error("Open a verified inventory listing first.");
+ if(op==="mg-lot-apply"||op==="mg-lot-reset"){
+  if(op==="mg-lot-reset")input.value="";
+  const expiry=input.value;
+  if(typeof expiry!=="string"||!mgAdjustmentDateOK(expiry)||input.validity?.badInput){
+   throw Error("Enter a valid recorded expiry date.");
+  }
+  await mgLotRead(v,{expiry,before:null});return true;
+ }
+ const r=v.request;
+ if(!r||r.inFlight)throw Error("Load receipt history first.");
+ if(op==="mg-lot-older"&&v.next===null)throw Error("No older verified receipt page.");
+ await mgLotRead(v,{expiry:r.expiry,before:op==="mg-lot-older"?v.next:op==="mg-lot-newest"?null:r.before});
+ return true;
+}
 async function mgStockDetail(catalog=false){
- const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;m.movements=null;m.stockDetailView=null;m.ledgerView=null;const rows=await api("/inventory");if(!current())return null;
+ const current=mgReadCurrent(),m=managementState(),selected=m.selected;state.inventory=null;m.movements=null;m.stockDetailView=null;m.ledgerView=null;m.lotHistoryView=null;const rows=await api("/inventory");if(!current())return null;
  if(!(catalog?mgListingSnapshotValid(rows):mgInventoryValid(rows)))throw Error("Inventory data unavailable. Refresh to load a valid store inventory snapshot.");
  state.inventory=rows;const x=mgId(rows,selected);
  if(!x)throw Error("This listing is not available in your store.");
@@ -358,6 +436,7 @@ async function mgStockDetail(catalog=false){
   try{const result=await api("/inventory/"+x.id+"/movements");if(!current())return null;if(mgMovementLedgerValid(result,x.id))movements=result;}
   catch(err){if(!current())return null;}
   if(!current())return null;
+  m.lotHistoryView={state,actor:user,actorId:user.id,role:user.role,storeId:user.store_id,session:token,version:renderId,id:x.id,unit:x.unit,rows,request:null,next:null};
   const heading='<div class="sectionhead"><h2>Stock movement ledger</h2><span class="pill">Read-only</span></div>';
   if(movements===null){
    ledger=`<section class="card mg-page mg-audit">${heading}<div class="mg-ledger-error error" role="alert"><strong>Movement history unavailable</strong><p>The listing movement ledger could not be verified. Current listing balances are shown above.</p></div><div class="actions">${btn("Retry ledger","mg-ledger-retry","secondary")}</div></section>`;
@@ -372,7 +451,7 @@ async function mgStockDetail(catalog=false){
  title(x.name,catalog?"Product listing":"Inventory detail · "+x.sku,actions)+(catalog?mgListingWarning(rows):mgAdjustmentNotice(x.id))+
  `<section class="card mg-page"><div class="sectionhead"><h2>Listing information</h2>${pill(mgStatus(x))}</div>${mgDetails([["SKU",e(x.sku)],["Category",e(x.category)],["Unit / pack",e(x.unit)],["Selling price",money(x.price)],["Listing status",e(x.active?"Active":"Inactive")],["Low-stock threshold",fmt(x.threshold)]])}</section>
  <div class="mg-stats">${mgStat("On hand",fmt(x.on_hand),x.unit)}${mgStat("Reserved",fmt(x.reserved),x.unit)}${mgStat("Available",fmt(x.available),x.unit)}${mgStat("Low-stock threshold",fmt(x.threshold),x.unit)}</div>${catalog?"":mgNotice("Current balances are from the inventory read. The ledger is a separate read; the two are not an atomic report.")}${ledger}`+
- (!catalog?mgPending("Batch and lot inventory","The current API reports listing-level balances and movements only. Lot-specific stock, expiry and allocation details will appear here when supported."):mgNotice("Stock is maintained through receiving, fulfillment and authorized stock adjustments. The current listing model uses one base unit."));
+ (!catalog?mgLotSection():mgNotice("Stock is maintained through receiving, fulfillment and authorized stock adjustments. The current listing model uses one base unit."));
 }
 async function mgListingForm(){
  if(!manager())throw Error("Only a store manager can maintain listings.");
@@ -1218,7 +1297,7 @@ function mgRefresh(kind){
  if(["staff","users"].includes(kind))document.querySelectorAll("[data-account-status]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.accountStatus===(f.status||""))));
 }
 async function managementAction(op,val,other){
- if(await mgAdminAction(op,val)||await mgAuditAction(op,val)||await mgAdjustmentReviewAction(op,val))return true;
+ if(await mgAdminAction(op,val)||await mgAuditAction(op,val)||await mgAdjustmentReviewAction(op,val)||await mgLotAction(op))return true;
  if(op==="mg-settings-refresh"){
   if(user?.role!=="manager"||page!=="Store settings")throw Error("Open Store settings as a store manager to refresh.");
   await render(true);return true;
