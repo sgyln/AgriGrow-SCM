@@ -943,18 +943,44 @@ def order_report_detail(request:Request,start:str,end:str,status:str,category:st
                 "count":total,"limit":limit,"before_id":before,"items":page,
                 "next_before_id":page[-1]["id"] if len(matches)>limit else None}
 
+# One population for the procurement report, CSV and scoped detail register.
+PROCUREMENT_REPORT_SCOPE="""(CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
+        AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=?"""
+PROCUREMENT_REPORT_JOIN="pos p JOIN listings l ON l.id=p.listing_id AND l.store_id=p.store_id"
 def procurement_status_report(c,sid,start,end,category):
-    # Preserve the report's current-status and UTC creation-date basis, using
-    # the listing's current category and same-store relationship. Inactive
-    # listings, suppliers and stores still contribute historical procurement.
-    result=rows(c,"""SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received
-        FROM pos p JOIN listings l ON l.id=p.listing_id AND l.store_id=p.store_id
-        WHERE (CAST(? AS BIGINT) IS NULL OR l.store_id=?) AND (?='' OR l.category=?)
-        AND substr(p.created,1,10)>=? AND substr(p.created,1,10)<=?
+    # Keep historical inactive listing, supplier and store records in scope.
+    result=rows(c,f"""SELECT p.status,COUNT(*) AS count,SUM(p.qty) AS ordered,SUM(p.received) AS received
+        FROM {PROCUREMENT_REPORT_JOIN} WHERE {PROCUREMENT_REPORT_SCOPE}
         GROUP BY p.status ORDER BY p.status""",(sid,sid,category,category,start,end))
     for row in result:
         for key in ("count","ordered","received"): row[key]=int(row[key])
     return result
+
+@app.get("/api/v1/reports/procurement-detail")
+def procurement_report_detail(request:Request,start:str,end:str,status:str,category:str="",u=Depends(auth)):
+    require(u,"manager")
+    params=request.query_params
+    if any(k not in ("start","end","status","category","limit","before_id") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid procurement detail filters")
+    if status not in ("Draft","Approved","Partial","Received") or len(category)>500 or "\x00" in category:
+        fail(422,"Invalid procurement detail status or category")
+    limit=audit_positive(params.get("limit","25"),"page size",50)
+    before=audit_positive(params["before_id"],"cursor") if "before_id" in params else None
+    with authorized_db(u) as c:
+        sid=report_window(u,start,end,None)
+        args=(sid,sid,category,category,start,end,status)
+        where=PROCUREMENT_REPORT_SCOPE+" AND p.status=?"
+        totals=one(c,f"""SELECT COUNT(*) AS count,COALESCE(SUM(p.qty),0) AS ordered,
+            COALESCE(SUM(p.received),0) AS received FROM {PROCUREMENT_REPORT_JOIN} WHERE {where}""",args)
+        if before is not None:
+            where+=" AND p.id<?"; args+=(before,)
+        matches=rows(c,f"""SELECT p.id,p.store_id,p.status,substr(p.created,1,10) AS date,
+            p.listing_id,l.sku,l.unit,l.category,p.qty AS ordered,p.received
+            FROM {PROCUREMENT_REPORT_JOIN} WHERE {where} ORDER BY p.id DESC LIMIT ?""",args+(limit+1,))
+        page=matches[:limit]
+        return {"start":start,"end":end,"category":category,"status":status,"store_id":sid,
+                **{k:int(totals[k]) for k in ("count","ordered","received")},"limit":limit,
+                "before_id":before,"items":page,"next_before_id":page[-1]["id"] if len(matches)>limit else None}
 
 def inventory_snapshot(c,sid,category):
     # Current active listings, never a historical balance. Keep the canonical
