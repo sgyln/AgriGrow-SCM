@@ -350,7 +350,7 @@ class PostgresIntegration(unittest.TestCase):
                     # source independently so the projector verifies membership,
                     # supplier, listing, receipt and ledger correspondence.
                     from psycopg.rows import dict_row
-                    from purchasing_v2 import ProjectionError, project_purchase_order
+                    from purchasing_v2 import ProjectionError, load_preview_purchase_order, project_purchase_order
 
                     def projection_snapshot(hid):
                         with owner.cursor(row_factory=dict_row) as cur:
@@ -427,6 +427,124 @@ class PostgresIntegration(unittest.TestCase):
                                               projected["ordered_cost"]),(4,0,4,3200))
                             self.assertEqual(line["receipt_history"],[])
                     self.assertEqual(seen_states,{"Draft","Approved","Partial","Received"})
+                    self.assertEqual(legacy_snapshot(),before_preview)
+
+                    # Rehearse a real transaction-scoped detail loader against
+                    # committed mapped rows with actual manager session identity.
+                    # Synthetic staff/foreign users and sessions are disposable.
+                    manager_digest=hashlib.sha256(mh["Authorization"][7:].encode()).hexdigest()
+                    mapped_headers=owner.execute("""SELECT id FROM agrigrow.po_headers_v2
+                        ORDER BY id""").fetchall()
+                    first_header=mapped_headers[0][0]
+                    args=dict(session_digest=manager_digest,user_id=manager,role="manager",
+                              store_id=store,header_id=first_header)
+                    staff_digest=secrets.token_hex(32)
+                    foreign_digest=secrets.token_hex(32)
+                    foreign_store=owner.execute("""INSERT INTO agrigrow.stores(name,location)
+                        VALUES('CI isolated loader other','Synthetic') RETURNING id""").fetchone()[0]
+                    staff_uid=owner.execute("""INSERT INTO agrigrow.users(name,email,hash,role,store_id)
+                        VALUES('Preview staff','preview-staff@test.invalid','synthetic-no-login',
+                        'staff',%s) RETURNING id""",(store,)).fetchone()[0]
+                    foreign_uid=owner.execute("""INSERT INTO agrigrow.users(name,email,hash,role,store_id)
+                        VALUES('Preview foreign','preview-foreign@test.invalid','synthetic-no-login',
+                        'manager',%s) RETURNING id""",(foreign_store,)).fetchone()[0]
+                    owner.execute("""INSERT INTO agrigrow.sessions(token,user_id,expires)
+                        VALUES(%s,%s,'2099-01-01T00:00:00+00:00'),
+                        (%s,%s,'2099-01-01T00:00:00+00:00')""",
+                        (staff_digest,staff_uid,foreign_digest,foreign_uid))
+                    try:
+                        staff_args=dict(session_digest=staff_digest,user_id=staff_uid,role="staff",
+                                        store_id=store,header_id=first_header)
+                        for (hid,) in mapped_headers:
+                            snapshot=projection_snapshot(hid)
+                            actual=load_preview_purchase_order(owner,**{**args,"header_id":hid})
+                            self.assertEqual(actual,project_purchase_order(role="manager",
+                                store_id=store,header_id=hid,**snapshot))
+                            staff_actual=load_preview_purchase_order(owner,**{**staff_args,"header_id":hid})
+                            self.assertEqual(staff_actual,project_purchase_order(role="staff",
+                                store_id=store,header_id=hid,**snapshot))
+                            assert_staff_redacted(staff_actual)
+                        # Valid active session for another store cannot read this
+                        # otherwise valid, existing header. Reject stale identity
+                        # even when caller presents a valid digest.
+                        invalid_cases=(
+                            {**args,"header_id":2_147_483_647},
+                            {**args,"store_id":foreign_store},
+                            {**args,"user_id":staff_uid},
+                            {**args,"role":"staff"},
+                            {**args,"role":"farmer"},
+                            {**args,"role":"admin"},
+                            {**args,"session_digest":secrets.token_hex(32)},
+                            {**args,"session_digest":foreign_digest,"user_id":foreign_uid,
+                             "store_id":foreign_store},
+                        )
+                        for invalid in invalid_cases:
+                            with self.assertRaises(ProjectionError):
+                                load_preview_purchase_order(owner,**invalid)
+                            self.assertEqual(load_preview_purchase_order(owner,**args)["id"],first_header)
+                        # Rejected-only receipts must have no movement; an
+                        # unexpected source match must not be silently filtered.
+                        rejection_header=owner.execute("""SELECT id FROM agrigrow.po_headers_v2
+                            WHERE legacy_po_id=%s""",(rejected_po.json()["id"],)).fetchone()[0]
+                        rejected_source=f"REC-{rejection.json()['receipt_id']}"
+                        extra_movement=owner.execute("""INSERT INTO agrigrow.movements
+                            (listing_id,delta,kind,source,actor,reason,created)
+                            VALUES(%s,1,'Adjustment',%s,'CI','Synthetic collision',%s)
+                            RETURNING id""",(listing,rejected_source,app.now())).fetchone()[0]
+                        try:
+                            with self.assertRaises(ProjectionError):
+                                load_preview_purchase_order(owner,**{**args,"header_id":rejection_header})
+                        finally:
+                            owner.execute("DELETE FROM agrigrow.movements WHERE id=%s",(extra_movement,))
+                        self.assertEqual(load_preview_purchase_order(owner,**{**args,
+                            "header_id":rejection_header})["status"],"Partial")
+                        # Test active session, current role and current store
+                        # revalidation without touching the real manager session.
+                        owner.execute("UPDATE agrigrow.users SET role='manager' WHERE id=%s",(staff_uid,))
+                        with self.assertRaises(ProjectionError):
+                            load_preview_purchase_order(owner,**staff_args)
+                        owner.execute("UPDATE agrigrow.users SET role='staff',active=0 WHERE id=%s",(staff_uid,))
+                        with self.assertRaises(ProjectionError):
+                            load_preview_purchase_order(owner,**staff_args)
+                        owner.execute("UPDATE agrigrow.users SET active=1 WHERE id=%s",(staff_uid,))
+                        owner.execute("UPDATE agrigrow.users SET store_id=%s WHERE id=%s",(foreign_store,staff_uid))
+                        with self.assertRaises(ProjectionError):
+                            load_preview_purchase_order(owner,**staff_args)
+                        owner.execute("UPDATE agrigrow.users SET store_id=%s WHERE id=%s",(store,staff_uid))
+                        owner.execute("UPDATE agrigrow.stores SET active=0 WHERE id=%s",(store,))
+                        try:
+                            with self.assertRaises(ProjectionError):
+                                load_preview_purchase_order(owner,**staff_args)
+                        finally:
+                            owner.execute("UPDATE agrigrow.stores SET active=1 WHERE id=%s",(store,))
+                        self.assertEqual(load_preview_purchase_order(owner,**staff_args)["id"],first_header)
+                        owner.execute("UPDATE agrigrow.sessions SET expires='2000-01-01T00:00:00+00:00' WHERE token=%s",(staff_digest,))
+                        with self.assertRaises(ProjectionError):
+                            load_preview_purchase_order(owner,**staff_args)
+                        owner.execute("DELETE FROM agrigrow.sessions WHERE token=%s",(staff_digest,))
+                        with self.assertRaises(ProjectionError):
+                            load_preview_purchase_order(owner,**staff_args)
+                        # The loader owns its snapshot: no execution inside
+                        # a caller-owned transaction or outside disposable CI.
+                        with owner.transaction():
+                            with self.assertRaises(ProjectionError):
+                                load_preview_purchase_order(owner,**args)
+                        with patch.dict(os.environ,{"AGRIGROW_ENV":"development"}):
+                            with self.assertRaises(ProjectionError):
+                                load_preview_purchase_order(owner,**args)
+                        with psycopg.connect(make_conninfo(TEST_URL,dbname="postgres"),
+                                             autocommit=True) as wrong_db:
+                            with self.assertRaises(ProjectionError):
+                                load_preview_purchase_order(wrong_db,**args)
+                        # Existing runtime has authorized v1 reads but no
+                        # preview table access; loader must not expand grants.
+                        with psycopg.connect(runtime,autocommit=True) as restricted:
+                            with self.assertRaises(ProjectionError):
+                                load_preview_purchase_order(restricted,**args)
+                    finally:
+                        owner.execute("DELETE FROM agrigrow.sessions WHERE user_id IN (%s,%s)",(staff_uid,foreign_uid))
+                        owner.execute("DELETE FROM agrigrow.users WHERE id IN (%s,%s)",(staff_uid,foreign_uid))
+                        owner.execute("DELETE FROM agrigrow.stores WHERE id=%s",(foreign_store,))
                     self.assertEqual(legacy_snapshot(),before_preview)
 
                     # Owner-only synthetic future grouped-order shape; roll

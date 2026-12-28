@@ -2,6 +2,7 @@
 
 import copy
 import json
+import sqlite3
 import unittest
 
 from purchasing_v2 import ProjectionError, project_purchase_order
@@ -493,6 +494,161 @@ class PurchasingV2Projection(unittest.TestCase):
         with self.assertRaises(ProjectionError) as error:
             project_purchase_order(**s)
         self.assertNotIn(marker, str(error.exception))
+
+
+
+class PurchasingV2SnapshotQueries(unittest.TestCase):
+    """Run the internal SELECTs over relational fixtures; not a PostgreSQL/auth test.
+
+    SQLite's attached in-memory schema and parameter adapter exercise the shared
+    SQL subset against actual rows. PostgreSQL transaction/auth guards remain
+    the separate disposable PostgreSQL integration test's responsibility.
+    """
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("ATTACH DATABASE ':memory:' AS agrigrow")
+        self.db.executescript("""
+            CREATE TABLE agrigrow.po_headers_v2 (id INTEGER, store_id INTEGER,
+                supplier_id INTEGER, eta TEXT, created TEXT, legacy_po_id INTEGER);
+            CREATE TABLE agrigrow.suppliers (id INTEGER, store_id INTEGER, name TEXT);
+            CREATE TABLE agrigrow.po_header_lines_v2 (header_id INTEGER, po_id INTEGER,
+                store_id INTEGER, supplier_id INTEGER, listing_id INTEGER, line_no INTEGER);
+            CREATE TABLE agrigrow.pos (id INTEGER, store_id INTEGER, supplier_id INTEGER,
+                listing_id INTEGER, qty INTEGER, cost INTEGER, received INTEGER,
+                status TEXT, eta TEXT, created TEXT);
+            CREATE TABLE agrigrow.listings (id INTEGER, store_id INTEGER,
+                sku TEXT, name TEXT, unit TEXT);
+            CREATE TABLE agrigrow.receipts (id INTEGER, po_id INTEGER, accepted INTEGER,
+                rejected INTEGER, lot TEXT, expiry TEXT, reason TEXT, created TEXT);
+            CREATE TABLE agrigrow.movements (id INTEGER, listing_id INTEGER, delta INTEGER,
+                kind TEXT, source TEXT, created TEXT);
+        """)
+        self.source = snapshot()
+        fixtures = {
+            "po_headers_v2": [self.source["header"]],
+            "suppliers": [self.source["supplier"]],
+            "po_header_lines_v2": self.source["memberships"],
+            "pos": self.source["lines"],
+            "listings": self.source["listings"],
+            "receipts": self.source["receipts"],
+            "movements": self.source["movements"],
+        }
+        for table, records in fixtures.items():
+            for item in records:
+                self.add_record(table, item)
+        self.db.commit()
+        self.statements = []
+
+        class DictCursorResult:
+            def __init__(self, cursor):
+                self.cursor = cursor
+
+            def fetchone(self):
+                row = self.cursor.fetchone()
+                return dict(row) if row is not None else None
+
+            def fetchall(self):
+                return [dict(row) for row in self.cursor.fetchall()]
+
+        class PreviewCursor:
+            def execute(_, sql, params=()):
+                self.statements.append(sql)
+                return DictCursorResult(self.db.execute(sql.replace("%s", "?"), params))
+
+        self.cursor = PreviewCursor()
+
+    def add_record(self, table, row):
+        self.db.execute(
+            f"INSERT INTO agrigrow.{table} ({','.join(row)}) "
+            f"VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
+
+    def load(self, role="manager", store_id=11, header_id=88):
+        from purchasing_v2 import _load_purchase_snapshot
+        return _load_purchase_snapshot(self.cursor, role=role, store_id=store_id,
+                                       header_id=header_id)
+
+    def test_manager_staff_parity_and_staff_query_excludes_cost(self):
+        before = self.db.total_changes
+        manager = self.load()
+        self.assertEqual(manager, project_purchase_order(**self.source))
+        self.statements.clear()
+        staff = self.load(role="staff")
+        self.assertEqual(staff, project_purchase_order(**{**self.source, "role": "staff"}))
+        self.assertTrue(self.statements)
+        self.assertFalse(any("cost" in q.lower() or "select *" in q.lower()
+                             or "p.*" in q.lower() for q in self.statements))
+        self.assertNotIn("ordered_cost", staff)
+        self.assertTrue(all("cost" not in l and "ordered_cost" not in l for l in staff["lines"]))
+        self.assertEqual(self.db.total_changes, before)
+
+    def test_scope_missing_and_empty_header_fail_without_fallback(self):
+        for store_id, header_id in ((12, 88), (11, 999)):
+            with self.subTest(store_id=store_id, header_id=header_id):
+                with self.assertRaises(ProjectionError) as error:
+                    self.load(store_id=store_id, header_id=header_id)
+                self.assertEqual(str(error.exception),
+                                 "Purchase order snapshot unavailable or inconsistent")
+        self.add_record("po_headers_v2", {**self.source["header"], "id": 89})
+        with self.assertRaises(ProjectionError):
+            self.load(header_id=89)
+
+    def test_receipt_source_collision_and_wrong_listing_are_not_filtered_out(self):
+        ref = self.source["movements"][0]
+        # Same receipt reference on wrong listing, wrong kind and extra row.
+        self.add_record("movements", {**ref, "id": 9999,
+                                      "listing_id": 9999, "kind": "Adjustment"})
+        with self.assertRaises(ProjectionError):
+            self.load()
+        self.db.execute("DELETE FROM agrigrow.movements WHERE id=9999")
+        self.db.execute("UPDATE agrigrow.movements SET listing_id=9999 WHERE id=?",
+                        (ref["id"],))
+        with self.assertRaises(ProjectionError):
+            self.load()
+
+    def test_reject_only_receipt_presence_and_unrelated_receipt_source(self):
+        self.add_record("receipts", receipt(24, 41, 0, 1))
+        self.add_record("movements", {**movement(receipt(99, 0, 1), 9999)})
+        projected = self.load()
+        line = next(l for l in projected["lines"] if l["id"] == 41)
+        self.assertEqual(line["receipt_history"][0]["id"], 24)
+        self.assertIsNone(line["receipt_history"][0]["movement_id"])
+        self.add_record("movements", movement(receipt(24, 41, 0, 1), 9999))
+        with self.assertRaises(ProjectionError):
+            self.load()
+
+    def test_missing_line_and_mixed_draft_do_not_project(self):
+        self.db.execute("DELETE FROM agrigrow.pos WHERE id=41")
+        with self.assertRaises(ProjectionError):
+            self.load()
+        line = next(l for l in self.source["lines"] if l["id"] == 41)
+        self.add_record("pos", {**line, "received": 0, "status": "Draft"})
+        self.db.execute("DELETE FROM agrigrow.receipts WHERE po_id=41")
+        with self.assertRaises(ProjectionError):
+            self.load()
+
+
+class PreviewLoaderGuard(unittest.TestCase):
+    def test_environment_and_identity_guard_before_connection_or_driver(self):
+        import os
+        from unittest.mock import patch
+        from purchasing_v2 import load_preview_purchase_order
+        valid = dict(session_digest="a" * 64, user_id=1, role="manager",
+                     store_id=11, header_id=88)
+        for environment in ({}, {"AGRIGROW_ENV": "production"},
+                            {"AGRIGROW_ENV": "development"},
+                            {"AGRIGROW_ENV": "ci", "VERCEL": "1"}):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True):
+                with self.assertRaises(ProjectionError):
+                    load_preview_purchase_order(None, **valid)
+        with patch.dict(os.environ, {"AGRIGROW_ENV": "ci"}, clear=True):
+            for change in ({"session_digest": "not-a-digest"}, {"role": "admin"},
+                           {"role": "farmer"}, {"store_id": False}, {"user_id": 0},
+                           {"header_id": 2**31}):
+                with self.subTest(change=change), self.assertRaises(ProjectionError):
+                    load_preview_purchase_order(None, **{**valid, **change})
 
 
 if __name__ == "__main__":
