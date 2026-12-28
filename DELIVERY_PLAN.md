@@ -448,6 +448,17 @@ Local evidence: 309/309 Node tests passed (including 6 targeted S01 cases and 2 
 
 Next bounded requirement: S13–S15 multi-line purchase workflow prerequisites in isolated development/disposable data only; existing preview schema and pure projection are not runtime APIs. Review transactional cutover/read-loader and draft/receipt semantics without enabling unavailable UI or expanding runtime grants; preserve single-line procurement until approved migration. Lot/expiry allocation and policy, restricted staging connection, representative UAT, real-device/design acceptance, hardening, performance/continuity and release verification remain open.
 
+
+### 2026-12-29 — S13–S15 disposable scoped purchasing detail loader (FR-04 / AT-04)
+
+Prior S01 head 2e4fd99df423e28f1f0c9672d968386d020104ee passed GitHub Actions run 52373095186 / job 161994107649: all local regression, restricted disposable PostgreSQL integration and real Chromium gates (including new overview acceptance) completed successfully.
+
+Added the CI-only `purchasing_v2.load_preview_purchase_order` read rehearsal, guarded to an explicitly supplied idle loopback disposable PostgreSQL connection, with no deployment/route/grant activation. It owns a repeatable-read read-only transaction; reuses existing active account/store/session validation and compares fresh identity/role/store before any private detail; reads only an authorized header and all associated source records without truncation. Staff SELECT omits cost columns; receipt source joins preserve duplicate/wrong-kind/wrong-listing ledger references for fail-closed reconciliation. The pure projector continues to derive header state and manager exact centavos from verified lines. Missing or foreign header, changed/revoked session or inconsistent records fail closed without v1 fallback. Existing single-line screens, writes and BI remain unchanged. No live production data, schema, credentials or privileges changed.
+
+Local evidence: 27 purchasing tests (21 existing + 5 attached-schema SQLite source-query regression cases + 1 CI/environment and identity guard case) passed; full local regression 82 executed Python tests passed (135 discovered, 53 opt-in skips), including unchanged 309 Node cases through the frontend gate. Python compile passed. The expanded real PostgreSQL test exercises actual manager and synthetic staff sessions, four mapped legacy states, scope/role/assignment/revocation/expiry, unexpected receipt references, connection guards and runtime permission denial. PostgreSQL driver/server unavailable locally; CI must execute the new transaction-specific tests. Grouped multi-line query logic was locally tested with synthetic SQLite data; real grouped fixture projection remains separately tested, not a runtime workflow.
+
+Next: verify paired CI; rehearse transactional multi-line draft and all-line approval semantics with disposable data and no expanded grants; define migration/cutover and workflow idempotency before runtime API/UI. The one-shot grouping is not synchronized with later v1 purchases. Multi-line writes/UI, draft editing, lot/expiry allocation policies, restricted Supabase staging, representative UAT, visual/design acceptance, performance/continuity, hardening and release remain open.
+
 ## Release gates (all must pass)
 
 | Gate | Pass condition | Evidence at this increment |

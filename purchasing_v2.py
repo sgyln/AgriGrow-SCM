@@ -1,12 +1,10 @@
 """Pre-activation v2 purchase-order read projection.
 
-Consumes complete, consistently read, already-authorized database records. This
-module never opens a connection, checks a session, writes, or exposes an API.
-The future loader MUST revalidate the active store/session and role inside its
-transaction, fetch the selected header and all associations and related records
-without truncation, and supply only the receipt-linked movement rows (including
-all rows bearing any of the receipt source references). No runtime use of the
-disposable preview schema is authorized here.
+The pure projection consumes complete, consistently read, already-authorized
+database records. The isolated CI loader below rehearses the consistent read
+and session check using an explicitly supplied disposable PostgreSQL connection.
+Neither opens a connection, writes, changes privileges, or exposes an API.
+No runtime use of the disposable preview schema is authorized here.
 """
 import datetime as dt
 import re
@@ -239,3 +237,112 @@ def project_purchase_order(*, role, store_id, header_id, header, supplier,
     if role == "manager":
         result["ordered_cost"] = ordered_cost
     return result
+
+
+def _load_purchase_snapshot(cur, role, store_id, header_id):
+    """Read all associations of a selected scoped header and project them.
+
+    Private query helper: caller must already have revalidated authorization
+    in the same consistent transaction. Fetch association rows independently
+    of their denormalized scope so inconsistent records cannot be hidden by
+    filtering. No arbitrary caller input becomes SQL text.
+    """
+    _check(role in ("manager", "staff"))
+    store_id, header_id = _int(store_id), _int(header_id)
+    header = cur.execute(
+        """SELECT id, store_id, supplier_id, eta, created, legacy_po_id
+           FROM agrigrow.po_headers_v2 WHERE id=%s AND store_id=%s""",
+        (header_id, store_id)).fetchone()
+    _check(header is not None)
+    supplier = cur.execute(
+        """SELECT id, store_id, name FROM agrigrow.suppliers
+           WHERE id=%s AND store_id=%s""",
+        (header["supplier_id"], store_id)).fetchone()
+    memberships = cur.execute(
+        """SELECT header_id, po_id, store_id, supplier_id, listing_id, line_no
+           FROM agrigrow.po_header_lines_v2 WHERE header_id=%s""",
+        (header_id,)).fetchall()
+    # Fixed role-specific select list. Staff never fetches financial fields.
+    cost = ", p.cost" if role == "manager" else ""
+    lines = cur.execute(
+        """SELECT p.id, p.store_id, p.supplier_id, p.listing_id, p.qty,
+                  p.received, p.status, p.eta, p.created""" + cost + """
+           FROM agrigrow.pos p JOIN agrigrow.po_header_lines_v2 l ON l.po_id=p.id
+           WHERE l.header_id=%s""", (header_id,)).fetchall()
+    listings = cur.execute(
+        """SELECT p.id, p.store_id, p.sku, p.name, p.unit
+           FROM agrigrow.listings p JOIN agrigrow.po_header_lines_v2 l
+             ON l.listing_id=p.id WHERE l.header_id=%s""",
+        (header_id,)).fetchall()
+    receipts = cur.execute(
+        """SELECT r.id, r.po_id, r.accepted, r.rejected, r.lot, r.expiry, r.reason, r.created
+           FROM agrigrow.receipts r JOIN agrigrow.po_header_lines_v2 l
+             ON l.po_id=r.po_id WHERE l.header_id=%s""",
+        (header_id,)).fetchall()
+    movements = cur.execute(
+        """SELECT m.id, m.listing_id, m.delta, m.kind, m.source, m.created
+           FROM agrigrow.movements m JOIN agrigrow.receipts r
+             ON m.source='REC-' || CAST(r.id AS text)
+           JOIN agrigrow.po_header_lines_v2 l ON l.po_id=r.po_id
+           WHERE l.header_id=%s""",
+        (header_id,)).fetchall()
+    return project_purchase_order(
+        role=role, store_id=store_id, header_id=header_id, header=header,
+        supplier=supplier, memberships=memberships, lines=lines,
+        listings=listings, receipts=receipts, movements=movements)
+
+
+def load_preview_purchase_order(conn, *, session_digest, user_id, role, store_id, header_id):
+    """Owner-only disposable CI rehearsal; not an application/API entry point.
+
+    Uses an existing explicitly supplied idle, autocommit PostgreSQL connection.
+    Owns a repeatable-read, read-only transaction including the fresh session
+    check. Does not connect, write, grant permissions or fall back to v1.
+    """
+    import os
+    _check(os.environ.get("AGRIGROW_ENV") == "ci" and not os.environ.get("VERCEL"))
+    _check(type(role) is str and role in ("manager", "staff"))
+    _int(user_id)
+    _int(store_id)
+    _int(header_id)
+    _check(type(session_digest) is str and
+           re.fullmatch(r"[a-f0-9]{64}", session_digest) is not None)
+
+    import psycopg
+    from psycopg.pq import TransactionStatus
+    from psycopg.rows import dict_row
+    from fastapi import HTTPException
+    from app import session_user
+
+    _check(isinstance(conn, psycopg.Connection) and conn.autocommit and
+           not conn.closed and conn.info.host in ("127.0.0.1", "localhost") and
+           conn.info.hostaddr in ("127.0.0.1", "::1") and
+           conn.info.dbname == "agrigrow_ci" and
+           conn.info.transaction_status == TransactionStatus.IDLE)
+
+    class SessionCursor:
+        # Reuse the application's existing session validation in this same
+        # transaction, including active store, account and expiry checks.
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def execute(self, sql, args=()):
+            return self.cursor.execute(sql.replace("?", "%s"), args)
+
+    try:
+        with conn.transaction():
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                cur.execute("SET LOCAL search_path TO agrigrow, pg_catalog, pg_temp")
+                cur.execute("SET LOCAL statement_timeout TO '15s'")
+                # Verify the actual database; PostgreSQL in a CI service
+                # container may report a non-loopback *server* address.
+                scope = cur.execute("SELECT current_database() AS db").fetchone()
+                _check(scope["db"] == "agrigrow_ci")
+                current = session_user(SessionCursor(cur), session_digest)
+                _check((current["id"], current["role"], current["store_id"]) ==
+                       (user_id, role, store_id))
+                return _load_purchase_snapshot(cur, role, store_id, header_id)
+    except (psycopg.Error, HTTPException):
+        # Do not expose driver details, tokens, record data or role differences.
+        raise ProjectionError("Purchase order snapshot unavailable or inconsistent") from None
