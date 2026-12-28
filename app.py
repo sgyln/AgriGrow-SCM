@@ -311,6 +311,36 @@ def inventory(u=Depends(auth)):
 def ledger(id:int,u=Depends(auth)):
     with authorized_db(u) as c:
         listing(c,id,store(u)); return rows(c,"SELECT * FROM movements WHERE listing_id=? ORDER BY id DESC",(id,))
+# Historical receipt metadata only, never a batch balance or allocation.
+# The listing and every joined purchase order are scoped to the current store.
+@app.get("/api/v1/inventory/{id}/receipt-lots")
+def receipt_lots(id:int,request:Request,u=Depends(auth)):
+    require(u,"manager","staff")
+    params=request.query_params
+    if any(k not in ("limit","before_id","expiry_through") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid receipt history filters")
+    limit=audit_positive(params.get("limit","25"),"page size",50)
+    before=audit_positive(params["before_id"],"cursor") if "before_id" in params else None
+    expiry=params.get("expiry_through","")
+    if "expiry_through" in params:
+        try: parse_date(expiry)
+        except ValueError: fail(422,"Invalid expiry date")
+    with authorized_db(u) as c:
+        sid=store(u)
+        listing(c,id,sid)
+        terms=["p.store_id=?","p.listing_id=?"]
+        values=[sid,id]
+        if before is not None:
+            terms.append("r.id<?"); values.append(before)
+        if expiry:
+            terms.append("r.expiry<>'' AND r.expiry<=?"); values.append(expiry)
+        matches=rows(c,f"""SELECT r.id,r.po_id,p.store_id,p.listing_id,r.accepted,r.rejected,
+            r.lot,r.expiry,r.created FROM receipts r JOIN pos p ON p.id=r.po_id
+            WHERE {' AND '.join(terms)} ORDER BY r.id DESC LIMIT ?""",tuple(values)+(limit+1,))
+        items=matches[:limit]
+        return {"store_id":sid,"listing_id":id,"expiry_through":expiry,"before_id":before,
+                "limit":limit,"items":items,"next_before_id":items[-1]["id"] if len(matches)>limit else None}
+
 @app.post("/api/v1/listings")
 def create_listing(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"manager"); sid=store(u)
