@@ -667,6 +667,15 @@ def farmer_order_history(request:Request,u=Depends(auth)):
         return {"farmer_id":u["id"],"total":counts["All"],"counts":counts,"count":count,"page":page,
                 "page_size":ORDER_HISTORY_PAGE_SIZE,"filters":f,"items":[order(c,x["id"],u) for x in ids]}
 
+# Keep the static /orders/history route above the selected-record route.
+@app.get("/api/v1/orders/{id}")
+def order_detail(id:str,request:Request,u=Depends(auth)):
+    require(u,"farmer","manager","staff")
+    if request.query_params: fail(422,"Invalid order detail query")
+    oid=audit_positive(id,"order ID",2_147_483_647)
+    with authorized_db(u) as c:
+        return order(c,oid,u)
+
 @app.post("/api/v1/orders")
 def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"farmer")
