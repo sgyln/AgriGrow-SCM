@@ -306,11 +306,64 @@ function procurementDetailUnavailable(){
  return title("Purchase order unavailable","The selected purchase order could not be verified.",btn("Back to purchase orders","nav:Purchase orders","secondary"))+
   '<section class="card fields"><div class="procurement-detail-error error" role="alert"><strong>Purchase order unavailable</strong><p>The current purchase order or receipt history could not be loaded or verified. Retry before taking any action.</p></div><div class="actions">'+btn("Retry detail","po-detail-refresh","secondary")+'</div></section>';
 }
+// A receipt's accepted units must correspond to its exact immutable movement
+// reference. Verify both existing scoped read APIs; never infer stock posting
+// from the PO status or a visually similar movement on the same listing.
+const procurementReceiptFields=["id","accepted","rejected","lot","expiry","reason","created"];
+function procurementReceiptEvidenceCurrent(r){
+ return !!r&&state===r.captured&&state.procurementReceiptEvidence===r&&user===r.actor&&user?.id===r.actorId&&
+  user.role===r.role&&user.store_id===r.storeId&&token===r.session&&procurementAllowed()&&page==="Purchase order detail"&&
+  renderId===r.version&&procurementId()===r.poId&&state.procurementRecordVersion===r.version&&state.procurementRecord===r.record&&
+  procurementValidDetail(r.record,r.poId)&&r.record.history_reconciled&&procurementPOIdentity(r.record,r.before)&&
+  r.record.receipt_history.some(x=>procurementReceiptFields.every(k=>x[k]===r.receipt[k]))&&r.panel===document.querySelector("#procurementReceiptEvidence");
+}
+function procurementReceiptEvidenceMarkup(r,status,movement=null){
+ const ref=procurementRef(r.receipt.id),close=btn("Close stock evidence","po-receipt-evidence-close","secondary");
+ const head='<div class="sectionhead"><h3>Stock posting · '+e(ref)+'</h3>'+close+'</div>';
+ if(status==="loading")return head+'<p role="status">Checking current receipt history and stock movements…</p>';
+ if(status==="unavailable")return head+'<p role="alert">Stock posting could not be verified. The receipt and movement evidence may be unavailable or inconsistent. Refresh the purchase order or check again.</p>'+btn("Check again","po-receipt-evidence:"+r.receipt.id,"secondary");
+ const posted=movement!==null;
+ return head+'<p role="status">'+(posted?"Verified matching stock movement":"Verified no movement with this receipt reference in the current listing ledger")+'</p>'+
+  '<dl class="procurement-facts"><div><dt>Accepted units</dt><dd>'+fmt(r.receipt.accepted)+'</dd></div><div><dt>Rejected units</dt><dd>'+fmt(r.receipt.rejected)+'</dd></div><div><dt>Stock movement</dt><dd>'+(posted?"+"+fmt(movement.delta):"None (rejection-only receipt)")+'</dd></div><div><dt>Movement reference</dt><dd>'+(posted?"#"+e(movement.id):"Not applicable")+'</dd></div>'+
+  (posted?'<div><dt>Source</dt><dd>'+e(movement.source)+'</dd></div><div><dt>Movement posted (PHT)</dt><dd>'+e(mgTime(movement.created))+'</dd></div>':"")+'</dl><p class="muted">This read-only check verifies the recorded receipt reference and accepted stock movement in the selected listing ledger; it does not establish a current lot balance or physical stock count.</p>';
+}
+async function procurementCheckReceiptEvidence(receiptId){
+ const p=state.procurementRecord,panel=document.querySelector("#procurementReceiptEvidence"),receipt=Array.isArray(p?.receipt_history)?p.receipt_history.find(x=>x?.id===receiptId):null;
+ if(page!=="Purchase order detail"||state.procurementRecordVersion!==renderId||!procurementAllowed()||
+  !procurementValidDetail(p,procurementId())||!p.history_reconciled||!receipt||!panel)throw Error("Open a verified recorded receipt first.");
+ const existing=state.procurementReceiptEvidence;
+ if(existing?.inFlight&&existing.receipt.id===receiptId&&procurementReceiptEvidenceCurrent(existing))return;
+ const r={captured:state,actor:user,actorId:user.id,role:user.role,storeId:user.store_id,session:token,version:renderId,
+  poId:p.id,record:p,before:Object.freeze({...p}),receipt:Object.freeze({...receipt}),panel,inFlight:true};
+ state.procurementReceiptEvidence=r;
+ panel.hidden=false;panel.innerHTML=procurementReceiptEvidenceMarkup(r,"loading");panel.focus();
+ let movement=null,status="unavailable";
+ const current=()=>procurementReceiptEvidenceCurrent(r);
+ try{
+  const fresh=await api("/purchase-orders/"+r.poId);
+  if(!current())return;
+  const row=fresh?.receipt_history?.find?.(x=>x?.id===receiptId);
+  if(procurementValidDetail(fresh,r.poId)&&fresh.history_reconciled&&procurementPOIdentity(fresh,r.before)&&
+   row&&procurementReceiptFields.every(k=>row[k]===r.receipt[k])){
+   const ledger=await api("/inventory/"+fresh.listing_id+"/movements");
+   if(!current())return;
+   if(mgMovementLedgerValid(ledger,fresh.listing_id)){
+    const matches=ledger.filter(x=>x.source===procurementRef(receiptId));
+    if(r.receipt.accepted===0&&matches.length===0)status="verified";
+    else if(r.receipt.accepted>0&&matches.length===1&&matches[0].kind==="Receipt"&&matches[0].delta===r.receipt.accepted&&matches[0].reason===r.receipt.reason){
+     movement=matches[0];status="verified";
+    }
+   }
+  }
+ }catch{/* show only the bounded recovery state, not upstream details */}
+ if(!current())return;
+ r.inFlight=false;panel.innerHTML=procurementReceiptEvidenceMarkup(r,status,movement);
+}
 function procurementDetailContent(p){
- const id=p.id,reconciled=p.history_reconciled;
+ const id=p.id,reconciled=p.history_reconciled,checkStock=page==="Purchase order detail"&&reconciled;
  return title(poRef(id),"Purchase order details and receipt history.",`<div class="actions">${btn("Refresh detail","po-detail-refresh","secondary")}${btn("Back to purchase orders","nav:Purchase orders","secondary")}</div>`)+
   `<div class="procurement-layout">${procurementSummary(p)}<aside class="card fields"><h2>Next steps</h2><p class="muted">${!reconciled?"Review the recorded history before taking any action.":p.status==="Draft"?"Approve this purchase order before goods can be received.":p.status==="Received"?"All ordered units have been accepted.":"Accepted goods increase on-hand stock. Rejected goods remain outstanding."}</p>${procurementApprovalNotice(p)}${procurementReceiptNotice(p)}${!reconciled?'<div class="banner" role="alert">Receipt history does not reconcile with accepted units. Contact your manager before approving or entering receipts. Any pending receipt is retained until the history can be verified.</div>':""}<div class="actions">${reconciled?poActions(p):""}${page==="Purchase order detail"&&procurementDocumentEligible(p,id)?btn("View purchase order document","po-document:"+id,"secondary"):""}${btn("View stock ledger","ledger:"+p.listing_id,"secondary")}</div></aside></div>
-  <section class="card fields procurement-history"><div class="sectionhead"><div><h2>Goods receipts</h2><p>Posted records from the purchase order.</p></div><div class="actions">${pill(reconciled?"Reconciled":"Unreconciled")}<span class="pill">${fmt(p.receipt_history.length)} receipts</span></div></div>${p.receipt_history.length?table(["Receipt","Posted (PHT)","Accepted","Rejected","Lot","Expiry","Notes"],p.receipt_history.map(r=>[e(procurementRef(r.id)),e(mgTime(r.created)),fmt(r.accepted),fmt(r.rejected),e(r.lot||"—"),e(r.expiry||"—"),e(r.reason||"—")])):'<div class="empty">No recorded receipts.</div>'}<p class="muted">Lot and expiry are recorded metadata; lot-level stock balances and allocation are not available.</p></section>`;
+  <section class="card fields procurement-history"><div class="sectionhead"><div><h2>Goods receipts</h2><p>Posted records from the purchase order.</p></div><div class="actions">${pill(reconciled?"Reconciled":"Unreconciled")}<span class="pill">${fmt(p.receipt_history.length)} receipts</span></div></div>${checkStock&&p.receipt_history.length?'<div id="procurementReceiptEvidence" class="fields procurement-receipt-evidence" tabindex="-1" role="region" aria-label="Selected receipt stock evidence" hidden></div>':""}${p.receipt_history.length?table(["Receipt","Posted (PHT)","Accepted","Rejected","Lot","Expiry","Notes",...(checkStock?["Stock posting"]:[])],p.receipt_history.map(r=>[e(procurementRef(r.id)),e(mgTime(r.created)),fmt(r.accepted),fmt(r.rejected),e(r.lot||"—"),e(r.expiry||"—"),e(r.reason||"—"),...(checkStock?[btn("Verify stock posting","po-receipt-evidence:"+r.id,"secondary","Verify stock posting for "+procurementRef(r.id))]:[])])):'<div class="empty">No recorded receipts.</div>'}<p class="muted">Lot and expiry are recorded metadata; lot-level stock balances and allocation are not available.</p></section>`;
 }
 const procurementMetric=(label,count,note,filter,tone="")=>`<button type="button" class="card mg-stat procurement-shortcut ${tone}" data-act="po-list-filter:${e(filter)}" data-po-filter="${e(filter)}" aria-pressed="false"><span>${e(label)}</span><strong>${fmt(count)}</strong><small>${e(note)}</small></button>`;
 function procurementOverview(rows,today){
@@ -338,7 +391,7 @@ async function procurementScreen(){
  if(!procurementAllowed())throw Error("Purchasing is unavailable for this role.");
  // Clear out-of-scope locks before building row actions, including staff views.
  for(const id of new Set([...Object.keys(state.procurementApprovalNotices||{}),...Object.keys(state.procurementApprovals||{})]))procurementApprovalPending(id);
- state.procurementRecord=null;state.procurementDocument=null;
+ state.procurementRecord=null;state.procurementDocument=null;state.procurementReceiptEvidence=null;
  const captured=state, requestedUser=user, requestedPage=page, requestedRender=renderId;
  const requestedSession=token,requestedActor=user.id,requestedStore=user.store_id;
  const current=()=>procurementSameSession(captured,requestedUser)&&page===requestedPage&&renderId===requestedRender;
@@ -422,6 +475,13 @@ async function procurementScreen(){
 async function procurementAction(op,val){
  if(!procurementAllowed())return false;
  const id=Number(val);
+ if(op==="po-receipt-evidence"){await procurementCheckReceiptEvidence(id);return true;}
+ if(op==="po-receipt-evidence-close"){
+  const r=state.procurementReceiptEvidence;
+  if(!procurementReceiptEvidenceCurrent(r))throw Error("Open a verified recorded receipt first.");
+  state.procurementReceiptEvidence=null;r.panel.innerHTML="";r.panel.hidden=true;
+  document.querySelector('[data-act="po-receipt-evidence:'+r.receipt.id+'"]')?.focus();return true;
+ }
  if(op==="po-detail-refresh"){if(!["Purchase order detail","Purchase order approval","Goods receipt","Receipt confirmation"].includes(page)||!Number.isSafeInteger(procurementId())||procurementId()<=0)throw Error("Open a purchase order to refresh.");await render(true);return true;}
  if(op==="po-document"){
   if(page!=="Purchase order detail"||procurementId()!==id||state.procurementRecordVersion!==renderId||
