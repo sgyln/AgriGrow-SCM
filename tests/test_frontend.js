@@ -8445,3 +8445,104 @@ test("supplier receipt ignores concurrent duplicate checks and responses from st
  assert.ok(!supplierPending(h));assert.ok(!h.storage.has("agri_pending_supplier_create"));
  assert.equal(supplierWrites(h).length,1);
 });
+
+const receiptEvidencePanel=h=>h.run('document.querySelector("#procurementReceiptEvidence").innerHTML');
+const receiptEvidenceLedger=h=>h.requests.filter(r=>r.endpoint==="/inventory/101/movements");
+const receiptMovement={id:88,listing_id:101,created:date,kind:"Receipt",delta:2,source:"REC-601",actor:"QA receiver",reason:"QA reason"};
+test("manager and staff verify exact receipt posting using fresh scoped PO and ledger reads only",async()=>{
+ for(const role of ["manager","staff"]){
+  const h=await harness(role);
+  const markup=await h.action("po:401");
+  assert.match(markup,/Verify stock posting for REC-601/);
+  assert.equal(receiptEvidenceLedger(h).length,0);
+  h.fixture.ledgerMovements=[receiptMovement,{...receiptMovement,id:87,source:"REC-600",delta:2,reason:"Unrelated receipt"}];
+  const start=h.requests.length;
+  await h.action("po-receipt-evidence:601");
+  const evidence=receiptEvidencePanel(h);
+  assert.match(evidence,/Verified matching stock movement/);
+  assert.match(evidence,/Movement reference<\/dt><dd>#88/);
+  assert.match(evidence,/Stock movement<\/dt><dd>\+2/);
+  assert.match(evidence,/Accepted units<\/dt><dd>2/);
+  assert.match(evidence,/Rejected units<\/dt><dd>1/);
+  assert.doesNotMatch(evidence,/REC-600|Unrelated receipt|Unit cost|Ordered cost|lot balance.*verified/);
+  const reads=h.requests.slice(start);
+  assert.deepEqual(reads.map(r=>[r.endpoint,r.method,r.query]),[["/purchase-orders/401","GET",{}],["/inventory/101/movements","GET",{}]]);
+  await h.action("po-receipt-evidence-close");
+  assert.equal(receiptEvidencePanel(h),"");
+  assert.equal(h.run('document.querySelector("#procurementReceiptEvidence").hidden'),true);
+  await assert.rejects(h.action("po-receipt-evidence:600"),/Open a verified recorded receipt/);
+  assert.equal(receiptEvidenceLedger(h).length,1);
+ }
+ for(const role of ["farmer","admin"]){
+  const h=await harness(role);
+  try{await h.action("po-receipt-evidence:601");}catch{}
+  assert.equal(receiptEvidenceLedger(h).length,0);
+ }
+});
+test("posting evidence refuses missing, duplicate, foreign, wrong-kind, wrong-quantity or mismatched receipt data",async()=>{
+ const h=await harness("manager");
+ await h.action("po:401");
+ for(const rows of [[],[{...receiptMovement,delta:3}],[{...receiptMovement,kind:"Adjustment"}],
+  [{...receiptMovement,listing_id:102}],[{...receiptMovement,reason:"wrong reason"}],
+  [receiptMovement,{...receiptMovement,id:87}],[{...receiptMovement,source:"REC-600"}],
+  [{...receiptMovement,created:"invalid"}],null]){
+  h.fixture.ledgerMovements=rows;
+  await h.action("po-receipt-evidence:601");
+  assert.match(receiptEvidencePanel(h),/Stock posting could not be verified/);
+  assert.doesNotMatch(receiptEvidencePanel(h),/Verified matching stock movement|#88/);
+ }
+ h.fixture.ledgerFailure=true;
+ await h.action("po-receipt-evidence:601");
+ assert.match(receiptEvidencePanel(h),/Stock posting could not be verified/);
+ h.fixture.ledgerFailure=false;
+ h.fixture.ledgerMovements=[receiptMovement];
+ const before=receiptEvidenceLedger(h).length;
+ h.fixture.poDetails={401:{...po,receipt_history:[{...po.receipt_history[0],lot:"Changed metadata"}]}};
+ await h.action("po-receipt-evidence:601");
+ assert.equal(receiptEvidenceLedger(h).length,before);
+ assert.match(receiptEvidencePanel(h),/Stock posting could not be verified/);
+ h.fixture.poDetails={401:{...po,store_id:2}};
+ await h.action("po-receipt-evidence:601");
+ assert.equal(receiptEvidenceLedger(h).length,before);
+ assert.match(receiptEvidencePanel(h),/Stock posting could not be verified/);
+ h.fixture.poDetails={401:po};await h.action("po-receipt-evidence:601");
+ assert.match(receiptEvidencePanel(h),/Verified matching stock movement/);
+ h.fixture.poDetails={401:{...po,received:1,outstanding:4,history_reconciled:false}};
+ assert.doesNotMatch(await h.action("po:401"),/Verify stock posting for REC/);
+ await assert.rejects(h.action("po-receipt-evidence:601"),/Open a verified recorded receipt/);
+});
+test("rejection-only receipt confirms no matching listing movement but does not infer lot balances",async()=>{
+ const h=await harness("staff");
+ h.fixture.poDetails={401:poDetailFixture("staff",{received:0,outstanding:5,receipt_history:[{...po.receipt_history[0],accepted:0,rejected:1}]})};
+ await h.action("po:401");h.fixture.ledgerMovements=[{...receiptMovement,source:"REC-600"}];
+ await h.action("po-receipt-evidence:601");
+ assert.match(receiptEvidencePanel(h),/Verified no movement with this receipt reference in the current listing ledger/);
+ assert.match(receiptEvidencePanel(h),/None \(rejection-only receipt\)/);
+ assert.match(receiptEvidencePanel(h),/does not establish a current lot balance/);
+ h.fixture.ledgerMovements=[receiptMovement];
+ await h.action("po-receipt-evidence:601");
+ assert.match(receiptEvidencePanel(h),/Stock posting could not be verified/);
+ assert.doesNotMatch(receiptEvidencePanel(h),/Verified no movement/);
+});
+test("receipt posting check is duplicate-safe and obsolete PO, close and session responses cannot render evidence",async()=>{
+ for(const change of [h=>h.action("po-receipt-evidence-close"),h=>h.action("po:402"),h=>h.run('token="replacement-session"')]){
+  const h=await harness("manager");await h.action("po:401");h.fixture.ledgerMovements=[receiptMovement];h.fixture.holdLedger=true;
+  const flight=h.action("po-receipt-evidence:601");await new Promise(setImmediate);
+  await h.action("po-receipt-evidence:601");
+  assert.equal(receiptEvidenceLedger(h).length,1);
+  await change(h);const markup=receiptEvidencePanel(h);
+  h.fixture.releaseLedger();await flight;
+  assert.equal(receiptEvidencePanel(h),markup);assert.doesNotMatch(markup,/Verified matching stock movement/);
+ }
+ const h=await harness("manager");await h.action("po:401");h.fixture.holdPoDetail=true;
+ const delayed=h.action("po-receipt-evidence:601");await new Promise(setImmediate);await h.action("po:402");
+ h.fixture.releasePoDetail();await delayed;assert.equal(receiptEvidenceLedger(h).length,0);
+ const m=await harness("manager"),second={...po.receipt_history[0],id:602,accepted:1,rejected:0,lot:"Other"};
+ m.fixture.poDetails={401:{...po,received:3,outstanding:2,receipt_history:[second,...po.receipt_history]}};
+ await m.action("po:401");m.fixture.ledgerMovements=[receiptMovement];m.fixture.holdLedger=true;
+ const old=m.action("po-receipt-evidence:601");await new Promise(setImmediate);
+ m.fixture.ledgerMovements=[{...receiptMovement,id:89,source:"REC-602",delta:1},receiptMovement];
+ await m.action("po-receipt-evidence:602");
+ const latest=receiptEvidencePanel(m);assert.match(latest,/REC-602/);assert.match(latest,/#89/);
+ m.fixture.releaseLedger();await old;assert.equal(receiptEvidencePanel(m),latest);
+});

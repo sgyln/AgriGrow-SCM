@@ -4636,6 +4636,41 @@ class BrowserAcceptance(unittest.TestCase):
                           first_receipt["expiry"], first_receipt["reason"]),
                          (2, 1, "QA-LOT-ONE", "2027-06-30", "Damaged package"))
 
+        # Stock posting evidence is a read-only drill-through of the exact
+        # selected receipt, not a second receipt or a filtered balance guess.
+        ledger_path = f"/inventory/{listing_id}/movements"
+        actual_movement = next(row for row in get(staff, ledger_path)
+                               if row["source"] == f"REC-{first_id}")
+        evidence = staff.locator("#procurementReceiptEvidence")
+        self.expect(evidence).to_be_hidden()
+        ledger_pattern = "**/api/v1" + ledger_path
+        checks = []
+        def wrong_movement(route):
+            self.assertEqual(route.request.method, "GET")
+            response = route.fetch()
+            self.assertEqual(response.status, 200)
+            checks.append(route.request.url)
+            rows = response.json()
+            route.fulfill(response=response, json=[{**row, "delta": row["delta"] + 1}
+                                                   if row["source"] == f"REC-{first_id}" else row
+                                                   for row in rows])
+        staff.route(ledger_pattern, wrong_movement)
+        try:
+            staff.get_by_role("button", name=f"Verify stock posting for REC-{first_id}", exact=True).click()
+            self.expect(evidence).to_contain_text("Stock posting could not be verified")
+            self.expect(evidence).not_to_contain_text("Verified matching stock movement")
+            self.assertEqual(len(checks), 1)
+        finally:
+            staff.unroute(ledger_pattern, wrong_movement)
+        evidence.get_by_role("button", name="Check again", exact=True).click()
+        self.expect(evidence).to_contain_text("Verified matching stock movement")
+        self.expect(evidence).to_contain_text(f"#{actual_movement['id']}")
+        self.expect(evidence).to_contain_text("+2")
+        self.expect(evidence).not_to_contain_text("Unit cost")
+        self.no_page_overflow(staff)
+        evidence.get_by_role("button", name="Close stock evidence", exact=True).click()
+        self.expect(evidence).to_be_hidden()
+
         # Commit the real final receipt, but first substitute the previously
         # observed receipt ID in its response. Then replay the exact same
         # idempotent request and tamper only its first fresh GET's receipt
@@ -4741,6 +4776,35 @@ class BrowserAcceptance(unittest.TestCase):
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM idempotency WHERE operation=?", (f"receipt:{po_id}",),
             ).fetchone()[0], 2)
+
+        # Use the other already-approved PO for a genuine rejection-only
+        # receipt. Both accepted receipts above remain in the same listing
+        # ledger, so absence is checked by the exact receipt source, not by
+        # assuming an empty ledger or a zero current stock quantity.
+        rejected_po = po_ids[0]
+        open_po(staff, rejected_po)
+        staff.get_by_role("button", name="Receive", exact=True).click()
+        self.ready(staff, f"Receive goods · PO-{rejected_po:04d}")
+        staff.get_by_label("Accepted quantity").fill("0")
+        staff.get_by_label("Rejected quantity").fill("1")
+        staff.get_by_label("Rejection reason / notes").fill("Rejected delivery")
+        with staff.expect_response(lambda response: response.request.method == "POST" and
+                                   urlsplit(response.url).path == f"/api/v1/purchase-orders/{rejected_po}/receipts") as rejection:
+            staff.get_by_role("button", name="Post receipt", exact=True).click()
+        self.assertEqual(rejection.value.status, 200)
+        rejected_id = rejection.value.json()["receipt_id"]
+        self.ready(staff, "Goods receipt recorded")
+        open_po(manager, rejected_po)
+        manager.get_by_role("button", name=f"Verify stock posting for REC-{rejected_id}", exact=True).click()
+        evidence = manager.locator("#procurementReceiptEvidence")
+        self.expect(evidence).to_contain_text("Verified no movement with this receipt reference in the current listing ledger")
+        self.expect(evidence).to_contain_text("None (rejection-only receipt)")
+        self.no_page_overflow(manager)
+        with sqlite3.connect(self.fixture_db) as db:
+            self.assertEqual(db.execute("SELECT on_hand,reserved FROM listings WHERE id=?", (listing_id,)).fetchone(),
+                             (12, 0))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM movements WHERE listing_id=? AND source=?",
+                                        (listing_id, f"REC-{rejected_id}")).fetchone()[0], 0)
 
     def test_manager_supplier_maintenance_and_existing_purchase_order(self):
         manager = self.start_role("manager", 1024)
