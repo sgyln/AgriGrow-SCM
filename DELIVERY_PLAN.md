@@ -435,6 +435,19 @@ Local verification: all 307 Node tests passed (3 new S16 cases including 43-reco
 
 Next: verify paired CI, then address the remaining bounded functional gap (S01 task Overview reads and/or independently scoped PO workflow prerequisites), without broadening runtime permissions. Multi-line PO draft/write migration, lot/expiry allocation and business policy, Supabase restricted staging connection, representative UAT, hardening, performance/continuity and release readiness remain open.
 
+
+### 2026-12-29 — S01 bounded order task preview (FR-06–08, AT-06–08; store operational dashboard)
+
+Previous S16/S18 frontend head 30c43eb85c6413e47ce0b70315fc727737f858d2 passed GitHub Actions run 52362578772 / job 161958048318: 307 Node, 76 executed Python, disposable restricted PostgreSQL integration and all 51 real Chromium journeys. Its new store queue browser scenario passed.
+
+The manager and staff Overview independently request the first unfiltered GET /api/v1/orders/queue page (same store-scoped read contract used by S16, no caller-supplied tenant). No legacy unbounded GET /orders is used by any frontend read now. The pending task KPI and three phase counts use the server's global Submitted/Confirmed/Ready counts, not the returned ten records, BI report dates, or Orders screen filters. The operational panel shows at most five of those pending orders in task-priority order (Submitted, Confirmed, Ready; descending ID within status), replacing the previous all-status latest-reference sorting so the preview matches the dedicated queue. Exact centavo totals, independent payment state and selected detail navigation remain. No customer contact/address is displayed. The Overview read does not mutate the Orders screen's retained filters, page or selected tracking.
+
+Reused the strict S16 page validator for exact scope, filter echo, count/rank, page length and line reconciliation before rendering any action or count. Failed, malformed or foreign responses suppress order actions and show Unavailable rather than zero; valid empty pending sets show zero/no pending. Existing independent stock, procurement and report paths and manager/staff permissions are preserved. Existing render/session identity guards prevent obsolete asynchronous results; admin never requests private queue data. No schema, permissions, credentials, production or data changes.
+
+Local evidence: 309/309 Node tests passed (including 6 targeted S01 cases and 2 new global bounded/invalid envelope cases; synthetic 36 records with 30 pending, 10 malformed response classes, no fallback or retained state change). Full regression 76 executed Python passed (129 discovered, 53 opt-in skips); browser source compiled, independent QA reviewed scope, ordering, error and race guards. Added 52nd real Chromium journey with 15 own pending, 2 terminal and 1 foreign isolated records, manager/staff one-request preview, forged response rejection and refresh recovery; adapted previous S01 cases. Local Playwright Chromium executable missing, so paired GitHub CI must execute the new browser gate. No live Supabase verification is claimed.
+
+Next bounded requirement: S13–S15 multi-line purchase workflow prerequisites in isolated development/disposable data only; existing preview schema and pure projection are not runtime APIs. Review transactional cutover/read-loader and draft/receipt semantics without enabling unavailable UI or expanding runtime grants; preserve single-line procurement until approved migration. Lot/expiry allocation and policy, restricted staging connection, representative UAT, real-device/design acceptance, hardening, performance/continuity and release verification remain open.
+
 ## Release gates (all must pass)
 
 | Gate | Pass condition | Evidence at this increment |
