@@ -175,26 +175,6 @@ const orderUIMoney=price=>{
   const cents=BigInt(price);
   return "₱"+new Intl.NumberFormat("en-PH").format(cents/100n)+"."+String(cents%100n).padStart(2,"0");
 };
-function orderUIFiltered(orders, filters) {
-  const q = String(filters.q || "").trim().toLowerCase();
-  const visible=orders.filter(o => {
-    const subject = [
-      orderRef(o.id), o.id, o.store_id, orderUIStoreRole() ? o.farmer_id : "",
-      orderUIStoreRole() ? o.contact : "",
-      ...(o.lines || []).flatMap(l => [l.name, l.sku])
-    ].filter(x => x != null).join(" ").toLowerCase();
-    const day = orderUIDay(o.created);
-    return (!q || subject.includes(q)) &&
-      (!filters.status || filters.status === o.status) &&
-      (!filters.fulfillment || filters.fulfillment === o.fulfillment) &&
-      (!filters.payment || filters.payment === o.payment_status) &&
-      (!filters.from || (day && day >= filters.from)) &&
-      (!filters.to || (day && day <= filters.to));
-  });
-  // In a store queue active work precedes closed records. Farmers keep their
-  // own order history in the server's latest-first order.
-  return orderUIStoreRole()?visible.sort((a,b)=>orderUIStatuses.indexOf(a.status)-orderUIStatuses.indexOf(b.status)||b.id-a.id):visible;
-}
 function orderUIList(orders) {
   if (!orders.length) return '<div class="empty">No orders match your filters.</div>';
   const internal = orderUIStoreRole();
@@ -223,22 +203,25 @@ function orderUIStoreTable(orders) {
     ];
   }));
 }
-// F06 ordinary history uses bounded, farmer-scoped server pages. The
-// complete legacy order endpoint remains the independent detail/write proof.
+// F06/S16 use bounded, role-scoped server pages. Selected details and
+// post-write proof remain independent /orders/{id} reads.
 function orderUIHistoryFilters(filters){
-  return {status:filters.status||"All",search:String(filters.q||"").trim(),start:filters.from||"",end:filters.to||"",fulfillment:filters.fulfillment||"",payment:filters.payment||""};
+  return {status:filters.status||"All",search:orderUITrim(String(filters.q||"")),start:filters.from||"",end:filters.to||"",fulfillment:filters.fulfillment||"",payment:filters.payment||""};
 }
 function orderUIHistoryInvalid(filters){return !!(filters.from&&filters.to&&filters.from>filters.to);}
 function orderUIHistoryEndpoint(filters,requested){
   const args={...orderUIHistoryFilters(filters),page:requested};
-  return "/orders/history?"+Object.entries(args).map(([k,v])=>encodeURIComponent(k)+"="+encodeURIComponent(v)).join("&");
+  return (orderUIStoreRole()?"/orders/queue?":"/orders/history?")+Object.entries(args).map(([k,v])=>encodeURIComponent(k)+"="+encodeURIComponent(v)).join("&");
 }
-function orderUIHistoryValid(result,filters,requested){
+function orderUIHistoryValid(result,filters,requested){return orderUIPageValid(result,filters,requested,false);}
+function orderUIQueueValid(result,filters,requested){return orderUIPageValid(result,filters,requested,true);}
+function orderUIPageValid(result,filters,requested,store){
   const exact=(o,keys)=>!!o&&typeof o==="object"&&!Array.isArray(o)&&Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k));
   const count=n=>Number.isSafeInteger(n)&&n>=0;
   const expected=orderUIHistoryFilters(filters), statuses=["All",...orderUIStatuses];
-  if(user?.role!=="farmer"||!Number.isSafeInteger(requested)||requested<1||
-    !exact(result,["farmer_id","total","counts","count","page","page_size","filters","items"])||result.farmer_id!==user.id||
+  const scope=store?"store_id":"farmer_id", keys=[scope,"total","counts","count","page","page_size","filters","items",...(store?["delivery"]:[])];
+  if((store?!orderUIStoreRole():user?.role!=="farmer")||!Number.isSafeInteger(requested)||requested<1||
+    !exact(result,keys)||result[scope]!==user[store?"store_id":"id"]||
     !count(result.total)||!count(result.count)||result.count>result.total||result.page_size!==orderUIHistoryPageSize||
     !exact(result.counts,statuses)||!statuses.every(k=>count(result.counts[k]))||result.counts.All!==result.total||
     orderUIStatuses.reduce((n,k)=>n+BigInt(result.counts[k]),0n)!==BigInt(result.total)||
@@ -248,12 +231,39 @@ function orderUIHistoryValid(result,filters,requested){
   const pages=Math.max(1,Math.ceil(result.count/orderUIHistoryPageSize));
   if(result.page!==Math.min(requested,pages)||!orderUIValid(result.items)||
     result.items.length!==Math.min(orderUIHistoryPageSize,Math.max(0,result.count-(result.page-1)*orderUIHistoryPageSize)))return false;
+  if(store){
+    const d=result.delivery;
+    if(!exact(d,["ready","completed_today","day"])||!count(d.ready)||!count(d.completed_today)||
+      d.ready>result.counts.Ready||d.completed_today>result.counts.Completed||
+      typeof d.day!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(d.day)||
+      !Number.isFinite(Date.parse(d.day))||new Date(d.day).toISOString().slice(0,10)!==d.day||
+      !result.items.every(o=>orderUISelectedValid(o,o.id)))return false;
+    if(!expected.search&&!expected.start&&!expected.end&&!expected.fulfillment&&!expected.payment){
+      // For a pure status filter, the global status distribution determines
+      // the exact rank mix at this page offset.
+      const start=(result.page-1)*orderUIHistoryPageSize,end=start+result.items.length;
+      let cursor=0;
+      for(const status of orderUIStatuses){
+        const size=expected.status==="All"||expected.status===status?result.counts[status]:0;
+        const overlap=Math.max(0,Math.min(end,cursor+size)-Math.max(start,cursor));
+        if(result.items.filter(o=>o.status===status).length!==overlap)return false;
+        cursor+=size;
+      }
+    }
+    const observedReady=result.items.filter(o=>o.fulfillment==="Delivery"&&o.status==="Ready").length;
+    const observedCompleted=result.items.filter(o=>o.fulfillment==="Delivery"&&o.status==="Completed"&&orderUIDay(o.completed_at)===d.day).length;
+    // Counts must agree exactly when this page covers the entire store; on
+    // a partial/filtered page the observed subset is only a lower bound.
+    if(observedReady>d.ready||observedCompleted>d.completed_today||
+      (result.items.length===result.total&&(observedReady!==d.ready||observedCompleted!==d.completed_today)))return false;
+  }
   const q=expected.search.toLowerCase();
   return orderUIStatuses.every(k=>result.items.filter(o=>o.status===k).length<=result.counts[k])&&
     result.items.every((o,i)=>{
-      const fields=[orderRef(o.id),String(o.id),String(o.store_id),...o.lines.flatMap(l=>[l.name,l.sku])];
+      const fields=[orderRef(o.id),String(o.id),String(o.store_id),...(store?[String(o.farmer_id),o.contact??""]:[]),...o.lines.flatMap(l=>[l.name,l.sku])];
       const day=orderUIDay(o.created);
-      return (i===0||result.items[i-1].id>o.id)&&(!q||fields.some(v=>v.toLowerCase().includes(q)))&&
+      const prev=result.items[i-1],rank=store&&prev?orderUIStatuses.indexOf(o.status)-orderUIStatuses.indexOf(prev.status):0;
+      return (i===0||rank>0||(rank===0&&prev.id>o.id))&&(!q||fields.some(v=>v.toLowerCase().includes(q)))&&
         (expected.status==="All"||o.status===expected.status)&&(!expected.fulfillment||o.fulfillment===expected.fulfillment)&&
         (!expected.payment||o.payment_status===expected.payment)&&(!expected.start||day>=expected.start)&&(!expected.end||day<=expected.end);
     });
@@ -268,21 +278,22 @@ function orderUIHistoryResults(history,filters){
 }
 function orderUIHistoryPager(paging){
   if(paging.pages<=1)return "";
-  return `<nav class="ou-history-pager" aria-label="Order history pages"><button type="button" class="secondary" data-ou-page="previous" ${paging.number===1?"disabled":""}>Previous</button><span>Page ${paging.number} of ${paging.pages}</span><button type="button" class="secondary" data-ou-page="next" ${paging.number===paging.pages?"disabled":""}>Next</button></nav>`;
+  return `<nav class="ou-history-pager" aria-label="${orderUIStoreRole()?"Order queue pages":"Order history pages"}"><button type="button" class="secondary" data-ou-page="previous" ${paging.number===1?"disabled":""}>Previous</button><span>Page ${paging.number} of ${paging.pages}</span><button type="button" class="secondary" data-ou-page="next" ${paging.number===paging.pages?"disabled":""}>Next</button></nav>`;
 }
-function orderUIQueueResults(orders,filters){
-  const invalid=!!(filters.from&&filters.to&&filters.from>filters.to);
-  const visible=invalid?[]:orderUIFiltered(orders,filters);
-  const view=orderUIState(),store=orderUIStoreRole();
-  const selected=store?(visible.find(o=>o.id===view.trackingId)||visible[0]||null):null;
+function orderUIQueueResults(queue,filters){
+  const view=orderUIState(), invalid=orderUIHistoryInvalid(filters);
+  if(invalid||!queue){
+    view.trackingId=null;
+    return {visible:[],selected:null,invalid,paging:null,countLabel:invalid?"Invalid date range":"Order queue unavailable",
+      html:invalid?'<div class="empty">Enter a valid date range to display orders.</div>':
+        '<div class="empty">Order queue unavailable. <button type="button" class="secondary" data-ou-history-retry>Retry</button></div>'};
+  }
+  const {page:number,count,total,items:visible}=queue,offset=(number-1)*orderUIHistoryPageSize;
+  const paging={number,pages:Math.max(1,Math.ceil(count/orderUIHistoryPageSize)),start:count?offset+1:0,end:offset+visible.length,rows:visible};
+  const selected=visible.find(o=>o.id===view.trackingId)||visible[0]||null;
   view.trackingId=selected?.id??null;
-  const paging=null;
-  const countLabel=invalid?"Invalid date range":fmt(visible.length)+" of "+fmt(orders.length)+" orders";
-  return {visible,selected,invalid,paging,countLabel,
-    html:invalid?'<div class="empty">Enter a valid date range to display orders.</div>':
-      !orders.length?'<div class="empty">No orders yet.</div>':
-      !visible.length?'<div class="empty">No orders match your filters.</div>':
-      store?orderUIStoreTable(visible):orderUIList(visible)};
+  return {visible,selected,invalid:false,paging,countLabel:count?"Showing "+fmt(paging.start)+"–"+fmt(paging.end)+" of "+fmt(count)+" matching orders · "+fmt(total)+" total":fmt(count)+" of "+fmt(total)+" orders",
+    html:!total?'<div class="empty">No orders yet.</div>':!count?'<div class="empty">No orders match your filters.</div>':orderUIStoreTable(visible)+orderUIHistoryPager(paging)};
 }
 function orderUITracking(o){
   if(!o)return '<h2>Order tracking</h2><div class="empty">No order selected.</div>';
@@ -296,14 +307,13 @@ function orderUITracking(o){
 }
 // Delivery management in the current release is the manual order handover
 // workflow, not a separate dispatch, carrier, or proof-of-delivery service.
-function orderUIDeliverySummary(orders,filters,now=new Date()){
+function orderUIDeliverySummary(queue,filters){
   if(!orderUIStoreRole()||filters.fulfillment!=="Delivery")return "";
-  const deliveries=orders.filter(o=>o.fulfillment==="Delivery");
-  const today=orderUIDay(now);
+  const delivery=queue?.delivery;
   const metrics=[
-    ["ready","Ready for handover",fmt(deliveries.filter(o=>o.status==="Ready").length),"Prepared; dispatch is not recorded"],
+    ["ready","Ready for handover",delivery?fmt(delivery.ready):"Unavailable","Prepared; dispatch is not recorded"],
     ["transit","Out for delivery","Unavailable","No dispatch or in-transit events"],
-    ["completed-today","Completed today",fmt(deliveries.filter(o=>o.status==="Completed"&&orderUIDay(o.completed_at)===today).length),"Recorded manual handovers (PHT)"],
+    ["completed-today","Completed today",delivery?fmt(delivery.completed_today):"Unavailable",delivery?"Recorded manual handovers · "+delivery.day+" (PHT)":"Recorded manual handovers (PHT)"],
     ["delayed","Delayed","Unavailable","No promised delivery time"]
   ];
   return `<div class="ou-delivery-heading"><h2>Manual delivery overview</h2><p class="muted">Store-wide delivery orders. Counts use recorded order status and handover time, not driver or customer confirmation.</p></div>
@@ -312,7 +322,7 @@ function orderUIDeliverySummary(orders,filters,now=new Date()){
     </div>
     <p class="muted ou-delivery-note">Dispatch records, delivery staff assignment, promised times, GPS tracking and proof of delivery are not available. Open an order to review its contact, address and permitted handover actions.</p>`;
 }
-function orderUIQueue(orders, filters, history=null) {
+function orderUIQueue(filters, history=null) {
   const store=orderUIStoreRole();
   const statuses=store?[
     ["Awaiting confirmation","Submitted","Submitted orders"],
@@ -323,9 +333,9 @@ function orderUIQueue(orders, filters, history=null) {
     ["All orders","",null],["Submitted","Submitted",null],["Confirmed","Confirmed",null],
     ["Ready for handover","Ready",null],["Completed","Completed",null],["Cancelled","Cancelled",null]
   ];
-  const result=store?orderUIQueueResults(orders,filters):orderUIHistoryResults(history,filters);
+  const result=store?orderUIQueueResults(history,filters):orderUIHistoryResults(history,filters);
   const summary=statuses.map(([label,status,note])=>{
-    const count=store?(status?orders.filter(o=>o.status===status).length:orders.length):history?.counts[status||"All"];
+    const count=history?.counts[status||"All"];
     const body=`<span>${e(label)}</span><strong>${count==null?"—":fmt(count)}</strong>${note?`<small>${e(note)}</small>`:""}`;
     return `<button type="button" class="card ou-count ou-shortcut" data-ou-status="${e(status)}" aria-pressed="${(filters.status||"")===status}">${body}</button>`;
   }).join("");
@@ -334,13 +344,13 @@ function orderUIQueue(orders, filters, history=null) {
     store?`<div class="actions ou-queue-actions"><button type="button" class="secondary" data-ou-delivery aria-pressed="${filters.fulfillment==="Delivery"}">Delivery orders</button>${btn("Refresh","reload","secondary")}</div>`:btn("Refresh","order-refresh","secondary")) +
     `<div class="ou-workspace">
       <section class="ou-counts ${store?"":"ou-history-counts"}" aria-label="Order status summary">${summary}</section>
-      ${store?`<section id="ou-delivery-summary" class="ou-delivery-summary" aria-label="Manual delivery overview" ${filters.fulfillment==="Delivery"?"":"hidden"}>${orderUIDeliverySummary(orders,filters)}</section>`:""}
+      ${store?`<section id="ou-delivery-summary" class="ou-delivery-summary" aria-label="Manual delivery overview" ${filters.fulfillment==="Delivery"?"":"hidden"}>${orderUIDeliverySummary(history,filters)}</section>`:""}
       <section class="card ou-filters">
         <h2>Find orders</h2>
-        ${store?"":'<p class="muted ou-history-filter-note">Status counts include all your orders. Date filters use Philippine time. Pages refresh from current records.</p>'}
+        <p class="muted ou-history-filter-note">Status counts include all ${store?"store orders":"your orders"}. Date filters use Philippine time. Pages refresh from current records.</p>
         <form id="ou-filters">
           <div class="ou-filter-grid">
-            ${field("Search orders","q","search",filters.q || "", (store?"":"maxlength=200 ")+"placeholder='Order reference or product'")}
+            ${field("Search orders","q","search",filters.q || "", "maxlength=200 placeholder='Order reference or product'")}
             ${select("Status","status",[["","All statuses"],...orderUIStatuses],filters.status || "")}
             ${select("Fulfillment","fulfillment",[["","All methods"],"Pickup","Delivery"],filters.fulfillment || "")}
             ${select("Payment","payment",[["","All payments"],"Paid","Unpaid"],filters.payment || "")}
@@ -522,22 +532,18 @@ async function orderScreen() {
   const view = orderUIState(), requestedPage = page, requestedUser = user;
   const requestedRender = typeof renderId === "number" ? renderId : null;
   state.orders = null;
-  if(requestedPage==="Orders"&&user.role==="farmer"){
+  if(requestedPage==="Orders"){
     view.history=null;
     const filters={...view.filters}, requested=Number.isSafeInteger(view.historyPage)&&view.historyPage>0?view.historyPage:1;
-    if(orderUIHistoryInvalid(filters)){state.orders=[];return orderUIQueue([],filters);}
-    const history=await api(orderUIHistoryEndpoint(filters,requested));
-    if(user!==requestedUser||page!==requestedPage||state.orderWorkspace!==view||(requestedRender!==null&&requestedRender!==renderId))return null;
-    if(!orderUIHistoryValid(history,filters,requested))throw Error("Order data unavailable. Refresh to load a valid scoped history page.");
+    const requestedState=state, requestedToken=token, store=orderUIStoreRole();
+    if(orderUIHistoryInvalid(filters)){state.orders=[];return orderUIQueue(filters);}
+    let history;
+    try{history=await api(orderUIHistoryEndpoint(filters,requested));}
+    catch(err){if(user===requestedUser&&token===requestedToken&&state===requestedState&&page===requestedPage&&state.orderWorkspace===view&&(requestedRender===null||requestedRender===renderId))view.trackingId=null;throw err;}
+    if(user!==requestedUser||token!==requestedToken||state!==requestedState||page!==requestedPage||state.orderWorkspace!==view||(requestedRender!==null&&requestedRender!==renderId))return null;
+    if(!(store?orderUIQueueValid:orderUIHistoryValid)(history,filters,requested)){view.trackingId=null;throw Error("Order data unavailable. Refresh to load a valid scoped "+(store?"queue":"history")+" page.");}
     view.history=history;view.historyPage=history.page;state.orders=history.items;
-    return orderUIQueue(history.items,filters,history);
-  }
-  if(requestedPage==="Orders"){
-    const orders=await api("/orders");
-    if(user!==requestedUser||page!==requestedPage||state.orderWorkspace!==view||
-      (requestedRender!==null&&requestedRender!==renderId))return null;
-    if(!orderUIValid(orders))throw Error("Order data unavailable. Refresh to load a valid scoped order snapshot.");
-    state.orders=orders;return orderUIQueue(orders,view.filters);
+    return orderUIQueue(filters,history);
   }
   const id=view.orderId,operation=view.action,lineId=view.lineId,requestedState=state;
   const current=()=>user===requestedUser&&state===requestedState&&page===requestedPage&&state.orderWorkspace===view&&
@@ -595,36 +601,45 @@ function orderBind() {
     const deliveryButton=document.querySelector("[data-ou-delivery]");
     const deliverySummary=document.querySelector("#ou-delivery-summary");
     const boundRender=renderId;
-    const boundUser=user,boundState=state;
-    const active=()=>user===boundUser&&state===boundState&&page==="Orders"&&state.orderWorkspace===view&&renderId===boundRender&&Array.isArray(state.orders);
+    const boundUser=user,boundState=state,boundToken=token,store=orderUIStoreRole();
+    const active=()=>user===boundUser&&token===boundToken&&state===boundState&&page==="Orders"&&state.orderWorkspace===view&&renderId===boundRender&&Array.isArray(state.orders);
     let historyFlight=0;
     const historySummary=history=>{
       for(const shortcut of shortcuts){
         const strong=shortcut.querySelector?.("strong");if(strong)strong.textContent=history?fmt(history.counts[shortcut.dataset.ouStatus||"All"]):"—";
       }
     };
+    const pageResult=(history,filters)=>store?orderUIQueueResults(history,filters):orderUIHistoryResults(history,filters);
+    const deliveryPaint=(history,filters)=>{
+      if(!store||!deliveryButton||!deliverySummary)return;
+      const enabled=filters.fulfillment==="Delivery";
+      deliveryButton.setAttribute("aria-pressed",String(enabled));deliverySummary.hidden=!enabled;
+      deliverySummary.innerHTML=enabled?orderUIDeliverySummary(history,filters):"";
+    };
     const historyPaint=result=>{
       filterForm.querySelector("#ou-filter-error").textContent=result.invalid?"Start date must not be after end date.":"";
       results.innerHTML=result.html;document.querySelector("#ou-results-count").textContent=result.countLabel;
+      if(store&&tracking)tracking.innerHTML=orderUITracking(result.selected);
     };
     async function loadHistory(requested,focus=false){
       if(!active())return;
       const flight=++historyFlight, filters={...view.filters};
       view.historyPage=requested;view.history=null;state.orders=[];
       const current=()=>active()&&historyFlight===flight;
-      if(orderUIHistoryInvalid(filters)){historyPaint(orderUIHistoryResults(null,filters));results.removeAttribute?.("aria-busy");return;}
+      if(store){historySummary(null);deliveryPaint(null,filters);if(tracking)tracking.innerHTML=orderUITracking(null);}
+      if(orderUIHistoryInvalid(filters)){historyPaint(pageResult(null,filters));results.removeAttribute?.("aria-busy");return;}
       results.setAttribute?.("aria-busy","true");results.innerHTML='<p class="muted" role="status">Loading orders…</p>';
       filterForm.querySelector("#ou-filter-error").textContent="";
       document.querySelector("#ou-results-count").textContent="Loading orders…";
       try{
         const history=await api(orderUIHistoryEndpoint(filters,requested));
         if(!current())return;
-        if(!orderUIHistoryValid(history,filters,requested))throw Error("Order data unavailable");
+        if(!(store?orderUIQueueValid:orderUIHistoryValid)(history,filters,requested))throw Error("Order data unavailable");
         view.history=history;view.historyPage=history.page;state.orders=history.items;
-        historySummary(history);historyPaint(orderUIHistoryResults(history,filters));
+        historySummary(history);deliveryPaint(history,filters);historyPaint(pageResult(history,filters));
       }catch{
         if(!current())return;
-        historySummary(null);historyPaint(orderUIHistoryResults(null,filters));
+        view.history=null;state.orders=[];historySummary(null);deliveryPaint(null,filters);historyPaint(pageResult(null,filters));
       }finally{
         if(current()){
           results.removeAttribute?.("aria-busy");
@@ -636,22 +651,8 @@ function orderBind() {
       if(!active())return;
       const filters=Object.fromEntries(new FormData(filterForm));
       view.filters=filters;view.historyPage=1;
-      if(user.role==="farmer"){
-        for(const shortcut of shortcuts)shortcut.setAttribute("aria-pressed",String(shortcut.dataset.ouStatus===(filters.status||"")));
-        return loadHistory(1);
-      }
-      const orders=state.orders, result=orderUIQueueResults(orders,filters);
-      filterForm.querySelector("#ou-filter-error").textContent=result.invalid?"Start date must not be after end date.":"";
-      results.innerHTML=result.html;
-      document.querySelector("#ou-results-count").textContent=result.countLabel;
-      if(tracking&&orderUIStoreRole())tracking.innerHTML=orderUITracking(result.selected);
-      if(deliveryButton&&deliverySummary&&orderUIStoreRole()){
-        const active=filters.fulfillment==="Delivery";
-        deliveryButton.setAttribute("aria-pressed",String(active));
-        deliverySummary.hidden=!active;
-        deliverySummary.innerHTML=active?orderUIDeliverySummary(orders,filters):"";
-      }
       for(const shortcut of shortcuts)shortcut.setAttribute("aria-pressed",String(shortcut.dataset.ouStatus===(filters.status||"")));
+      return loadHistory(1);
     }
     for(const shortcut of shortcuts)shortcut.addEventListener("click",()=>{
       const status=filterForm.elements.status;
@@ -661,23 +662,24 @@ function orderBind() {
     if(deliveryButton&&orderUIStoreRole())deliveryButton.addEventListener("click",()=>{
       const method=filterForm.elements.fulfillment;
       method.value=method.value==="Delivery"?"":"Delivery";
-      applyFilters();
+      return applyFilters();
     });
     results.addEventListener("click",event=>{
       if(!active())return;
-      if(user.role==="farmer"){
-        if(event.target.closest("[data-ou-history-retry]"))return loadHistory(view.historyPage,true);
-        const pager=event.target.closest("[data-ou-page]");
-        if(!pager||pager.disabled||!["previous","next"].includes(pager.dataset.ouPage)||!view.history)return;
-        const current=orderUIHistoryResults(view.history,view.filters);
+      if(event.target.closest("[data-ou-history-retry]"))return loadHistory(view.historyPage,true);
+      const pager=event.target.closest("[data-ou-page]");
+      if(pager){
+        if(pager.disabled||!["previous","next"].includes(pager.dataset.ouPage)||!view.history)return;
+        const current=pageResult(view.history,view.filters);
         if(!current.paging||current.invalid)return;
         const next=current.paging.number+(pager.dataset.ouPage==="next"?1:-1);
         if(next<1||next>current.paging.pages)return;
         return loadHistory(next,true);
       }
+      if(!store||!view.history)return;
       const trigger=event.target.closest("[data-ou-track]");
       if(!trigger||!tracking||!orderUIStoreRole())return;
-      const result=orderUIQueueResults(state.orders||[],view.filters);
+      const result=orderUIQueueResults(view.history,view.filters);
       const selected=result.visible.find(o=>o.id===Number(trigger.dataset.ouTrack));
       if(!selected)return;
       view.trackingId=selected.id;
