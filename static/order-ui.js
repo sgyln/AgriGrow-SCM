@@ -70,8 +70,8 @@ function orderUIDay(value) {
   }).formatToParts(d).map(p => [p.type, p.value]));
   return parts.year + "-" + parts.month + "-" + parts.day;
 }
-// The order endpoint is a complete role-scoped snapshot. Reject malformed or
-// foreign records before creating counts, previews or actionable order links.
+// Validate scoped order records before creating counts, previews or actionable
+// links. Queue/history and selected detail have separate response contracts.
 function orderUIValid(rows) {
   const id=x=>Number.isSafeInteger(x)&&x>0, amount=x=>Number.isSafeInteger(x)&&x>=0;
   const required=x=>typeof x==="string"&&x.trim().length>0;
@@ -115,6 +115,18 @@ const orderUINext={
 };
 function orderUIConsistent(o){
  return Date.parse(o.created)<=Date.parse(o.updated)&&(o.status==="Completed"?Date.parse(o.created)<=Date.parse(o.completed_at)&&Date.parse(o.completed_at)<=Date.parse(o.updated):o.lines.every(l=>l.returned===0));
+}
+// A selected detail is one complete order, not a queue or a truncated
+// projection. Correlate the requested ID and strict record/line shape before
+// exposing contact, product details or operation controls for this selection.
+const orderUISelectedId=id=>Number.isInteger(id)&&id>0&&id<=2147483647;
+function orderUISelectedValid(o,id){
+ const exact=(record,keys)=>!!record&&typeof record==="object"&&!Array.isArray(record)&&
+   Object.keys(record).length===keys.length&&keys.every(k=>Object.hasOwn(record,k));
+ return orderUISelectedId(id)&&exact(o,["id","store_id","farmer_id","status","fulfillment","payment_method","payment_status",
+   "contact","address","total","created","updated","completed_at","notes","lines"])&&o.id===id&&
+   Array.isArray(o.lines)&&o.lines.every(l=>exact(l,["id","order_id","listing_id","name","sku","unit","qty","price","returned"]))&&
+   orderUIValid([o])&&orderUIConsistent(o);
 }
 function orderUIProgress(a,b){
  if(!orderUIIdentity(a,b)||!orderUIConsistent(a)||!orderUIConsistent(b)||!orderUINext[b.status].includes(a.status)||Date.parse(a.updated)<Date.parse(b.updated))return false;
@@ -521,16 +533,32 @@ async function orderScreen() {
     view.history=history;view.historyPage=history.page;state.orders=history.items;
     return orderUIQueue(history.items,filters,history);
   }
-  const orders = await api("/orders");
-  if (user !== requestedUser || page !== requestedPage || state.orderWorkspace !== view ||
-      (requestedRender !== null && requestedRender !== renderId)) return null;
-  if (!orderUIValid(orders)) throw Error("Order data unavailable. Refresh to load a valid scoped order snapshot.");
-  state.orders = orders;
-  if (requestedPage === "Orders") return orderUIQueue(orders, view.filters);
-  const o = orders.find(x => Number(x.id) === view.orderId);
-  if (!o) return title("Order unavailable","This order could not be found in your workspace.",
-    btn("Back to orders","orderqueue","secondary")) + '<div class="card empty">Refresh the orders list to check for changes.</div>';
-  return page === "Order detail" ? orderUIDetail(o) : orderUIActionScreen(o, view.action, view.lineId);
+  if(requestedPage==="Orders"){
+    const orders=await api("/orders");
+    if(user!==requestedUser||page!==requestedPage||state.orderWorkspace!==view||
+      (requestedRender!==null&&requestedRender!==renderId))return null;
+    if(!orderUIValid(orders))throw Error("Order data unavailable. Refresh to load a valid scoped order snapshot.");
+    state.orders=orders;return orderUIQueue(orders,view.filters);
+  }
+  const id=view.orderId,operation=view.action,lineId=view.lineId,requestedState=state;
+  const current=()=>user===requestedUser&&state===requestedState&&page===requestedPage&&state.orderWorkspace===view&&
+    view.orderId===id&&view.action===operation&&view.lineId===lineId&&(requestedRender===null||requestedRender===renderId);
+  const missing=()=>title("Order unavailable","This order could not be found in your workspace.",
+    btn("Back to orders","orderqueue","secondary"))+'<div class="card empty">Refresh the orders list to check for changes.</div>';
+  if(!orderUISelectedId(id))return missing();
+  let o;
+  try{o=await api("/orders/"+id);}
+  catch(err){
+    if(!current())return null;
+    if(err.status===404)return missing();
+    throw err;
+  }
+  if(!current())return null;
+  if(!orderUISelectedValid(o,id))throw Error("Order data unavailable. Refresh to load valid scoped order details.");
+  // The selected record is a fresh operation baseline. The independent
+  // post-write proof below still reads the complete authorized list.
+  state.orders=[o];
+  return requestedPage==="Order detail"?orderUIDetail(o):orderUIActionScreen(o,operation,lineId);
 }
 async function orderAction(op,val,other) {
   if (!["order","orderqueue","order-refresh","transition","return"].includes(op)) return false;
@@ -545,7 +573,7 @@ async function orderAction(op,val,other) {
     if(page===currentPage&&renderId===expected&&user?.role==="farmer")document.querySelector('[data-act="order-refresh"]')?.focus?.();
     return true;
   }
-  if (!Number.isSafeInteger(Number(val)) || Number(val) < 1) throw Error("Invalid order reference.");
+  if (!orderUISelectedId(Number(val))) throw Error("Invalid order reference.");
   view.orderId = Number(val);
   if (op === "order") {
     view.action = null; view.lineId = null; page = "Order detail";
@@ -695,7 +723,7 @@ function orderBind() {
     error.textContent="";
     const pendingKey=orderUIPendingKey(orderId,operation,lineId),saved=view.pending[pendingKey];
     if(saved?.inFlight)return;
-    if(!orderUIValid(state.orders)||!orderUIPermitted(before,operation,lineId)||
+    if(state.orders.length!==1||!orderUISelectedValid(before,orderId)||!orderUIPermitted(before,operation,lineId)||
        (!saved&&(!orderUIAllowed(before,operation,lineId)||orderUIPendings(before).length))){
       error.textContent="This action is no longer available. Review the order.";return;
     }
