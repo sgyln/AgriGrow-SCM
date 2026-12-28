@@ -177,6 +177,54 @@ class Workflows(unittest.TestCase):
         self.assertEqual(r["sales"],sum(x["sales"] for x in r["trend"]))
         self.assertEqual(self.get("/reports/export","manager").status_code,200)
         self.assertEqual(self.get("/reports/export","farmer").status_code,403)
+    def test_sales_detail_manager_only_and_reconciles_completed_line_population(self):
+        day="2051-03-04"
+        now=day+"T09:00:00+00:00"
+        ids=[]
+        try:
+            with app.db(True) as db:
+                def create(sid,status,stamp,lines):
+                    oid=app.insert_id(db,"INSERT INTO orders(store_id,farmer_id,status,fulfillment,payment_method,contact,total,created,updated,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                      (sid,2,status,"Pickup","Cash","PRIVATE QA CONTACT",12345,now,now,stamp))
+                    ids.append(oid)
+                    for lid,qty,price,returned in lines:
+                        db.execute("INSERT INTO order_lines(order_id,listing_id,name,sku,unit,qty,price,returned) VALUES(?,?,?,?,?,?,?,?)",
+                                   (oid,lid,"Synthetic snapshot","QA","bag",qty,price,returned))
+                    return oid
+                first=create(1,"Completed",now,[(1,3,12345,1),(3,1,999,1),(5,4,100,0)])
+                foreign=create(2,"Completed",now,[(7,2,999,0)])
+                create(1,"Cancelled",now,[(1,3,12345,0)])
+                create(1,"Completed","2051-03-05T00:00:00+00:00",[(1,2,100,0)])
+            path="/reports/sales-detail?date="+day+"&category=Seeds"
+            r=self.get(path,"manager");self.assertEqual(r.status_code,200,r.text)
+            detail=r.json();self.assertEqual((detail["store_id"],detail["date"],detail["category"]),(1,day,"Seeds"))
+            items=detail["items"]
+            self.assertEqual({x["order_id"] for x in items},{first})
+            self.assertTrue(all(x["store_id"]==1 and x["date"]==day and x["category"]=="Seeds" for x in items))
+            self.assertEqual({x["listing_id"] for x in items},{1,3})
+            self.assertEqual(sum((x["qty"]-x["returned"])*x["price"] for x in items),24690)
+            self.assertNotIn("PRIVATE QA CONTACT",r.text)
+            daily=self.get(f"/reports?start={day}&end={day}&category=Seeds","manager").json()["trend"]
+            self.assertEqual(daily,[{"date":day,"sales":24690,"units":2}])
+            other=self.get(path,"manager2").json()
+            self.assertEqual({x["order_id"] for x in other["items"]},{foreign})
+            for role in ("admin","staff","farmer"):
+                self.assertEqual(self.get(path,role).status_code,403)
+            self.assertEqual(self.client.get("/api/v1"+path).status_code,401)
+            for bad in (path+"&store_id=2",path+"&date="+day,path+"&category=Tools","/reports/sales-detail?date=2051-02-30"):
+                self.assertEqual(self.get(bad,"manager").status_code,422)
+            self.assertEqual(self.get("/reports/sales-detail?date=2051-03-06","manager").json()["items"],[])
+            # Over-limit complete population is explicitly unavailable, never
+            # returned as a truncated set that could be mistaken for totals.
+            with app.db(True) as db:
+                for _ in range(500): create(1,"Completed",now,[(1,1,1,0)])
+            self.assertEqual(self.get(path,"manager").status_code,422)
+        finally:
+            with app.db(True) as db:
+                for oid in ids:
+                    db.execute("DELETE FROM order_lines WHERE order_id=?",(oid,))
+                    db.execute("DELETE FROM orders WHERE id=?",(oid,))
+
     def test_stock_ledger_reconciliation(self):
         for l in self.get("/inventory","manager").json():
             ledger=self.get(f"/inventory/{l['id']}/movements","manager").json()
