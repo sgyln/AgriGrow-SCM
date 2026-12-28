@@ -603,6 +603,70 @@ def orders(u=Depends(auth)):
         if u["role"]=="farmer": ids=rows(c,"SELECT id FROM orders WHERE farmer_id=? ORDER BY id DESC",(u["id"],))
         else: ids=rows(c,"SELECT id FROM orders WHERE store_id=? ORDER BY id DESC",(store(u),))
         return [order(c,x["id"],u) for x in ids]
+
+ORDER_HISTORY_STATUSES=("Submitted","Confirmed","Ready","Completed","Cancelled")
+ORDER_HISTORY_FILTERS=("status","search","start","end","fulfillment","payment")
+ORDER_HISTORY_PAGE_SIZE=10
+
+@app.get("/api/v1/orders/history")
+def farmer_order_history(request:Request,u=Depends(auth)):
+    require(u,"farmer")
+    params=request.query_params
+    if any(k not in (*ORDER_HISTORY_FILTERS,"page") or len(params.getlist(k))!=1 for k in params):
+        fail(422,"Invalid order history filters")
+    f={k:params.get(k,"All" if k=="status" else "") for k in ORDER_HISTORY_FILTERS}
+    if (f["status"] not in ("All",*ORDER_HISTORY_STATUSES) or
+        f["fulfillment"] not in ("","Pickup","Delivery") or
+        f["payment"] not in ("","Paid","Unpaid")):
+        fail(422,"Invalid order history filter")
+    if len(f["search"])>200 or any(ord(ch)<32 or ord(ch)==127 for ch in f["search"]):
+        fail(422,"Invalid order history search")
+    f["search"]=f["search"].strip()
+    for key in ("start","end"):
+        if f[key]:
+            try: parse_date(f[key])
+            except ValueError: fail(422,"Invalid order history date")
+    if f["start"] and f["end"] and f["start"]>f["end"]:
+        fail(422,"Invalid order history date range")
+    requested=audit_positive(params.get("page","1"),"page")
+    with authorized_db(u) as c:
+        # Counts are global to this farmer; the matching count and selected
+        # records share the same read-only transaction as authorization.
+        counts={s:0 for s in ("All",*ORDER_HISTORY_STATUSES)}
+        for row in rows(c,"SELECT status,COUNT(*) AS count FROM orders WHERE farmer_id=? GROUP BY status",(u["id"],)):
+            if row["status"] not in ORDER_HISTORY_STATUSES: fail(409,"Invalid order history status")
+            counts[row["status"]]=int(row["count"])
+        counts["All"]=sum(counts.values())
+        terms=["o.farmer_id=?"]; args=[u["id"]]
+        for key,col in (("status","status"),("fulfillment","fulfillment"),("payment","payment_status")):
+            if f[key] and f[key]!="All": terms.append(f"o.{col}=?"); args.append(f[key])
+        if f["start"] or f["end"]:
+            # Existing storage records ISO-8601 timestamps as text. Use the
+            # Philippine local calendar day, including the UTC+08 boundary.
+            day=("CAST(CAST(o.created AS timestamptz) AT TIME ZONE 'Asia/Manila' AS DATE)"
+                 if backend()=="supabase" else "date(o.created,'+8 hours')")
+            bound="CAST(? AS DATE)" if backend()=="supabase" else "?"
+            for key,op in (("start",">="),("end","<=")):
+                if f[key]: terms.append(f"{day}{op}{bound}"); args.append(f[key])
+        if f["search"]:
+            # Literal field-wise search; no contact/address or current catalog
+            # joins. Historical item names and SKUs come from order snapshots.
+            pattern="%"+f["search"].replace("!","!!").replace("%","!%").replace("_","!_")+"%"
+            oid="CAST(o.id AS TEXT)"
+            ref=f"('ORD-' || CASE WHEN LENGTH({oid})<4 THEN SUBSTR('0000',1,4-LENGTH({oid})) || {oid} ELSE {oid} END)"
+            terms.append(f"""(LOWER({ref}) LIKE LOWER(?) ESCAPE '!'
+                OR {oid} LIKE ? ESCAPE '!' OR CAST(o.store_id AS TEXT) LIKE ? ESCAPE '!'
+                OR EXISTS(SELECT 1 FROM order_lines ol WHERE ol.order_id=o.id AND
+                    (LOWER(ol.name) LIKE LOWER(?) ESCAPE '!' OR LOWER(ol.sku) LIKE LOWER(?) ESCAPE '!')))""")
+            args.extend([pattern]*5)
+        where=" AND ".join(terms)
+        count=int(one(c,f"SELECT COUNT(*) AS count FROM orders o WHERE {where}",tuple(args))["count"])
+        page=min(requested,max(1,(count+ORDER_HISTORY_PAGE_SIZE-1)//ORDER_HISTORY_PAGE_SIZE))
+        ids=rows(c,f"SELECT o.id FROM orders o WHERE {where} ORDER BY o.id DESC LIMIT ? OFFSET ?",
+            tuple(args)+(ORDER_HISTORY_PAGE_SIZE,(page-1)*ORDER_HISTORY_PAGE_SIZE))
+        return {"farmer_id":u["id"],"total":counts["All"],"counts":counts,"count":count,"page":page,
+                "page_size":ORDER_HISTORY_PAGE_SIZE,"filters":f,"items":[order(c,x["id"],u) for x in ids]}
+
 @app.post("/api/v1/orders")
 def submit_order(p:dict,u=Depends(auth),key:str|None=Header(None,alias="Idempotency-Key")):
     require(u,"farmer")
