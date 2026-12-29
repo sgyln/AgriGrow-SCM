@@ -470,6 +470,17 @@ Local QA: all 33 purchasing tests passed (6 new normalization/shape/bounds/ack/g
 
 Next: verify paired CI, then isolate all-line approval and per-line receiving, confirm cutover/backfill/rollback and explicit runtime access before enabling v2 UI. Draft edit and lot/expiry allocation/policy, restricted Supabase staging and data verification, representative UAT, visual/design acceptance, performance/continuity, security hardening and release gates remain open.
 
+
+### 2026-12-29 — S14 disposable atomic all-line approval (FR-04 / AT-04)
+
+Prior S13 draft-creation head 275d131295001cebedeb453d3a33873f9607835f passed GitHub Actions run 52412025931 / job 162126167231: local regression, disposable PostgreSQL transaction/security integration and real Chromium role/responsive smoke tests all completed successfully.
+
+Added `approve_preview_purchase_order` in purchasing_v2.py, guarded to the same disposable CI connection, existing advisory writer lock and freshly verified manager/store/session, not a runtime route. Verify the entire new grouped (non-legacy) header and use its immutable draft identity as the keyed request fingerprint. Fresh approval transitions all Draft lines together with a checked update for each; a complete post-write projection must reconcile unchanged identity and entirely Approved status before one audit and durable correlation record commit. No receipt, stock or ledger write. Exact same-key retries after receipt progression return only historical approval acknowledgement (header ID, store, ordered line IDs, approved_state), not a stale current status or any cost; changed group/key mismatch, legacy/foreign/invalid groups, unauthorized/stale sessions and corrupt acknowledgements fail closed. Existing v1 approval permits historical inactive source references, preserved here; active source validation remains a creation requirement. Shared lock guarantees apply only to cooperating transactions, not out-of-band owner changes. No grants, runtime activation, production migration or live data change.
+
+Local QA: 37/37 purchasing unit tests (4 new), 92 executed Python tests (145 discovered, 53 opt-in skips), 309/309 Node tests; Python compile and independent implementation review passed. Disposable PostgreSQL regression added for mixed-state rejection, second-line SQL fault rollback, concurrent same-key recovery, exact all-line state and one audit/correlation, no stock/ledger/receipt mutation, legacy/cross-store/role/session/permission denial, changed immutable identity, corrupt cache, historical acknowledgement after reject-only Partial progression, and precise cleanup. New real PostgreSQL test awaits paired CI; local driver/database unavailable.
+
+Next: verify paired CI, then S15 per-line receipt posting and inventory reconciliation, followed by explicit cutover/backfill/rollback and independently authorized runtime access before v2 UI activation. Draft editing, lot/expiry policies, v2 BI, restricted Supabase staging, representative UAT, visual/design acceptance, performance/continuity and release hardening remain open.
+
 ## Release gates (all must pass)
 
 | Gate | Pass condition | Evidence at this increment |

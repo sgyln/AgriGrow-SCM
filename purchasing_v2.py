@@ -1,9 +1,9 @@
 """Pre-activation v2 purchase-order projection and disposable CI rehearsal.
 
 The pure projection consumes complete, consistently read, already-authorized
-database records. The isolated read and draft helpers below use an explicitly
-supplied disposable PostgreSQL connection; neither opens a connection,
-changes privileges or exposes an API. The draft helper writes synthetic
+database records. The isolated read, draft and approval helpers below use an explicitly
+supplied disposable PostgreSQL connection; none opens a connection,
+changes privileges or exposes an API. Write helpers operate on synthetic
 records only in the dedicated CI database. No runtime activation is authorized.
 """
 import datetime as dt
@@ -460,3 +460,63 @@ def create_preview_purchase_draft(conn, *, session_digest, user_id, role, store_
         _check(json.dumps(result, sort_keys=True, separators=(",", ":")) ==
                json.dumps(current, sort_keys=True, separators=(",", ":")))
         return current
+
+
+APPROVAL_OPERATION = "po-v2-approve-preview"
+
+
+def _approval_ack(snapshot):
+    """Minimal historical approval acknowledgement from a verified group.
+
+    A valid current non-draft state may be later than approval. The caller
+    must prove durable actor/key correlation before returning this as a replay.
+    Legacy projections remain on the existing v1 workflow.
+    """
+    identity = _draft_ack(snapshot)
+    _check(snapshot["status"] in ("Approved", "Partial", "Received"))
+    return {
+        "id": identity["id"],
+        "store_id": identity["store_id"],
+        "approved_state": "Approved",
+        "line_ids": [line["id"] for line in identity["lines"]],
+    }
+
+
+def approve_preview_purchase_order(conn, *, session_digest, user_id, role, store_id,
+                                   key, header_id):
+    """Approve a new grouped draft atomically in disposable CI only."""
+    _check(type(key) is str and bool(key.strip()) and len(key) <= 150)
+    header_id = _int(header_id)
+    with _preview_transaction(conn, session_digest=session_digest, user_id=user_id,
+                              role=role, store_id=store_id, write=True) as (cur, adapter, user):
+        from app import once, audit
+
+        # Verify scope, every membership, source and receipt before correlation.
+        # Fingerprint the complete immutable identity, not mutable status or
+        # current names. A changed group cannot reuse an earlier approval key.
+        snapshot = _load_purchase_snapshot(cur, "manager", store_id, header_id)
+        identity = _draft_ack(snapshot)
+
+        def approve_all():
+            _check(snapshot["status"] == "Draft")
+            for line in identity["lines"]:
+                updated = cur.execute("""UPDATE agrigrow.pos SET status='Approved'
+                    WHERE id=%s AND store_id=%s AND status='Draft' AND received=0
+                    RETURNING id""", (line["id"], store_id)).fetchone()
+                _check(updated is not None and updated["id"] == line["id"])
+            detail = _load_purchase_snapshot(cur, "manager", store_id, header_id)
+            _check(detail["status"] == "Approved" and _draft_ack(detail) == identity)
+            ack = _approval_ack(detail)
+            audit(adapter, user, store_id, "PO V2 Preview", header_id, "Approved")
+            return ack
+
+        result = once(adapter, user, APPROVAL_OPERATION, key, identity, approve_all)
+        # Re-read under the same lock and transaction; return only the explicit
+        # immutable acknowledgement, never cached cost or current status.
+        current = _load_purchase_snapshot(cur, "manager", store_id, header_id)
+        _check(_draft_ack(current) == identity)
+        ack = _approval_ack(current)
+        _check(type(result) is dict and
+               json.dumps(result, sort_keys=True, separators=(",", ":")) ==
+               json.dumps(ack, sort_keys=True, separators=(",", ":")))
+        return ack
