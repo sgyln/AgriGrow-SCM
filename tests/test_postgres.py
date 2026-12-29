@@ -467,7 +467,7 @@ class PostgresIntegration(unittest.TestCase):
                         # Exercise the isolated draft writer with a real manager
                         # session and committed disposable sources. These rows
                         # are deliberately removed before legacy API/report gates.
-                        from purchasing_v2 import create_preview_purchase_draft
+                        from purchasing_v2 import create_preview_purchase_draft, approve_preview_purchase_order
                         draft_supplier=owner.execute("""INSERT INTO agrigrow.suppliers
                             (store_id,name,lead_days) VALUES(%s,'CI v2 draft supplier',1)
                             RETURNING id""",(store,)).fetchone()[0]
@@ -486,6 +486,9 @@ class PostgresIntegration(unittest.TestCase):
                                         role="manager",store_id=store)
                         draft_key="ci-v2-draft-preview-create"
                         fail_key="ci-v2-draft-preview-fail"
+                        other_draft_key="ci-v2-draft-preview-other"
+                        approval_key="ci-v2-approval-preview"
+                        approval_fail_key="ci-v2-approval-preview-fail"
                         draft_payload={"supplier_id":draft_supplier,"eta":"2027-01-01","lines":[
                             {"listing_id":draft_lid1,"qty":2,"cost":100},
                             {"listing_id":draft_lid2,"qty":3,"cost":200}]}
@@ -632,6 +635,169 @@ class PostgresIntegration(unittest.TestCase):
                                 self.assertEqual(draft_state(),after_draft)
                             finally:
                                 owner.execute("ALTER TABLE agrigrow.pos DROP CONSTRAINT ci_v2_preview_draft_fault")
+
+                            # Approve only newly created grouped drafts; require
+                            # a complete scoped snapshot and fresh manager session.
+                            line_ids=[line["id"] for line in draft["lines"]]
+                            second=create_preview_purchase_draft(owner,**draft_args,
+                                key=other_draft_key,payload=draft_payload)
+                            before_approval=draft_state()
+
+                            def approve(candidate=draft_args,hid=draft_id,key=approval_key):
+                                return approve_preview_purchase_order(owner,**candidate,
+                                    header_id=hid,key=key)
+
+                            legacy_draft_header=owner.execute("""SELECT h.id FROM agrigrow.po_headers_v2 h
+                                JOIN agrigrow.pos p ON h.legacy_po_id=p.id
+                                WHERE p.status='Draft'""").fetchone()[0]
+                            for candidate,hid,key_value in (
+                                (draft_args,legacy_draft_header,approval_fail_key),
+                                (draft_args,2_147_483_647,approval_fail_key),
+                                ({**draft_args,"role":"staff"},draft_id,approval_fail_key),
+                                ({"session_digest":staff_digest,"user_id":staff_uid,"role":"staff",
+                                  "store_id":store},draft_id,approval_fail_key),
+                                ({"session_digest":staff_digest,"user_id":staff_uid,"role":"manager",
+                                  "store_id":store},draft_id,approval_fail_key),
+                                ({"session_digest":foreign_digest,"user_id":foreign_uid,"role":"manager",
+                                  "store_id":foreign_store},draft_id,approval_fail_key),
+                                ({**draft_args,"session_digest":secrets.token_hex(32)},draft_id,approval_fail_key),
+                                (draft_args,draft_id," "),
+                            ):
+                                with self.assertRaises(ProjectionError):
+                                    approve(candidate,hid,key_value)
+                                self.assertEqual(draft_state(),before_approval)
+
+                            # A mixed Draft/Approved group must not be silently
+                            # repaired or receive a successful approval key.
+                            owner.execute("UPDATE agrigrow.pos SET status='Approved' WHERE id=%s",
+                                          (line_ids[1],))
+                            try:
+                                mixed=draft_state()
+                                with self.assertRaises(ProjectionError):
+                                    approve(key=approval_fail_key)
+                                self.assertEqual(draft_state(),mixed)
+                            finally:
+                                owner.execute("UPDATE agrigrow.pos SET status='Draft' WHERE id=%s",
+                                              (line_ids[1],))
+                            self.assertEqual(draft_state(),before_approval)
+
+                            # Inject a disposable SQL fault on the second line
+                            # only and verify the entire approval rolls back.
+                            owner.execute(sql.SQL("""ALTER TABLE agrigrow.pos ADD CONSTRAINT
+                                ci_v2_preview_approval_fault CHECK (id <> {} OR status <> 'Approved')"""
+                                ).format(sql.Literal(line_ids[1])))
+                            try:
+                                with self.assertRaises(ProjectionError):
+                                    approve(key=approval_key)
+                                self.assertEqual(draft_state(),before_approval)
+                            finally:
+                                owner.execute("ALTER TABLE agrigrow.pos DROP CONSTRAINT ci_v2_preview_approval_fault")
+
+                            # Two independent requests with the same actor/key
+                            # serialize into one complete approval and one reply.
+                            def race_approval(_):
+                                with psycopg.connect(TEST_URL,autocommit=True) as connection:
+                                    return approve_preview_purchase_order(connection,**draft_args,
+                                        header_id=draft_id,key=approval_key)
+                            with ThreadPoolExecutor(max_workers=2) as pool:
+                                approvals=list(pool.map(race_approval,range(2)))
+                            ack={"id":draft_id,"store_id":store,"approved_state":"Approved",
+                                 "line_ids":line_ids}
+                            self.assertEqual(approvals,[ack,ack])
+                            after_approval=draft_state()
+                            self.assertEqual(after_approval[1:],before_approval[1:])
+                            for table in ("receipts","movements","listings"):
+                                self.assertEqual(after_approval[0][table],before_approval[0][table])
+                            expected_pos=[row[:7]+("Approved",)+row[8:] if row[0] in line_ids else row
+                                          for row in before_approval[0]["pos"]]
+                            self.assertEqual(after_approval[0]["pos"],expected_pos)
+                            self.assertEqual(len(after_approval[0]["audit"]),len(before_approval[0]["audit"])+1)
+                            self.assertEqual(len(after_approval[0]["idempotency"]),
+                                             len(before_approval[0]["idempotency"])+1)
+                            self.assertEqual(owner.execute("""SELECT store_id,entity,ref,action
+                                FROM agrigrow.audit WHERE entity='PO V2 Preview' AND ref=%s
+                                AND action='Approved'""",(draft_id,)).fetchall(),
+                                [(store,"PO V2 Preview",draft_id,"Approved")])
+                            read=load_preview_purchase_order(owner,**draft_args,header_id=draft_id)
+                            self.assertEqual(read["status"],"Approved")
+                            self.assertEqual([line["status"] for line in read["lines"]],["Approved","Approved"])
+                            assert_staff_redacted(load_preview_purchase_order(owner,
+                                **{**staff_args,"header_id":draft_id}))
+                            self.assertEqual(approve(),ack)
+                            self.assertEqual(create_preview_purchase_draft(owner,**draft_args,
+                                key=draft_key,payload=draft_payload),draft)
+
+                            # An approval key cannot touch another valid draft
+                            # or authorize a second approval of the same group.
+                            with self.assertRaises(ProjectionError):
+                                approve(hid=second["id"])
+                            with self.assertRaises(ProjectionError):
+                                approve(key=approval_fail_key)
+                            with psycopg.connect(runtime,autocommit=True) as restricted:
+                                with self.assertRaises(ProjectionError):
+                                    approve_preview_purchase_order(restricted,**draft_args,
+                                        header_id=draft_id,key=approval_key)
+                            self.assertEqual(draft_state(),after_approval)
+
+                            # Even an exact cached approval must check the live
+                            # session and immutable order membership/identity.
+                            owner.execute("UPDATE agrigrow.users SET active=0 WHERE id=%s",(manager,))
+                            try:
+                                with self.assertRaises(ProjectionError):
+                                    approve()
+                                self.assertEqual(draft_state(),after_approval)
+                            finally:
+                                owner.execute("UPDATE agrigrow.users SET active=1 WHERE id=%s",(manager,))
+                            owner.execute("UPDATE agrigrow.pos SET cost=101 WHERE id=%s",(line_ids[0],))
+                            try:
+                                changed_identity=draft_state()
+                                with self.assertRaises(ProjectionError):
+                                    approve()
+                                self.assertEqual(draft_state(),changed_identity)
+                            finally:
+                                owner.execute("UPDATE agrigrow.pos SET cost=100 WHERE id=%s",(line_ids[0],))
+                            stored=owner.execute("""SELECT response FROM agrigrow.idempotency
+                                WHERE user_id=%s AND operation='po-v2-approve-preview' AND key=%s""",
+                                (manager,approval_key)).fetchone()[0]
+                            self.assertEqual(json.loads(stored),ack)
+                            for corrupt in ('invalid-json',json.dumps({**ack,"line_ids":list(reversed(line_ids))})):
+                                owner.execute("""UPDATE agrigrow.idempotency SET response=%s
+                                    WHERE user_id=%s AND operation='po-v2-approve-preview' AND key=%s""",
+                                    (corrupt,manager,approval_key))
+                                try:
+                                    corrupted=draft_state()
+                                    with self.assertRaises(ProjectionError):
+                                        approve()
+                                    self.assertEqual(draft_state(),corrupted)
+                                finally:
+                                    owner.execute("""UPDATE agrigrow.idempotency SET response=%s
+                                        WHERE user_id=%s AND operation='po-v2-approve-preview' AND key=%s""",
+                                        (stored,manager,approval_key))
+                            self.assertEqual(draft_state(),after_approval)
+
+                            # Rehearse progression after approval using a
+                            # synthetic rejected-only receipt (no stock movement).
+                            # Same-key recovery reports the historical approval,
+                            # not a false claim about current fulfillment.
+                            rid=owner.execute("""INSERT INTO agrigrow.receipts
+                                (po_id,accepted,rejected,reason,created)
+                                VALUES(%s,0,1,'CI synthetic rejection',%s) RETURNING id""",
+                                (line_ids[0],app.now())).fetchone()[0]
+                            try:
+                                owner.execute("UPDATE agrigrow.pos SET status='Partial' WHERE id=%s",
+                                              (line_ids[0],))
+                                progressed=draft_state()
+                                self.assertEqual(load_preview_purchase_order(owner,**draft_args,
+                                    header_id=draft_id)["status"],"Partial")
+                                self.assertEqual(approve(),ack)
+                                with self.assertRaises(ProjectionError):
+                                    approve(key=approval_fail_key)
+                                self.assertEqual(draft_state(),progressed)
+                            finally:
+                                owner.execute("DELETE FROM agrigrow.receipts WHERE id=%s",(rid,))
+                                owner.execute("UPDATE agrigrow.pos SET status='Approved' WHERE id=%s",
+                                              (line_ids[0],))
+                            self.assertEqual(draft_state(),after_approval)
                         finally:
                             # Only disposable synthetic rows/keys, never the
                             # legacy preview rows or a production database.
@@ -639,8 +805,11 @@ class PostgresIntegration(unittest.TestCase):
                                 WHERE entity='PO V2 Preview' AND ref IN
                                 (SELECT id FROM agrigrow.po_headers_v2 WHERE supplier_id=%s)""",(draft_supplier,))
                             owner.execute("""DELETE FROM agrigrow.idempotency WHERE user_id=%s
-                                AND operation='po-v2-create-preview' AND key IN (%s,%s)""",
-                                (manager,draft_key,fail_key))
+                                AND operation='po-v2-create-preview' AND key IN (%s,%s,%s)""",
+                                (manager,draft_key,fail_key,other_draft_key))
+                            owner.execute("""DELETE FROM agrigrow.idempotency WHERE user_id IN (%s,%s,%s)
+                                AND operation='po-v2-approve-preview' AND key IN (%s,%s)""",
+                                (manager,staff_uid,foreign_uid,approval_key,approval_fail_key))
                             owner.execute("DELETE FROM agrigrow.po_header_lines_v2 WHERE supplier_id=%s",(draft_supplier,))
                             owner.execute("DELETE FROM agrigrow.po_headers_v2 WHERE supplier_id=%s",(draft_supplier,))
                             owner.execute("DELETE FROM agrigrow.pos WHERE supplier_id=%s",(draft_supplier,))

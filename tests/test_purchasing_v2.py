@@ -775,5 +775,89 @@ class PreviewDraftContract(unittest.TestCase):
                     create_preview_purchase_draft(None, **{**valid, **change})
 
 
+class PreviewApprovalContract(unittest.TestCase):
+    def test_approval_ack_is_ordered_minimal_and_independent_of_receipt_progress(self):
+        from purchasing_v2 import _approval_ack
+        raw = snapshot()
+        approved = copy.deepcopy(raw)
+        blank_states(approved, [("Approved", 0), ("Approved", 0)])
+        expected = {
+            "id": 88, "store_id": 11, "approved_state": "Approved",
+            "line_ids": [41, 43],
+        }
+        fresh = project_purchase_order(**approved)
+        before = copy.deepcopy(fresh)
+        ack = _approval_ack(fresh)
+        self.assertEqual(ack, expected)
+        self.assertEqual(fresh, before)
+        ack["line_ids"].clear()
+        self.assertEqual(_approval_ack(fresh), expected)
+        self.assertEqual(fresh, before)
+        # Replaying an accepted approval after real receipts are recorded must
+        # return historical acknowledgement, not a stale current-status claim.
+        raw["supplier"]["name"] = "Renamed supplier"
+        raw["listings"][0]["name"] = "Renamed item"
+        self.assertEqual(project_purchase_order(**raw)["status"], "Partial")
+        self.assertEqual(_approval_ack(project_purchase_order(**raw)), expected)
+        first_line(raw).update(status="Received", received=10)
+        append_receipt(raw, receipt(24, 41, 3))
+        self.assertEqual(project_purchase_order(**raw)["status"], "Received")
+        self.assertEqual(_approval_ack(project_purchase_order(**raw)), expected)
+
+    def test_approval_ack_rejects_draft_and_legacy_header(self):
+        from purchasing_v2 import _approval_ack
+        raw = snapshot()
+        blank_states(raw, [("Draft", 0), ("Draft", 0)])
+        with self.assertRaises(ProjectionError):
+            _approval_ack(project_purchase_order(**raw))
+        # Even a valid backfilled single-line header is read-only in the
+        # preview; v2 must not transition pre-existing v1 purchases.
+        blank_states(raw, [("Approved", 0), ("Approved", 0)])
+        raw["header"]["legacy_po_id"] = 41
+        for key, field, target in (
+            ("memberships", "po_id", 41), ("lines", "id", 41),
+            ("listings", "id", 31),
+        ):
+            raw[key] = [row for row in raw[key] if row[field] == target]
+        with self.assertRaises(ProjectionError):
+            _approval_ack(project_purchase_order(**raw))
+
+    def test_approval_ack_rejects_invalid_line_count_and_order(self):
+        from purchasing_v2 import _approval_ack
+        raw = snapshot()
+        blank_states(raw, [("Approved", 0), ("Approved", 0)])
+        good = project_purchase_order(**raw)
+        for candidate in (
+            {**good, "line_count": 3},
+            {**good, "line_count": 0, "lines": []},
+            {**good, "lines": list(reversed(good["lines"]))},
+            {**good, "lines": [{**good["lines"][0], "line_no": 2}, good["lines"][1]]},
+            {**good, "lines": [good["lines"][0], {**good["lines"][1], "line_no": 3}]},
+        ):
+            with self.subTest(candidate=candidate), self.assertRaises(ProjectionError):
+                _approval_ack(candidate)
+
+    def test_approval_environment_identity_and_request_guard_before_driver(self):
+        import os
+        from unittest.mock import patch
+        from purchasing_v2 import approve_preview_purchase_order
+        valid = dict(session_digest="a"*64, user_id=1, role="manager",
+                     store_id=11, key="synthetic-approval-key", header_id=88)
+        for env in ({}, {"AGRIGROW_ENV": "production"}, {"AGRIGROW_ENV": "development"},
+                    {"AGRIGROW_ENV": "ci", "VERCEL": "1"}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ProjectionError):
+                    approve_preview_purchase_order(None, **valid)
+        with patch.dict(os.environ, {"AGRIGROW_ENV": "ci"}, clear=True):
+            for change in ({"session_digest": "not-a-digest"}, {"role": "staff"},
+                           {"role": "admin"}, {"role": "farmer"}, {"store_id": False},
+                           {"user_id": 0}, {"header_id": False}, {"header_id": 0},
+                           {"header_id": MAX_I32+1}, {"header_id": 88.0},
+                           {"header_id": "88"}, {"key": ""}, {"key": "  "},
+                           {"key": "z"*151}, {"key": 1}):
+                with self.subTest(change=change), self.assertRaises(ProjectionError):
+                    approve_preview_purchase_order(None, **{**valid, **change})
+
+
 if __name__ == "__main__":
     unittest.main()
